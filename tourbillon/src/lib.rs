@@ -937,7 +937,9 @@ fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
         // Not observable without spawning a compiler; left null rather
         // than guessed, matching `meta.json`.
         toolchain: None,
-        argv: std::env::args().collect(),
+        // Redacted like `meta.json`: the persisted document may carry
+        // worker-environment secrets via `--worker-env`.
+        argv: redacted_argv(),
         bench_ids: inputs.bench_ids,
         config_hash: inputs.config_hash.to_hex(),
         compare_baseline: inputs.compare.map(|target| target.fp.to_hex()),
@@ -1950,9 +1952,10 @@ fn unix_nanos(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, nanos_saturated)
 }
 
-/// The recorded argv with `--worker-env` values redacted: meta.json is an
-/// informational record that may carry worker-environment secrets, so the
-/// keys stay (they name the knob under test) and the values go.
+/// The recorded argv with `--worker-env` values redacted: both `meta.json`
+/// and the `--json` run document are informational records that may carry
+/// worker-environment secrets, so the keys stay (they name the knob under
+/// test) and the values go.
 fn redacted_argv() -> Vec<String> {
     redacted_argv_from(std::env::args())
 }

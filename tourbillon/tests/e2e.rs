@@ -594,6 +594,10 @@ fn run_tests() -> i32 {
             json_document_archives_run_metadata_and_raw_samples,
         ),
         (
+            "json_document_redacts_worker_env_values",
+            json_document_redacts_worker_env_values,
+        ),
+        (
             "second_run_resumes_from_history",
             second_run_resumes_from_history,
         ),
@@ -858,6 +862,34 @@ fn json_document_archives_run_metadata_and_raw_samples() {
     let mut expected: Vec<&str> = ALL_IDS.to_vec();
     expected.sort_by_key(|id| (group_of(id).to_vec(), id.to_string()));
     assert_eq!(ids, expected, "{doc}");
+}
+
+/// The run document persists to disk like `meta.json`, so `--worker-env`
+/// values redact in its argv the same way (the key names the knob under
+/// test, the value may be a secret).
+fn json_document_redacts_worker_env_values() {
+    let ws = TempWorkspace::new("json-redact");
+    let out = ws.run(&[
+        "--worker-env",
+        "TOURBILLON_E2E_SLOW_ROUNDS=40",
+        "--json",
+        "-",
+    ]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let argv = doc["argv"].as_array().expect("argv array");
+    assert!(
+        argv.iter()
+            .any(|arg| arg == "TOURBILLON_E2E_SLOW_ROUNDS=<redacted>"),
+        "the key survives redaction: {doc}"
+    );
+    assert!(
+        argv.iter().all(|arg| {
+            !arg.as_str()
+                .is_some_and(|arg| arg.contains("SLOW_ROUNDS=40"))
+        }),
+        "the secret value never persists: {doc}"
+    );
 }
 
 /// Group path of an e2e bench id as the plan records it: `grp/inner`
