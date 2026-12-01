@@ -213,6 +213,7 @@ cargo bench -- --compare latest --json report.json --quiet
 ## Measurement honesty
 
 - The clock's real granularity is measured once per run (~1 ms) and recorded as `timer_resolution_ns` in the JSON run document. It feeds the probe's timing clamp, the outlier-trim floor, and the `too_fast` detection; on a coarse clock (VM tick territory) the default `--slice` is raised so one sample spans a thousand ticks. An explicit `--slice` is always respected as parsed.
+- On Linux, a once-per-run sysfs census warns when CPU frequency management would distort timings: a non-`performance` cpufreq governor, an active scaling range, or enabled turbo. Warnings go to stderr and persist in `meta.json` and the JSON run document (`environment_warnings`). Missing sysfs paths (VMs, non-Intel machines) are skipped silently; other platforms are a no-op.
 
 ## Notes and limitations
 

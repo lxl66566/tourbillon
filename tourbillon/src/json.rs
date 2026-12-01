@@ -5,7 +5,8 @@
 //!
 //! - top level: `schema_version` (1), `session_start` (unix seconds, `null` when unknown),
 //!   `fingerprint` (hex string or `null`), `compare_baseline` (label or `null`), `config`,
-//!   `results`.
+//!   `results`, and `environment_warnings` (array, present only when the run-start census found
+//!   something, DESIGN 3.1).
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
 //!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
 //!   DESIGN 4.1).
@@ -57,6 +58,10 @@ pub struct RunInfo {
     pub config: MeasureConfig,
     /// Baseline label for compare runs; `None` for solo runs.
     pub compare_baseline: Option<String>,
+    /// Environment warnings from the run-start census (DESIGN section
+    /// 3.1). The field appears only when the census found something, so
+    /// quiet-machine documents keep their exact shape.
+    pub environment_warnings: Vec<String>,
 }
 
 /// One result entry: a bench identity with its outcome and, for compare
@@ -104,6 +109,9 @@ pub fn run_document_with_ab(
         },
         "results": entries.iter().map(result_value).collect::<Vec<_>>(),
     });
+    if !info.environment_warnings.is_empty() {
+        doc["environment_warnings"] = json!(&info.environment_warnings);
+    }
     if !ab.is_empty() {
         doc["ab"] = Value::Array(
             ab.iter()
@@ -440,6 +448,7 @@ mod tests {
             fingerprint: Some("deadbeef".to_owned()),
             config: config(),
             compare_baseline: Some("deadbe".to_owned()),
+            environment_warnings: Vec::new(),
         };
         let text =
             serde_json::to_string(&run_document(&info, &entries)).expect("test precondition");
@@ -519,6 +528,7 @@ mod tests {
             fingerprint: None,
             config: config(),
             compare_baseline: None,
+            environment_warnings: Vec::new(),
         };
         let doc = run_document_with_ab(&info, &entries, &rows);
         let ab = &doc["ab"];
@@ -575,6 +585,7 @@ mod tests {
             fingerprint: None,
             config: config(),
             compare_baseline: None,
+            environment_warnings: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let confirmation = &doc["results"][0]["comparison"]["confirmation"];
@@ -673,6 +684,7 @@ mod tests {
             fingerprint: None,
             config: config(),
             compare_baseline: None,
+            environment_warnings: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
@@ -699,6 +711,7 @@ mod tests {
             fingerprint: None,
             config: config(),
             compare_baseline: None,
+            environment_warnings: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         write(&path, &doc).expect("test precondition");
@@ -742,6 +755,7 @@ mod tests {
             fingerprint: None,
             config: config(),
             compare_baseline: None,
+            environment_warnings: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
@@ -752,6 +766,42 @@ mod tests {
         assert_eq!(results[1]["throughput"]["count"], 100);
         assert_eq!(results[1]["throughput"]["per_sec"], 100_000_000.0);
         assert!(results[2].get("throughput").is_none());
+    }
+
+    #[test]
+    fn environment_warnings_appear_only_when_found() {
+        // The census field is additive: present with the run-start
+        // warnings, absent on a quiet machine.
+        let entries = [ReportEntry {
+            id: "bench",
+            outcome: &outcome(Note::None),
+            comparison: None,
+            throughput: None,
+        }];
+        let info = RunInfo {
+            session_start: None,
+            fingerprint: None,
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: vec![
+                "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".to_owned(),
+                "intel_pstate turbo enabled: CPU frequency will fluctuate".to_owned(),
+            ],
+        };
+        let doc = run_document(&info, &entries);
+        assert_eq!(
+            doc["environment_warnings"],
+            json!([
+                "cpufreq governor `powersave` (not `performance`) on CPUs 0-31",
+                "intel_pstate turbo enabled: CPU frequency will fluctuate",
+            ])
+        );
+        let quiet = RunInfo {
+            environment_warnings: Vec::new(),
+            ..info
+        };
+        let doc = run_document(&quiet, &entries);
+        assert!(doc.get("environment_warnings").is_none());
     }
 
     #[test]

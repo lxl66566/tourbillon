@@ -168,6 +168,8 @@ Filtering is a single substring match on the canonical id (no patterns, no multi
 
 Each bench goes through a run-start calibration first: the clock's real granularity is measured once per run (~1 ms, minimum positive delta between successive `Instant` reads) and recorded as `timer_resolution_ns` in the JSON run document's `config` object. It feeds the probe's timing clamp (`max(2 × resolution, 1 µs)`), the Tukey IQR floor, and the `too_fast` detection, and — only when `--slice` was left at its default — raises the slice target to `resolution × 1000` so one sample spans a thousand ticks on a coarse (VM) clock. An explicit `--slice` always stands as parsed. The resolution is machine state, not a knob: it never enters `config_hash`, so re-measuring the same machine's clock keeps cached results valid.
 
+The same run-start pass runs an environment census on Linux: a non-`performance` cpufreq governor, an active scaling range (`scaling_min_freq != scaling_max_freq`), or enabled turbo (`intel_pstate/no_turbo == 0`) each emit a warning to stderr, once per run, persisted in `meta.json` and the run document's `environment_warnings` array. Missing sysfs paths (VMs without cpufreq, non-Intel machines) are skipped silently; other platforms are a no-op.
+
 Then each bench goes through:
 
 1. **Probe.** A doubling search finds an iteration count whose batch takes about `--slice` (default 5 ms, floor 100 µs). The probe's first round is a priming call whose timing is discarded, so a one-time init in the first body call (a `LazyLock` corpus read) cannot collapse the search to `iters = 1`; genuinely slow functions still settle there. The probe rounds double as the only warm-up.
@@ -198,7 +200,8 @@ Results live in a machine-local cache, never in `target/` or the repo:
 
 ```
 <user cache>/tourbillon/workspaces/<ws-key>/runs/<fingerprint>/
-  meta.json                 run identity: argv, session times, full-plan bench id list
+  meta.json                 run identity: argv, session times, full-plan bench id list,
+                            environment warnings when the census found any
   results/<bench-key>.json   one file per bench: raw samples, estimate, duration, clone share
   bin/bench-exec            cached executable copy, for replay interleave
 ```
@@ -340,7 +343,7 @@ Compare runs insert `Δ vs <fp>` and a verdict column after time/iter. Colors: g
 
 On narrow terminals the table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80-column compare table with notes, the note column drops instead of the id column collapsing.
 
-Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, `config` including the measured `timer_resolution_ns`, baseline), per-bench results with raw samples and provenance (`measured`/`cached`), an optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
+Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, `config` including the measured `timer_resolution_ns`, baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management), per-bench results with raw samples and provenance (`measured`/`cached`), an optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
 
 ## Flag reference
 

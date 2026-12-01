@@ -142,6 +142,10 @@ pub struct RunMeta {
     pub session_end: Option<u64>,
     /// Benchmark ids of this run.
     pub bench_ids: Vec<String>,
+    /// Environment warnings from the run-start census (DESIGN section
+    /// 3.1), e.g. an active CPU frequency scaling policy. Informational
+    /// only: absent (empty) on a quiet machine and on non-Linux.
+    pub environment_warnings: Vec<String>,
 }
 
 /// Newest cached executables kept by [`History::gc`] (DESIGN section 6.5).
@@ -570,6 +574,7 @@ mod tests {
             session_start: 1,
             session_end: Some(session_end),
             bench_ids: vec![],
+            environment_warnings: Vec::new(),
         }
     }
 

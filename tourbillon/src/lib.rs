@@ -84,6 +84,8 @@ pub mod types;
 
 pub use tourbillon_macros::{bench, bench_group, main};
 
+mod environment;
+
 /// Hidden argv marker dispatching a subprocess of this binary into worker
 /// mode (DESIGN section 5.1): the parent passes the plan index of the bench
 /// to serve as the next argument. The parent/child protocol is owned by the
@@ -707,6 +709,14 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         .filter(|bench| selected_by(cli, &bench.meta.id))
         .collect();
 
+    // Run-start environment census (DESIGN section 3.1): one warning line
+    // per unstable CPU frequency policy, once per run, on stderr; the
+    // warnings also persist with the run (meta.json, run document).
+    let env_warnings = environment::collect();
+    for warning in &env_warnings {
+        eprintln!("warning: {warning}");
+    }
+
     let cfg = {
         // Run-start clock calibration (DESIGN section 4.1): the measured
         // granularity feeds the probe clamp, the Tukey IQR floor, and
@@ -871,7 +881,15 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     };
 
     if let Some((history, fp)) = history.as_ref().zip(fp) {
-        persist_run(history, fp, exe.as_deref(), session_start, plan_ids, cli);
+        persist_run(
+            history,
+            fp,
+            exe.as_deref(),
+            session_start,
+            plan_ids,
+            cli,
+            env_warnings.clone(),
+        );
     }
 
     // A/B pairs (DESIGN section 5.5): every selected pair measures fresh,
@@ -956,6 +974,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             fingerprint: fp.map(history::Fingerprint::to_hex),
             config: cfg,
             compare_baseline: compare.as_ref().map(|target| target.fp.to_hex()),
+            environment_warnings: env_warnings,
         };
         let entries: Vec<json::ReportEntry> = results
             .iter()
@@ -1252,6 +1271,7 @@ fn persist_run(
     session_start: SystemTime,
     bench_ids: Vec<String>,
     cli: &cli::Cli,
+    env_warnings: Vec<String>,
 ) {
     let meta = history::RunMeta {
         fingerprint: fp,
@@ -1264,6 +1284,7 @@ fn persist_run(
         session_start: unix_secs(session_start),
         session_end: Some(unix_secs(SystemTime::now())),
         bench_ids,
+        environment_warnings: env_warnings,
     };
     if let Err(err) = history.save_meta(&fp, &meta) {
         eprintln!("warning: cannot persist run metadata: {err}");

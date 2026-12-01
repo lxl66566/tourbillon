@@ -60,7 +60,7 @@ pub fn result_from_json(value: &serde_json::Value) -> Option<StoredResult> {
 
 /// Serialize run metadata (`meta.json`); informational only.
 pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "fingerprint": meta.fingerprint.to_hex(),
         "harness_version": &meta.harness_version,
@@ -74,7 +74,14 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
             "arch": std::env::consts::ARCH,
         },
         "bench_ids": &meta.bench_ids,
-    })
+    });
+    // Additive since schema version 1: a quiet machine (and every
+    // non-Linux platform) writes no census field, so the document shape
+    // is unchanged when there is nothing to say.
+    if !meta.environment_warnings.is_empty() {
+        value["environment_warnings"] = serde_json::json!(&meta.environment_warnings);
+    }
+    value
 }
 
 /// Latest session timestamp for `--compare latest` resolution: the session
@@ -647,6 +654,9 @@ mod tests {
             session_start: 100,
             session_end: Some(200),
             bench_ids: vec!["a/b".into(), "c".into()],
+            environment_warnings: vec![
+                "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".into(),
+            ],
         };
         let value = meta_to_json(&meta);
         for key in [
@@ -659,10 +669,18 @@ mod tests {
             "session_end",
             "host",
             "bench_ids",
+            "environment_warnings",
         ] {
             assert!(value.get(key).is_some(), "missing `{key}`");
         }
         assert_eq!(meta_session_end(&value), Some(200));
+        // The census field is additive: absent when there was nothing to
+        // say, tolerated when reads never knew it.
+        let quiet = RunMeta {
+            environment_warnings: Vec::new(),
+            ..meta
+        };
+        assert!(meta_to_json(&quiet).get("environment_warnings").is_none());
 
         // In-progress run: fall back to the session start.
         let mut value = value;
