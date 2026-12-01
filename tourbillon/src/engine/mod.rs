@@ -17,6 +17,7 @@ pub use compare::{
 mod clock;
 mod compare;
 mod probe;
+mod rusage;
 mod solo;
 mod stats;
 

@@ -559,6 +559,7 @@ mod tests {
                 },
                 note: Note::Imprecise,
                 clone_share: None,
+                kernel_share: None,
             },
             1_700_000_000,
             1_000_000_000,

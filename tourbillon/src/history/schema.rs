@@ -46,6 +46,11 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
     if let Some(share) = outcome.clone_share {
         value["clone_share"] = serde_json::json!(share);
     }
+    // Optional since schema version 1: absent when no kernel share was
+    // measured (non-Unix platforms, degenerate sampling).
+    if let Some(share) = outcome.kernel_share {
+        value["kernel_share"] = serde_json::json!(share);
+    }
     if let Some(comparison) = &result.comparison {
         value["comparison"] = comparison_to_json(comparison);
     }
@@ -185,6 +190,9 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     // nothing (by-ref shared input included); a non-number value reads
     // as absent.
     let clone_share = value.get("clone_share").and_then(serde_json::Value::as_f64);
+    let kernel_share = value
+        .get("kernel_share")
+        .and_then(serde_json::Value::as_f64);
     let started_at = get_u64(value, "started_at")?;
     let duration_ns = get_u64(value, "duration_ns")?;
     let comparison = match value.get("comparison") {
@@ -197,6 +205,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
             samples: SampleSet { iters, ns },
             note,
             clone_share,
+            kernel_share,
         },
         id,
         config_hash,
@@ -442,6 +451,7 @@ mod tests {
                 },
                 note: Note::Imprecise,
                 clone_share: None,
+                kernel_share: None,
             },
             1_700_000_000,
             5_000_000,
@@ -519,6 +529,39 @@ mod tests {
         value["clone_share"] = json!("garbage");
         assert_eq!(
             result_from_json(&value).expect("parse").outcome.clone_share,
+            None
+        );
+    }
+
+    #[test]
+    fn kernel_share_round_trips_and_stays_optional() {
+        // Same persistence discipline as the clone share: exact fraction
+        // persisted, absent reads back as `None` (records written before
+        // the field, non-Unix platforms), garbage tolerated.
+        let mut stored = fixture_result(false);
+        stored.outcome.kernel_share = Some(0.0624);
+        let value = result_to_json(&stored);
+        assert_eq!(value["kernel_share"], 0.0624);
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        let mut value = result_to_json(&stored);
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("kernel_share");
+        assert_eq!(
+            result_from_json(&value)
+                .expect("parse")
+                .outcome
+                .kernel_share,
+            None
+        );
+        let mut value = result_to_json(&stored);
+        value["kernel_share"] = json!("garbage");
+        assert_eq!(
+            result_from_json(&value)
+                .expect("parse")
+                .outcome
+                .kernel_share,
             None
         );
     }

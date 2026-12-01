@@ -178,6 +178,8 @@ Then each bench goes through:
 
 The CI is a t-interval at `--confidence` (default 95%) over Tukey-trimmed samples (1.5×IQR fences). Raw untrimmed samples are always persisted; the estimate records how many were trimmed.
 
+On Unix, each bench's sampling is wrapped in a `getrusage` pair (two syscalls per bench): the kernel-mode fraction of the sampled wall time is reported as `kernel_share_pct`, and a share at or above 5% annotates the row `kernel N%` — the wall clock then counted page faults and syscalls, not the body. Non-Unix reports no share.
+
 Knobs and defaults:
 
 | Flag                      | Default             | Meaning                                  |
@@ -202,7 +204,8 @@ Results live in a machine-local cache, never in `target/` or the repo:
 <user cache>/tourbillon/workspaces/<ws-key>/runs/<fingerprint>/
   meta.json                 run identity: argv, session times, full-plan bench id list,
                             environment warnings when the census found any
-  results/<bench-key>.json   one file per bench: raw samples, estimate, duration, clone share
+  results/<bench-key>.json   one file per bench: raw samples, estimate, duration, clone and
+                            kernel shares
   bin/bench-exec            cached executable copy, for replay interleave
 ```
 
@@ -339,11 +342,11 @@ sort
 └─ insertion   │    611 ns  [610..612]     │       4
 ```
 
-Compare runs insert `Δ vs <fp>` and a verdict column after time/iter. Colors: green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color never` disables, `auto` follows the terminal. The note column appears only when at least one bench has one, and carries `imprecise` (cap hit), `too fast`, `cached`, `†cross-session` (with a footer explaining the low-confidence caveat), and `clone N%` (the shared-input clone share of the estimate at or above 5%; a significant share styles yellow).
+Compare runs insert `Δ vs <fp>` and a verdict column after time/iter. Colors: green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color never` disables, `auto` follows the terminal. The note column appears only when at least one bench has one, and carries `imprecise` (cap hit), `too fast`, `cached`, `†cross-session` (with a footer explaining the low-confidence caveat), `clone N%` (the shared-input clone share of the estimate at or above 5%; a significant share styles yellow), and `kernel N%` (kernel time at or above 5% of the sampled wall time).
 
 On narrow terminals the table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80-column compare table with notes, the note column drops instead of the id column collapsing.
 
-Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, `config` including the measured `timer_resolution_ns`, baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management), per-bench results with raw samples and provenance (`measured`/`cached`), an optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
+Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, `config` including the measured `timer_resolution_ns`, baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management), per-bench results with raw samples and provenance (`measured`/`cached`), an optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries), an optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
 
 ## Flag reference
 

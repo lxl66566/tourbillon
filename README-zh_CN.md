@@ -213,6 +213,8 @@ cargo bench -- --compare latest --json report.json --quiet
 - 每次运行开始时会测量时钟的真实粒度（约 1 ms 开销），并记入 JSON 运行文档的 `timer_resolution_ns` 字段。测量结果用于探测阶段的计时下限、离群值裁剪的下限和 `too_fast` 判定；在时钟较粗的机器（虚拟机常见）上会自动抬高默认 `--slice`，让单个样本跨越上千个时钟刻度。用户显式传入的 `--slice` 始终原样生效。
 - 在 Linux 上，每次运行开始会读取 sysfs，当 CPU 频率管理会干扰计时报出警告：非 `performance` 的 cpufreq governor、生效中的频率范围、或开启的 turbo。警告输出到 stderr，并随 `meta.json` 和 JSON 运行文档的 `environment_warnings` 字段持久化。缺失的 sysfs 路径（虚拟机、非 Intel 机器）静默跳过；其他平台为空操作。
 
+- 在 Unix 上，每个测试前后各做一次 `getrusage` 调用（共两次），测量采样墙上时间中内核态所占的比例。达到或超过 5% 时，表格行会标注 `kernel N%`，精确比例写入 JSON 文档的 `kernel_share_pct` 字段并随结果缓存：被缺页和系统调用占据的墙上时间测的不是函数体本身。非 Unix 平台不提供该比例。
+
 ## 注意事项与限制
 
 - 计时约定：函数体内的所有操作都会被计时。请用 `std::hint::black_box` 包住输入和输出，并保证测试逻辑是确定性的，否则 A/B 配对对比不成立。

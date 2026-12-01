@@ -31,5 +31,9 @@ xxhash-rust       = { workspace = true }
 [dev-dependencies]
 cargo-husky = { workspace = true }
 
+# getrusage for the kernel-time distortion signal (DESIGN section 4.5).
+[target."cfg(unix)".dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true

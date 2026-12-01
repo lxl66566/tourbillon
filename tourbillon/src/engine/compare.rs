@@ -12,7 +12,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{clock, probe, stats};
+use super::{clock, probe, rusage, stats};
 use crate::{
     error::Error,
     types::{
@@ -710,6 +710,9 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
     let min_timing = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
     let cand_iters = probe::probe(&mut |iters| time_n(iters, a), cfg.slice_ns, min_timing);
     let base_iters = probe::probe(&mut |iters| time_n(iters, b), cfg.slice_ns, min_timing);
+    // Kernel-time window: the interleaved sampling, after the arm probes
+    // (warm-up, DESIGN section 4.5).
+    let usage_before = rusage::Snapshot::take();
     let mut pairs = AlternatingPairs {
         cand: LocalBody { f: a },
         base: LocalBody { f: b },
@@ -721,6 +724,11 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
     // belongs to worker children. An internal invariant may assert.
     let stats =
         pair_loop(&mut pairs, cand_iters, base_iters, cfg).expect("in-process pairs cannot fail");
+    let sampled_wall_ns = stats
+        .cand_ns
+        .iter()
+        .chain(&stats.base_ns)
+        .fold(0u64, |acc, ns| acc.saturating_add(*ns));
     let mut cand_acc = stats::Welford::new();
     cand_acc.extend(
         &stats
@@ -757,6 +765,7 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
         pairs: stats.pairs,
         cand_samples: stats.cand_ns,
         base_samples: stats.base_ns,
+        kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), sampled_wall_ns),
     }
 }
 

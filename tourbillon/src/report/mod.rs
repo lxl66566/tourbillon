@@ -82,26 +82,54 @@ fn name_cell(id: &str, group_prefix: Option<&str>, is_last_in_group: bool) -> Ce
     )
 }
 
-/// Note text and style for the note column, with the clone-share
-/// annotation appended when the share is significant (DESIGN section
-/// 4.4). A significant share styles yellow: it is the actionable
-/// signal, stronger than a provenance note.
-fn note_label(note: Note, clone_share: Option<f64>) -> (String, Option<Style>) {
+/// Note text and style for the note column, with the clone-share and
+/// kernel-share annotations appended when they are significant (DESIGN
+/// sections 4.4 and 4.5). A significant share styles yellow: it is the
+/// actionable signal, stronger than a provenance note.
+fn note_label(
+    note: Note,
+    clone_share: Option<f64>,
+    kernel_share: Option<f64>,
+) -> (String, Option<Style>) {
     let (text, style) = match note {
         Note::None => (String::new(), None),
         Note::Imprecise => ("imprecise".to_owned(), Some(Style::Dim)),
         Note::TooFast => ("too fast".to_owned(), Some(Style::Dim)),
         Note::Cached => ("cached".to_owned(), Some(Style::Yellow)),
     };
-    let Some(share) = clone_share else {
+    let (text, style) = annotate(
+        text,
+        style,
+        clone_share,
+        "clone",
+        CLONE_SHARE_NOTE_THRESHOLD,
+    );
+    annotate(
+        text,
+        style,
+        kernel_share,
+        "kernel",
+        KERNEL_SHARE_NOTE_THRESHOLD,
+    )
+}
+
+/// Append a `{label} N%` annotation for a share at or above its
+/// threshold. Whole percent: the annotation informs, the JSON field
+/// carries the exact value.
+fn annotate(
+    text: String,
+    style: Option<Style>,
+    share: Option<f64>,
+    label: &str,
+    threshold: f64,
+) -> (String, Option<Style>) {
+    let Some(share) = share else {
         return (text, style);
     };
-    if share < CLONE_SHARE_NOTE_THRESHOLD {
+    if share < threshold {
         return (text, style);
     }
-    // Whole percent: the annotation informs, the JSON field carries the
-    // exact value.
-    let annotation = format!("clone {:.0}%", share * 100.0);
+    let annotation = format!("{label} {:.0}%", share * 100.0);
     let text = if text.is_empty() { annotation } else { format!("{text} {annotation}") };
     (text, Some(Style::Yellow))
 }
@@ -112,13 +140,22 @@ fn note_label(note: Note, clone_share: Option<f64>) -> (String, Option<Style>) {
 /// only.
 const CLONE_SHARE_NOTE_THRESHOLD: f64 = 0.05;
 
+/// Kernel-share annotation threshold (DESIGN section 4.5): kernel time at
+/// or above this fraction of the sampled wall time annotates the row.
+/// Below it the share stays in the JSON document only.
+const KERNEL_SHARE_NOTE_THRESHOLD: f64 = 0.05;
+
 /// Whether a row needs the note column: an explicit note, or a
-/// significant clone-share annotation (DESIGN section 4.4).
+/// significant clone-share or kernel-share annotation (DESIGN sections
+/// 4.4 and 4.5).
 fn note_present(outcome: &BenchOutcome) -> bool {
     outcome.note != Note::None
         || outcome
             .clone_share
             .is_some_and(|share| share >= CLONE_SHARE_NOTE_THRESHOLD)
+        || outcome
+            .kernel_share
+            .is_some_and(|share| share >= KERNEL_SHARE_NOTE_THRESHOLD)
 }
 
 /// Verdict text and style for the verdict cell (DESIGN section 5.3):
@@ -305,7 +342,8 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
                 Align::Right,
             ));
             if has_notes {
-                let (label, style) = note_label(outcome.note, outcome.clone_share);
+                let (label, style) =
+                    note_label(outcome.note, outcome.clone_share, outcome.kernel_share);
                 cells.push(label_cell(&label, style));
             }
             table.push(cells);
@@ -505,7 +543,8 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         Cell::new(comparison.pairs.to_string(), Align::Right),
                     ]);
                     if has_notes {
-                        let (note, note_style) = note_label(outcome.note, outcome.clone_share);
+                        let (note, note_style) =
+                            note_label(outcome.note, outcome.clone_share, outcome.kernel_share);
                         let note_text = match (note.is_empty(), is_cross) {
                             (false, true) => format!("{note} †cross-session"),
                             (true, true) => "†cross-session".to_owned(),
@@ -779,6 +818,7 @@ mod tests {
             },
             note,
             clone_share: None,
+            kernel_share: None,
         }
     }
 
@@ -1010,6 +1050,7 @@ sort
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
+            kernel_share: None,
         };
         let rows = [
             (
@@ -1132,6 +1173,7 @@ sort
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
+            kernel_share: None,
         })
     }
 
@@ -1165,6 +1207,35 @@ edge
 setup
 ├─ cheap    │    1.5 ms  [1.4..1.6] │      48 │
 └─ heavy    │    300 µs  [290..310] │      60 │ cached clone 97%";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn kernel_share_annotates_only_when_significant() {
+        // A syscall-heavy row annotates `kernel N%`; a small kernel
+        // fraction and a plain bench stay clean; the annotation composes
+        // with the clone share and a provenance note.
+        let mut heavy = outcome(300_000.0, 290_000.0, 310_000.0, 60, Note::Cached);
+        heavy.kernel_share = Some(0.31);
+        heavy.clone_share = Some(0.97);
+        let mut light = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
+        light.kernel_share = Some(0.02);
+        let mut boundary = outcome(890.0, 885.0, 896.0, 60, Note::None);
+        boundary.kernel_share = Some(0.05);
+        let rows = [
+            (meta("heavy", &["setup"]), heavy),
+            (meta("light", &["setup"]), light),
+            (meta("boundary", &["edge"]), boundary),
+        ];
+        let out = solo_table(&rows).render(120, false);
+        let expected = "\
+benchmark   │ time/iter  95% CI     │ samples │ note
+────────────┼───────────────────────┼─────────┼────────────────────────────
+edge
+└─ boundary │    890 ns  [885..896] │      60 │ kernel 5%
+setup
+├─ heavy    │    300 µs  [290..310] │      60 │ cached clone 97% kernel 31%
+└─ light    │    1.5 ms  [1.4..1.6] │      48 │";
         assert_eq!(out, expected);
     }
 

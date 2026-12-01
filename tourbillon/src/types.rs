@@ -42,6 +42,13 @@ pub struct BenchOutcome {
     /// degenerate (`Note::TooFast`).
     /// Informational only: it never adjusts the estimate.
     pub clone_share: Option<f64>,
+    /// Kernel-time share of the sampled wall time: the fraction this
+    /// process spent in kernel mode during the bench's sampling, on
+    /// Unix (`getrusage`, DESIGN section 4.5); `None` on other platforms
+    /// and when nothing was sampled. A significant share means the wall
+    /// clock counted kernel work — page faults, syscalls — not the bench
+    /// body. Informational only: it never adjusts the estimate.
+    pub kernel_share: Option<f64>,
 }
 
 /// Annotation on a measured benchmark.
@@ -193,6 +200,10 @@ pub struct AbOutcome {
     pub cand_samples: Vec<u64>,
     /// Raw baseline-side wall time per pair, in ns, in pair order.
     pub base_samples: Vec<u64>,
+    /// Kernel-time share of the pair's sampled wall time, measured
+    /// around the whole interleaved pair measurement (`getrusage`,
+    /// DESIGN section 4.5); `None` on non-Unix platforms.
+    pub kernel_share: Option<f64>,
 }
 
 /// Measurement-affecting knobs plus the measured clock granularity.

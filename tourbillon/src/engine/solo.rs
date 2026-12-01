@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use super::{clock, probe, stats};
+use super::{clock, probe, rusage, stats};
 use crate::types::{BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, Note, SampleSet};
 
 /// Samples collected between stopping checks. Four is the smallest batch
@@ -85,6 +85,9 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
     );
     let mut ns: Vec<u64> = Vec::new();
     let mut elapsed_ns = 0u64;
+    // Kernel-time window: the sampling loop only — probe rounds are
+    // warm-up (DESIGN section 4.5).
+    let usage_before = rusage::Snapshot::take();
     let (estimate, note) = loop {
         for _ in 0..BATCH_LEN {
             let t = measure(iters);
@@ -116,6 +119,7 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
         // Attached by the dispatch layer for cloning shared-input
         // entries (DESIGN section 4.4); the engine measures the body only.
         clone_share: None,
+        kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), elapsed_ns),
     }
 }
 

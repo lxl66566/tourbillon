@@ -28,8 +28,9 @@
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
 //!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, `pairs`,
-//!   `cand_samples`, `base_samples` (raw per-pair wall times; pairs persist nowhere else, so the
-//!   run document carries the raw data).
+//!   `kernel_share_pct` (optional; percent of the pair's sampled wall time spent in kernel mode,
+//!   DESIGN 4.5), `cand_samples`, `base_samples` (raw per-pair wall times; pairs persist nowhere
+//!   else, so the run document carries the raw data).
 
 use std::{
     io::{self, Write},
@@ -151,6 +152,12 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         // Percent units, matching the document's `pct` fields; the
         // persisted record stores the fraction (DESIGN section 4.4).
         value["clone_share_pct"] = json!(share * 100.0);
+    }
+    if let Some(share) = outcome.kernel_share {
+        // Percent of the sampled wall time spent in kernel mode (DESIGN
+        // section 4.5); percent units for consistency with the other
+        // shares.
+        value["kernel_share_pct"] = json!(share * 100.0);
     }
     if let Some(comparison) = entry.comparison {
         value["comparison"] = comparison_value(comparison);
@@ -303,6 +310,11 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         outcome.inconclusive_reason,
         outcome.confirmation.as_ref(),
     );
+    if let Some(share) = outcome.kernel_share {
+        // Percent of the pair's sampled wall time spent in kernel mode
+        // (DESIGN section 4.5).
+        value["kernel_share_pct"] = json!(share * 100.0);
+    }
     if let Some(tp) = throughput {
         value["throughput"] = throughput_value(tp, tp.per_sec(outcome.cand_mean));
     }
@@ -393,6 +405,7 @@ mod tests {
             },
             note,
             clone_share: None,
+            kernel_share: None,
         }
     }
 
@@ -507,6 +520,7 @@ mod tests {
             pairs: 24,
             cand_samples: vec![49_000; 24],
             base_samples: vec![460_000; 24],
+            kernel_share: None,
         };
         let rows = [(
             BenchMeta {
@@ -644,6 +658,7 @@ mod tests {
             pairs: 4,
             cand_samples: vec![800; 4],
             base_samples: vec![400; 4],
+            kernel_share: None,
         };
         let meta = BenchMeta {
             id: "pair".to_owned(),
@@ -693,6 +708,72 @@ mod tests {
             results[1].get("clone_share_pct").is_none(),
             "entries without a shared input carry no share"
         );
+    }
+
+    #[test]
+    fn kernel_share_pct_is_optional_and_in_percent() {
+        // Same shape as the clone share: percent units in the run
+        // document, present only on rows where a share was measured.
+        let mut heavy = outcome(Note::None);
+        heavy.kernel_share = Some(0.0625);
+        let entries = [
+            ReportEntry {
+                id: "setup/heavy",
+                outcome: &heavy,
+                comparison: None,
+                throughput: None,
+            },
+            ReportEntry {
+                id: "plain",
+                outcome: &outcome(Note::None),
+                comparison: None,
+                throughput: None,
+            },
+        ];
+        let info = RunInfo {
+            session_start: None,
+            fingerprint: None,
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: Vec::new(),
+        };
+        let doc = run_document(&info, &entries);
+        let results = doc["results"].as_array().expect("results");
+        assert_eq!(results[0]["kernel_share_pct"], 6.25);
+        assert!(
+            results[1].get("kernel_share_pct").is_none(),
+            "rows without a measurement carry no share"
+        );
+
+        // A/B pair records carry the pair-level share the same way.
+        let ab = AbOutcome {
+            id: "pair".to_owned(),
+            candidate: "pair/candidate".to_owned(),
+            baseline: "pair/baseline".to_owned(),
+            cand_iters: 8,
+            base_iters: 8,
+            cand_mean: 100.0,
+            cand_ci: (90.0, 110.0),
+            diff_mean: -50.0,
+            pct: -50.0,
+            ci: (-60.0, -40.0),
+            confidence: 0.95,
+            verdict: Verdict::Improved,
+            inconclusive_reason: None,
+            confirmation: None,
+            pairs: 4,
+            cand_samples: vec![800; 4],
+            base_samples: vec![400; 4],
+            kernel_share: Some(0.09),
+        };
+        let meta = BenchMeta {
+            id: "pair".to_owned(),
+            group: Vec::new(),
+            index: 0,
+            throughput: None,
+        };
+        let doc = run_document_with_ab(&info, &[], &[(meta, ab)]);
+        assert_eq!(doc["ab"][0]["kernel_share_pct"], 9.0);
     }
 
     #[test]

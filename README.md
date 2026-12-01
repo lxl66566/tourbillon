@@ -215,6 +215,8 @@ cargo bench -- --compare latest --json report.json --quiet
 - The clock's real granularity is measured once per run (~1 ms) and recorded as `timer_resolution_ns` in the JSON run document. It feeds the probe's timing clamp, the outlier-trim floor, and the `too_fast` detection; on a coarse clock (VM tick territory) the default `--slice` is raised so one sample spans a thousand ticks. An explicit `--slice` is always respected as parsed.
 - On Linux, a once-per-run sysfs census warns when CPU frequency management would distort timings: a non-`performance` cpufreq governor, an active scaling range, or enabled turbo. Warnings go to stderr and persist in `meta.json` and the JSON run document (`environment_warnings`). Missing sysfs paths (VMs, non-Intel machines) are skipped silently; other platforms are a no-op.
 
+- On Unix, two `getrusage` syscalls per bench measure how much of its sampled wall time the process spent in kernel mode. At or above 5% the row is annotated `kernel N%` and the exact share is reported as `kernel_share_pct` in the JSON document and cached with the result: a wall clock dominated by page faults and syscalls is not measuring the bench body. Non-Unix platforms report no share.
+
 ## Notes and limitations
 
 - **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing.
