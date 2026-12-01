@@ -119,6 +119,71 @@ pub struct ComparisonOutcome {
     pub b_samples: Vec<u64>,
 }
 
+/// One measured bench of a run: its identity, outcome, and its
+/// comparison against the stored baseline when the run compared.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchRow {
+    pub meta: BenchMeta,
+    pub outcome: BenchOutcome,
+    pub comparison: Option<ComparisonOutcome>,
+}
+
+/// A verdict-bearing record of a comparison or A/B pair whose change
+/// verdict the confirmation settles.
+pub(crate) trait Settleable {
+    /// The first-draw verdict and percent effect.
+    fn first_draw(&self) -> (Verdict, f64);
+    /// The slots the settlement writes: the settled verdict, the
+    /// confirmation record, and the inconclusive reason.
+    fn settle_slots(
+        &mut self,
+    ) -> (
+        &mut Verdict,
+        &mut Option<Confirmation>,
+        &mut Option<InconclusiveReason>,
+    );
+}
+
+impl Settleable for ComparisonOutcome {
+    fn first_draw(&self) -> (Verdict, f64) {
+        (self.verdict, self.pct)
+    }
+
+    fn settle_slots(
+        &mut self,
+    ) -> (
+        &mut Verdict,
+        &mut Option<Confirmation>,
+        &mut Option<InconclusiveReason>,
+    ) {
+        (
+            &mut self.verdict,
+            &mut self.confirmation,
+            &mut self.inconclusive_reason,
+        )
+    }
+}
+
+impl Settleable for AbOutcome {
+    fn first_draw(&self) -> (Verdict, f64) {
+        (self.verdict, self.pct)
+    }
+
+    fn settle_slots(
+        &mut self,
+    ) -> (
+        &mut Verdict,
+        &mut Option<Confirmation>,
+        &mut Option<InconclusiveReason>,
+    ) {
+        (
+            &mut self.verdict,
+            &mut self.confirmation,
+            &mut self.inconclusive_reason,
+        )
+    }
+}
+
 /// Comparison verdict, derived from the reported CI position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {

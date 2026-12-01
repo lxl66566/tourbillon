@@ -99,17 +99,22 @@ pub use tourbillon_macros::{bench, bench_group, main};
 
 mod environment;
 mod stdio;
+mod workspace;
+
+use workspace::{git_annotation, workspace_root};
 
 /// Hidden argv marker dispatching a subprocess of this binary into worker
 /// mode (DESIGN section 5.1): the parent passes the plan index of the bench
 /// to serve as the next argument. The parent/child protocol is owned by the
 /// engine; this crate only dispatches.
 pub use crate::engine::WORKER_ARG;
+use crate::types::Settleable;
 pub use crate::{
     error::Error,
     types::{
-        AbOutcome, BenchFn, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation,
-        Estimate, InconclusiveReason, MeasureConfig, Note, SampleSet, Throughput, Verdict,
+        AbOutcome, BenchFn, BenchMeta, BenchOutcome, BenchRow, CompareMode, ComparisonOutcome,
+        Confirmation, Estimate, InconclusiveReason, MeasureConfig, Note, SampleSet, Throughput,
+        Verdict,
     },
 };
 
@@ -697,6 +702,14 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
         );
         return 2;
     }
+    if cli.log {
+        // `--log` reads the workspace history store, which may hold runs
+        // of other bench binaries of the workspace, so it browses
+        // independently of this binary's registry — including an empty
+        // one.
+        print_run_log();
+        return 0;
+    }
     if benches.is_empty() {
         // stderr: stdout stays reserved for report tables and the
         // `--json -` document, which must stay pure JSON on every path.
@@ -704,10 +717,6 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
             "no benches registered — if your benches are in src/, run with --features bench (see \
              the tourbillon README)"
         );
-        return 0;
-    }
-    if cli.log {
-        print_run_log();
         return 0;
     }
     if cli.list {
@@ -760,13 +769,15 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
     let isolated = stdio::isolate_worker_stdio();
     let mut body = (bench.start)();
     let result = match isolated {
-        Ok((reader, writer)) => serve(reader, writer, &bench.meta.id, frame.as_ref(), &mut *body),
+        Ok((reader, writer)) => {
+            engine::worker_serve(reader, writer, &bench.meta.id, frame.as_ref(), &mut *body)
+        },
         Err(err) => {
             eprintln!(
                 "worker warning: cannot isolate stdio ({err}); the bench body's own I/O may \
                  disturb the RPC channel"
             );
-            serve(
+            engine::worker_serve(
                 std::io::stdin().lock(),
                 std::io::stdout().lock(),
                 &bench.meta.id,
@@ -782,18 +793,6 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
             2
         },
     }
-}
-
-/// `run_worker`'s serve call, generic over the protocol streams: the
-/// isolated ones, or the global stdio of the degraded path.
-fn serve<R: std::io::BufRead, W: std::io::Write>(
-    reader: R,
-    writer: W,
-    bench_id: &str,
-    frame: Option<&engine::Frame>,
-    body: BenchFn<'_>,
-) -> Result<(), Error> {
-    engine::worker_serve(reader, writer, bench_id, frame, body)
 }
 
 /// The full run plan (DESIGN section 3): all benchmarks in dispatch order —
@@ -913,62 +912,39 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
     (benches, pairs)
 }
 
-/// Order results and pair records by group path then id — the same
-/// order the tables render — so the JSON document and the printed run
-/// agree row for row.
-fn order_for_report(
-    results: &mut Vec<(BenchMeta, BenchOutcome)>,
-    comparisons: &mut Vec<Option<ComparisonOutcome>>,
-    ab_rows: &mut [(BenchMeta, AbOutcome)],
-) {
-    let mut zipped: Vec<_> = std::mem::take(results)
-        .into_iter()
-        .zip(std::mem::take(comparisons))
-        .collect();
-    zipped.sort_by(|a, b| {
-        a.0.0
+/// Order row records and pair records by group path then id — the
+/// same order the tables render — so the JSON document and the printed
+/// run agree row for row.
+fn order_for_report(rows: &mut [BenchRow], ab_rows: &mut [(BenchMeta, AbOutcome)]) {
+    rows.sort_by(|a, b| {
+        a.meta
             .group
-            .cmp(&b.0.0.group)
-            .then_with(|| a.0.0.id.cmp(&b.0.0.id))
+            .cmp(&b.meta.group)
+            .then_with(|| a.meta.id.cmp(&b.meta.id))
     });
-    for ((meta, outcome), comparison) in zipped {
-        results.push((meta, outcome));
-        comparisons.push(comparison);
-    }
     ab_rows.sort_by(|a, b| a.0.group.cmp(&b.0.group).then_with(|| a.0.id.cmp(&b.0.id)));
 }
 
 /// Run document metadata (DESIGN 7.2): the same best-effort annotations
 /// as `meta.json`, plus the resolved and user-facing baseline labels of
 /// a compare run. All informational; none participates in any key.
-#[allow(clippy::too_many_arguments)]
-fn json_run_info(
-    session_start: SystemTime,
-    fingerprint: Option<history::Fingerprint>,
-    config_hash: history::ConfigHash,
-    compare: Option<&CompareTarget>,
-    cli: &cli::Cli,
-    removed: Vec<String>,
-    bench_ids: Vec<String>,
-    config: MeasureConfig,
-    environment_warnings: Vec<String>,
-) -> json::RunInfo {
+fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
     json::RunInfo {
-        session_start: Some(session_start),
+        session_start: Some(inputs.session_start),
         session_end: Some(SystemTime::now()),
-        fingerprint: fingerprint.map(history::Fingerprint::to_hex),
+        fingerprint: inputs.fingerprint.map(history::Fingerprint::to_hex),
         harness_version: env!("CARGO_PKG_VERSION").to_owned(),
         // Not observable without spawning a compiler; left null rather
         // than guessed, matching `meta.json`.
         toolchain: None,
         argv: std::env::args().collect(),
-        bench_ids,
-        config_hash: config_hash.to_hex(),
-        compare_baseline: compare.map(|target| target.fp.to_hex()),
+        bench_ids: inputs.bench_ids,
+        config_hash: inputs.config_hash.to_hex(),
+        compare_baseline: inputs.compare.map(|target| target.fp.to_hex()),
         compare_baseline_label: cli.compare.clone(),
-        removed,
-        config,
-        environment_warnings,
+        removed: inputs.removed,
+        config: inputs.config,
+        environment_warnings: inputs.environment_warnings,
     }
 }
 
@@ -976,21 +952,6 @@ fn json_run_info(
 fn report_fatal(err: &Error, color: cli::ColorMode) -> i32 {
     let _ = report::report_error(&mut std::io::stderr(), err, color);
     2
-}
-
-/// Measure one bench, exiting with the reported error on an invalid
-/// config. The CLI validates what it parses, so the error path guards
-/// programmatic use of the engine API.
-fn measure_or_exit(
-    meta: &BenchMeta,
-    body: BenchFn<'_>,
-    cfg: &MeasureConfig,
-    color: cli::ColorMode,
-) -> BenchOutcome {
-    match engine::measure(meta, body, cfg) {
-        Ok(outcome) => outcome,
-        Err(err) => std::process::exit(report_fatal(&err, color)),
-    }
 }
 
 /// One run: filter, resume-or-measure each selected bench, persist each
@@ -1144,12 +1105,11 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         );
     }
 
-    let mut results: Vec<(BenchMeta, BenchOutcome)> = Vec::with_capacity(selected.len());
+    let mut rows: Vec<BenchRow> = Vec::with_capacity(selected.len());
     // Per-draw layout pad lengths for spawned comparison workers
     // (Mytkowicz): one RNG per run, so every draw samples a fresh
     // length.
     let mut layout_pad = engine::LayoutPadRng::from_clock();
-    let mut comparisons: Vec<Option<ComparisonOutcome>> = Vec::with_capacity(selected.len());
     // Body I/O isolation for the in-process measurement section (solo
     // benches, clone probes, and A/B pair arms run here): stdout points
     // at stderr for as long as any body can run, so a bench body's
@@ -1164,7 +1124,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             done += 1;
             eprintln!("[{done}/{total}] {}", bench.meta.id);
         }
-        let (meta, outcome, comparison) = measure_bench(
+        let row = match measure_bench(
             bench,
             cli,
             &cfg,
@@ -1173,9 +1133,11 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             fp,
             compare.as_ref(),
             &mut layout_pad,
-        );
-        comparisons.push(comparison);
-        results.push((meta, outcome));
+        ) {
+            Ok(row) => row,
+            Err(err) => return report_fatal(&err, cli.color),
+        };
+        rows.push(row);
     }
 
     // Baseline-only benches, from the ids the comparison target
@@ -1203,7 +1165,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // meaningless to resume (always re-measured).
     let mut ab_rows = run_ab_pairs(cli, selected_pairs, &cfg, &mut layout_pad, total, &mut done);
 
-    order_for_report(&mut results, &mut comparisons, &mut ab_rows);
+    order_for_report(&mut rows, &mut ab_rows);
 
     // Run-end bookkeeping (DESIGN sections 6.3-6.5): the session end is
     // recorded after the A/B pairs — the pairs are part of the run —
@@ -1227,13 +1189,13 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     // Any regressed verdict exits 1 (DESIGN section 9).
     let exit = i32::from(
-        comparisons
+        rows.iter().any(|row| {
+            row.comparison
+                .as_ref()
+                .is_some_and(|comparison| comparison.verdict == Verdict::Regressed)
+        }) || ab_rows
             .iter()
-            .flatten()
-            .any(|comparison| comparison.verdict == Verdict::Regressed)
-            || ab_rows
-                .iter()
-                .any(|(_, outcome)| outcome.verdict == Verdict::Regressed),
+            .any(|(_, outcome)| outcome.verdict == Verdict::Regressed),
     );
     // Measurement is over: stdout carries the reports again.
     drop(stdout_guard);
@@ -1254,14 +1216,9 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 cli.compare.as_deref().unwrap_or_default(),
                 &target.fp.to_hex()[..8]
             );
-            report::report_compare(
-                &mut out,
-                &report_rows(&results, &comparisons, &removed),
-                &label,
-                cli.color,
-            )
+            report::report_compare(&mut out, &report_rows(&rows, &removed), &label, cli.color)
         } else {
-            report::report_solo(&mut out, &results, cli.color)
+            report::report_solo(&mut out, &rows, cli.color)
         };
         if let Err(err) = reported {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
@@ -1277,24 +1234,25 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     if let Some(path) = &cli.json {
         let info = json_run_info(
-            session_start,
-            fp,
-            chash,
-            compare.as_ref(),
+            RunInfoInputs {
+                session_start,
+                fingerprint: fp,
+                config_hash: chash,
+                compare: compare.as_ref(),
+                removed,
+                bench_ids: plan_ids_for_json,
+                config: cfg,
+                environment_warnings: env_warnings,
+            },
             cli,
-            removed,
-            plan_ids_for_json,
-            cfg,
-            env_warnings,
         );
-        let entries: Vec<json::ReportEntry> = results
+        let entries: Vec<json::ReportEntry> = rows
             .iter()
-            .zip(&comparisons)
-            .map(|((meta, outcome), comparison)| json::ReportEntry {
-                id: meta.id.as_str(),
-                outcome,
-                comparison: comparison.as_ref(),
-                throughput: meta.throughput,
+            .map(|row| json::ReportEntry {
+                id: row.meta.id.as_str(),
+                outcome: &row.outcome,
+                comparison: row.comparison.as_ref(),
+                throughput: row.meta.throughput,
             })
             .collect();
         let doc = json::run_document_with_ab(&info, &entries, &ab_rows);
@@ -1458,6 +1416,19 @@ impl CompareTarget {
     }
 }
 
+/// The run facts gathered once at run start, grouped so
+/// [`json_run_info`]'s call site stays flat.
+struct RunInfoInputs<'a> {
+    session_start: SystemTime,
+    fingerprint: Option<history::Fingerprint>,
+    config_hash: history::ConfigHash,
+    compare: Option<&'a CompareTarget>,
+    removed: Vec<String>,
+    bench_ids: Vec<String>,
+    config: MeasureConfig,
+    environment_warnings: Vec<String>,
+}
+
 /// Resolve `--compare <fp-prefix|latest>` into a [`CompareTarget`].
 /// Comparison needs the candidate's own identity, so a stateless run (no
 /// history or fingerprint) cannot compare.
@@ -1607,23 +1578,15 @@ fn compare_bench(
         },
         Err(err) => return Err(err),
     };
-    let (settled, confirmation) = settle(
+    settle_outcome(
+        &mut comparison,
         &meta.id,
-        comparison.verdict,
-        comparison.pct,
         first_cost_ns,
         1,
         confirm_draws,
         cfg,
         || live().map(|(drawn, _)| engine::ConfirmDraw::from(&drawn)),
     );
-    comparison.verdict = settled;
-    comparison.confirmation = confirmation;
-    if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
-        (settled, &comparison.confirmation)
-    {
-        comparison.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
-    }
     Ok(Some(comparison))
 }
 
@@ -1634,7 +1597,6 @@ fn compare_bench(
 /// never stand in for it. The pair record goes to the run document only:
 /// the arms persist their solo results like any bench, and the ratio
 /// itself is meaningless to resume (always re-measured).
-#[allow(clippy::too_many_arguments)]
 fn run_ab_pairs(
     cli: &cli::Cli,
     pairs: Vec<PlannedAbPair>,
@@ -1665,10 +1627,9 @@ fn run_ab_pairs(
         let started = Instant::now();
         let mut outcome = engine::compare_arms_copies(cand, base, cfg);
         let first_cost_ns = elapsed_ns_since(started);
-        let (settled, confirmation) = settle(
+        settle_outcome(
+            &mut outcome,
             &pair.meta.id,
-            outcome.verdict,
-            outcome.pct,
             first_cost_ns,
             copies,
             cli.confirm_draws,
@@ -1679,13 +1640,6 @@ fn run_ab_pairs(
                     .map(|drawn| engine::ConfirmDraw::from(&drawn))
             },
         );
-        outcome.verdict = settled;
-        outcome.confirmation = confirmation;
-        if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
-            (settled, &outcome.confirmation)
-        {
-            outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
-        }
         outcome.id.clone_from(&pair.meta.id);
         outcome.candidate.clone_from(&pair.candidate.id);
         outcome.baseline.clone_from(&pair.baseline.id);
@@ -1697,8 +1651,9 @@ fn run_ab_pairs(
 /// One bench of the run (DESIGN sections 6.4-6.6): resume-or-measure,
 /// checkpoint the result, pair it against its stored baseline, and
 /// enrich the persisted record with the comparison. Returns the bench's
-/// identity, outcome, and comparison (the latter `None` when the row
-/// renders without one).
+/// row record (`comparison` `None` when the row renders without one);
+/// a measurement error (an invalid engine config) propagates to the run
+/// loop.
 fn measure_bench(
     bench: PlannedBench,
     cli: &cli::Cli,
@@ -1708,7 +1663,7 @@ fn measure_bench(
     fp: Option<history::Fingerprint>,
     compare: Option<&CompareTarget>,
     layout_pad: &mut engine::LayoutPadRng,
-) -> (BenchMeta, BenchOutcome, Option<ComparisonOutcome>) {
+) -> Result<BenchRow, Error> {
     // Selection is past, so the deferred throughput can resolve
     // safely: only measured or reported benches evaluate their
     // thunks (see [`DeferredThroughput`]).
@@ -1751,7 +1706,7 @@ fn measure_bench(
     } else {
         let mut body = (bench.start)();
         let started = SystemTime::now();
-        let mut outcome = measure_or_exit(&meta, &mut *body, cfg, cli.color);
+        let mut outcome = engine::measure(&meta, &mut *body, cfg)?;
         attach_clone_share(bench.clone_probe, &mut outcome, cfg);
         if let Some((history, fp)) = history.zip(fp) {
             let result = history::StoredResult::new(
@@ -1831,7 +1786,11 @@ fn measure_bench(
             eprintln!("warning: cannot persist `{}`: {err}", meta.id);
         }
     }
-    (meta, outcome, comparison)
+    Ok(BenchRow {
+        meta,
+        outcome,
+        comparison,
+    })
 }
 
 /// Monotonic nanoseconds since `started`, saturating at `u64::MAX`.
@@ -1840,21 +1799,23 @@ fn elapsed_ns_since(started: Instant) -> u64 {
 }
 
 /// Settle a change verdict against confirmation draws in fresh
-/// processes. The returned record reports what the confirmation did;
-/// the first-draw verdict stands unless a redraw disagreed, which
-/// downgrades it to `inconclusive`. A failed redraw keeps the
-/// single-draw verdict under a warning: the failure is environmental.
-/// `draws` is the `--confirm-draws` count (0 disables).
-fn settle(
+/// processes, writing the settled verdict, the confirmation record,
+/// and — when a redraw downgraded the verdict to `inconclusive` — the
+/// `Unconfirmed` reason into `outcome`. The first-draw verdict stands
+/// unless a redraw disagreed, which downgrades it to `inconclusive`. A
+/// failed redraw keeps the single-draw verdict under a warning: the
+/// failure is environmental. `draws` is the `--confirm-draws` count
+/// (0 disables).
+fn settle_outcome<O: Settleable>(
+    outcome: &mut O,
     id: &str,
-    verdict: Verdict,
-    first_pct: f64,
     first_cost_ns: u64,
     copies: usize,
     draws: usize,
     cfg: &MeasureConfig,
     redraw: impl FnMut() -> Result<engine::ConfirmDraw, Error>,
-) -> (Verdict, Option<Confirmation>) {
+) {
+    let (verdict, first_pct) = outcome.first_draw();
     let Some(record) = engine::confirm_verdict(
         verdict,
         first_pct,
@@ -1864,7 +1825,7 @@ fn settle(
         cfg,
         redraw,
     ) else {
-        return (verdict, None);
+        return;
     };
     if let Confirmation::Failed { reason, .. } = &record {
         eprintln!(
@@ -1872,9 +1833,13 @@ fn settle(
              single-draw verdict"
         );
     }
-    match &record {
-        Confirmation::Unconfirmed { .. } => (Verdict::Inconclusive, Some(record)),
-        _ => (verdict, Some(record)),
+    let unconfirmed = matches!(record, Confirmation::Unconfirmed { .. });
+    let settled = if unconfirmed { Verdict::Inconclusive } else { verdict };
+    let (verdict_slot, confirmation_slot, reason_slot) = outcome.settle_slots();
+    *verdict_slot = settled;
+    *confirmation_slot = Some(record);
+    if unconfirmed {
+        *reason_slot = Some(InconclusiveReason::Unconfirmed);
     }
 }
 
@@ -1924,23 +1889,18 @@ fn redraw_pair(
 /// Comparison table rows (DESIGN section 5): both-sided rows with their
 /// comparison, current-only benches as added, baseline-only ids as
 /// removed.
-fn report_rows(
-    results: &[(BenchMeta, BenchOutcome)],
-    comparisons: &[Option<ComparisonOutcome>],
-    removed: &[String],
-) -> Vec<report::CompareRow> {
-    let mut rows: Vec<report::CompareRow> = results
+fn report_rows(rows: &[BenchRow], removed: &[String]) -> Vec<report::CompareRow> {
+    let mut rows: Vec<report::CompareRow> = rows
         .iter()
-        .zip(comparisons)
-        .map(|((meta, outcome), comparison)| match comparison {
+        .map(|row| match &row.comparison {
             Some(comparison) => report::CompareRow::Compared {
-                meta: meta.clone(),
-                outcome: outcome.clone(),
+                meta: row.meta.clone(),
+                outcome: row.outcome.clone(),
                 comparison: comparison.clone(),
             },
             None => report::CompareRow::Added {
-                meta: meta.clone(),
-                outcome: outcome.clone(),
+                meta: row.meta.clone(),
+                outcome: row.outcome.clone(),
             },
         })
         .collect();
@@ -2059,90 +2019,6 @@ fn print_run_log() {
             }
         },
         Err(err) => eprintln!("warning: history unavailable: {err}"),
-    }
-}
-
-/// Best-effort git checkout annotation of the workspace root (DESIGN
-/// section 6.3): the branch and commit of `.git/HEAD` and the ref it
-/// names, through the `gitdir:` pointer of a linked worktree.
-/// Informational only, never part of any key.
-fn git_annotation() -> Option<history::GitFacts> {
-    git_annotation_at(&workspace_root())
-}
-
-/// [`git_annotation`] against an explicit root; test seam.
-fn git_annotation_at(root: &std::path::Path) -> Option<history::GitFacts> {
-    let dotgit = root.join(".git");
-    let gitdir = if dotgit.is_dir() {
-        dotgit
-    } else {
-        let pointer = std::fs::read_to_string(&dotgit).ok()?;
-        let gitdir = pointer.trim().strip_prefix("gitdir:")?.trim();
-        let gitdir = std::path::PathBuf::from(gitdir);
-        if gitdir.is_absolute() { gitdir } else { root.join(gitdir) }
-    };
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
-    let head = head.trim();
-    let (branch, commit) = if let Some(reference) = head.strip_prefix("ref: ") {
-        let branch = reference.strip_prefix("refs/heads/").map(str::to_owned);
-        let commit = read_git_ref(&gitdir, reference)?;
-        (branch, commit)
-    } else {
-        // Detached HEAD: the id itself.
-        (None, head.to_owned())
-    };
-    (!commit.is_empty()).then_some(history::GitFacts { branch, commit })
-}
-
-/// The commit id a `.git/HEAD` ref names: the loose ref file first, then
-/// `packed-refs`. Linked worktrees keep most refs in the main
-/// repository, so the common dir (two levels above the worktree
-/// gitdir) is the second lookup.
-fn read_git_ref(gitdir: &std::path::Path, reference: &str) -> Option<String> {
-    let common = gitdir
-        .ancestors()
-        .nth(2)
-        .map_or_else(|| gitdir.to_path_buf(), std::path::Path::to_path_buf);
-    for base in [gitdir, common.as_path()] {
-        if let Ok(commit) = std::fs::read_to_string(base.join(reference)) {
-            return Some(commit.trim().to_owned());
-        }
-        if let Ok(packed) = std::fs::read_to_string(base.join("packed-refs"))
-            && let Some(commit) = packed.lines().find_map(|line| {
-                let (commit, name) = line.split_once(' ')?;
-                (name.trim() == reference).then(|| commit.trim().to_owned())
-            })
-        {
-            return Some(commit);
-        }
-    }
-    None
-}
-
-/// Workspace root: the nearest ancestor directory of the cwd whose
-/// `Cargo.toml` declares a `[workspace]` table; the cwd itself when none
-/// does. Used to scope the machine-local history cache.
-fn workspace_root() -> std::path::PathBuf {
-    let mut dir = std::env::current_dir().unwrap_or_else(|err| {
-        eprintln!("warning: cannot resolve the cwd, using `.`: {err}");
-        std::path::PathBuf::from(".")
-    });
-    loop {
-        if let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml"))
-            && manifest
-                .lines()
-                .any(|line| line.trim_start().starts_with("[workspace]"))
-        {
-            return dir;
-        }
-        if !dir.pop() {
-            eprintln!(
-                "warning: no `[workspace]` ancestor found; the cwd (`{}`) scopes the history \
-                 cache — launch from a stable directory or cached results drift to a new key",
-                dir.display()
-            );
-            return dir;
-        }
     }
 }
 
@@ -2627,76 +2503,6 @@ mod tests {
             1_000,
             Some(25),
         )
-    }
-
-    #[test]
-    fn git_annotation_reads_branch_commit_worktrees_and_detached_heads() {
-        let root = std::env::temp_dir().join(format!("tourbillon-git-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        // A plain checkout: HEAD names a loose branch ref.
-        let git = root.join(".git");
-        std::fs::create_dir_all(git.join("refs/heads")).expect("create git dir");
-        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature\n").expect("HEAD");
-        std::fs::write(
-            git.join("refs/heads/feature"),
-            "0123456789abcdef0123456789abcdef01234567\n",
-        )
-        .expect("ref");
-        let facts = git_annotation_at(&root).expect("plain checkout annotated");
-        assert_eq!(facts.branch.as_deref(), Some("feature"));
-        assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
-        // A packed ref resolves when the loose file is gone.
-        std::fs::remove_file(git.join("refs/heads/feature")).expect("remove loose ref");
-        assert_eq!(
-            git_annotation_at(&root).map(|facts| facts.branch),
-            None,
-            "a packed-only ref has no branch name to resolve without the common dir"
-        );
-        std::fs::write(
-            git.join("packed-refs"),
-            "0123456789abcdef0123456789abcdef01234567 refs/heads/feature\n",
-        )
-        .expect("packed refs");
-        let facts = git_annotation_at(&root).expect("packed ref annotated");
-        assert_eq!(facts.branch.as_deref(), Some("feature"));
-        assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
-        // A detached HEAD carries the commit id and no branch.
-        std::fs::write(
-            git.join("HEAD"),
-            "fedcba0987654321fedcba0987654321fedcba09\n",
-        )
-        .expect("detached HEAD");
-        let facts = git_annotation_at(&root).expect("detached HEAD annotated");
-        assert_eq!(facts.branch, None);
-        assert_eq!(facts.commit, "fedcba0987654321fedcba0987654321fedcba09");
-        // A linked worktree: `.git` is a `gitdir:` pointer, and the loose
-        // ref lives in the main repository's common dir.
-        let main_root = root.join("main");
-        let main_git = main_root.join(".git");
-        let worktree = root.join("wt");
-        std::fs::create_dir_all(main_git.join("refs/heads")).expect("main git dir");
-        std::fs::create_dir_all(&worktree).expect("worktree dir");
-        let wt_git = main_git.join("worktrees").join("feature-wt");
-        std::fs::create_dir_all(&wt_git).expect("worktree git dir");
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", wt_git.display()),
-        )
-        .expect("worktree pointer");
-        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feature\n").expect("HEAD");
-        std::fs::write(
-            main_git.join("refs/heads/feature"),
-            "0123456789abcdef0123456789abcdef01234567\n",
-        )
-        .expect("main ref");
-        let facts = git_annotation_at(&worktree).expect("linked worktree annotated");
-        assert_eq!(facts.branch.as_deref(), Some("feature"));
-        assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
-        // No checkout at all: no annotation, never an error.
-        let bare = root.join("bare");
-        std::fs::create_dir_all(&bare).expect("bare dir");
-        assert_eq!(git_annotation_at(&bare), None);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::{
     cli::ColorMode,
     error::Error,
     types::{
-        AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation,
+        AbOutcome, BenchMeta, BenchOutcome, BenchRow, CompareMode, ComparisonOutcome, Confirmation,
         InconclusiveReason, Note, Throughput, Verdict,
     },
 };
@@ -283,23 +283,19 @@ fn ci_header(confidence: f64) -> String {
 
 /// Render the solo-run table: benchmark, time/iter, CI, samples, and
 /// (when non-empty) note. `Auto` colors resolve against stdout.
-pub fn report_solo(
-    out: &mut dyn Write,
-    results: &[(BenchMeta, BenchOutcome)],
-    color: ColorMode,
-) -> io::Result<()> {
+pub fn report_solo(out: &mut dyn Write, rows: &[BenchRow], color: ColorMode) -> io::Result<()> {
     let width = terminal_width();
     let color = resolve_color(color, io::stdout().is_terminal());
-    writeln!(out, "{}", solo_table(results).render(width, color))
+    writeln!(out, "{}", solo_table(rows).render(width, color))
 }
 
 /// Solo table builder (private width/color seam for tests).
-fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
-    let conf = results
+fn solo_table(rows: &[BenchRow]) -> Table {
+    let conf = rows
         .first()
-        .map_or(0.95, |(_, outcome)| outcome.estimate.confidence);
-    let has_throughput = results.iter().any(|(meta, _)| meta.throughput.is_some());
-    let has_notes = results.iter().any(|(_, outcome)| note_present(outcome));
+        .map_or(0.95, |row| row.outcome.estimate.confidence);
+    let has_throughput = rows.iter().any(|row| row.meta.throughput.is_some());
+    let has_notes = rows.iter().any(|row| note_present(&row.outcome));
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
@@ -324,15 +320,15 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
     }
     let mut table = Table::new(cols);
     let rows = sort_by_group(
-        results.iter().collect(),
-        |r| r.0.group.as_slice(),
-        |r| r.0.id.as_str(),
+        rows.iter().collect(),
+        |r| r.meta.group.as_slice(),
+        |r| r.meta.id.as_str(),
     );
     let mut idx = 0;
     while idx < rows.len() {
-        let group = &rows[idx].0.group;
+        let group = &rows[idx].meta.group;
         let mut end = idx;
-        while end < rows.len() && rows[end].0.group == *group {
+        while end < rows.len() && rows[end].meta.group == *group {
             end += 1;
         }
         let prefix = if group.is_empty() {
@@ -343,7 +339,8 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
             Some(format!("{path}/"))
         };
         let count = end - idx;
-        for (i, (meta, outcome)) in rows[idx..end].iter().enumerate() {
+        for (i, row) in rows[idx..end].iter().enumerate() {
+            let BenchRow { meta, outcome, .. } = row;
             let (time, ci) = time_cells(outcome);
             let mut cells = vec![
                 name_cell(&meta.id, prefix.as_deref(), i + 1 == count),
@@ -1027,6 +1024,15 @@ mod tests {
         outcome
     }
 
+    /// One solo table row: meta and outcome, never compared.
+    fn solo_row(meta: BenchMeta, outcome: BenchOutcome) -> BenchRow {
+        BenchRow {
+            meta,
+            outcome,
+            comparison: None,
+        }
+    }
+
     fn comparison(pct: f64, verdict: Verdict, mode: CompareMode) -> ComparisonOutcome {
         ComparisonOutcome {
             a: "cand".to_owned(),
@@ -1049,15 +1055,15 @@ mod tests {
     #[test]
     fn solo_golden_snapshot() {
         let rows = [
-            (
+            solo_row(
                 meta("sort/quick/n=1000", &["sort"]),
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
-            (
+            solo_row(
                 meta("sort/insertion/n=1000", &["sort"]),
                 outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise),
             ),
-            (
+            solo_row(
                 meta("plain_bench", &[]),
                 cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
@@ -1076,11 +1082,11 @@ sort
     #[test]
     fn solo_omits_empty_note_column() {
         let rows = [
-            (
+            solo_row(
                 meta("plain_bench", &[]),
                 outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
-            (
+            solo_row(
                 meta("sort/quick", &["sort"]),
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
@@ -1101,11 +1107,11 @@ sort
         // provenance prefix composes with `imprecise` and `too fast`
         // instead of masking them.
         let rows = [
-            (
+            solo_row(
                 meta("capped", &[]),
                 cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::Imprecise),
             ),
-            (
+            solo_row(
                 meta("tiny", &[]),
                 cached_outcome(0.0, 0.0, 0.0, 4, Note::TooFast),
             ),
@@ -1118,15 +1124,15 @@ sort
     #[test]
     fn narrow_width_drops_note_then_samples_before_truncating_ids() {
         let rows = [
-            (
+            solo_row(
                 meta("sort/quick/n=1000", &["sort"]),
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
-            (
+            solo_row(
                 meta("sort/insertion/n=1000", &["sort"]),
                 outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise),
             ),
-            (
+            solo_row(
                 meta("plain_bench", &[]),
                 cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
@@ -1601,13 +1607,13 @@ sort
         let mut boundary = outcome(890.0, 885.0, 896.0, 60, Note::None);
         boundary.clone_share = Some(0.05);
         let rows = [
-            (meta("setup/heavy", &["setup"]), heavy),
-            (meta("setup/cheap", &["setup"]), cheap),
-            (
+            solo_row(meta("setup/heavy", &["setup"]), heavy),
+            solo_row(meta("setup/cheap", &["setup"]), cheap),
+            solo_row(
                 meta("plain", &[]),
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
-            (meta("edge/boundary", &["edge"]), boundary),
+            solo_row(meta("edge/boundary", &["edge"]), boundary),
         ];
         let out = solo_table(&rows).render(120, false);
         let expected = "\
@@ -1635,9 +1641,9 @@ setup
         let mut boundary = outcome(890.0, 885.0, 896.0, 60, Note::None);
         boundary.kernel_share = Some(0.05);
         let rows = [
-            (meta("heavy", &["setup"]), heavy),
-            (meta("light", &["setup"]), light),
-            (meta("boundary", &["edge"]), boundary),
+            solo_row(meta("heavy", &["setup"]), heavy),
+            solo_row(meta("light", &["setup"]), light),
+            solo_row(meta("boundary", &["edge"]), boundary),
         ];
         let out = solo_table(&rows).render(120, false);
         let expected = "\
@@ -1657,7 +1663,7 @@ setup
         // the note column stays hidden exactly as before.
         let mut shared = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
         shared.clone_share = Some(0.04);
-        let rows = [(meta("setup/cheap", &["setup"]), shared)];
+        let rows = [solo_row(meta("setup/cheap", &["setup"]), shared)];
         let out = solo_table(&rows).render(100, false);
         assert!(!out.contains("note"), "note column visible:\n{out}");
         assert!(!out.contains("clone"), "annotation below threshold:\n{out}");
@@ -1731,19 +1737,19 @@ sort
         // shows the bracket, a tight CI prints the point rate, an entry
         // without throughput and a `too_fast` entry show the dimmed dash.
         let rows = [
-            (
+            solo_row(
                 meta_tp("hash/sha256", &["hash"], Throughput::Bytes(65_536)),
                 outcome(100_000.0, 99_000.0, 101_000.0, 20, Note::None),
             ),
-            (
+            solo_row(
                 meta_tp("hash/elems", &["hash"], Throughput::Elements(1_000)),
                 outcome(10_000.0, 9_990.0, 10_010.0, 20, Note::None),
             ),
-            (
+            solo_row(
                 meta_tp("hash/tiny", &["hash"], Throughput::Bytes(100)),
                 outcome(0.0, 0.0, 0.0, 4, Note::TooFast),
             ),
-            (
+            solo_row(
                 meta("plain", &[]),
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),

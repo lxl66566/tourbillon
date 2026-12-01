@@ -9,25 +9,42 @@
 )]
 
 pub use clock::{measure_resolution, slice_floor_ns};
-pub use compare::{
-    Frame, INTERNAL_ENV_PREFIX, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, compare_arms,
-    compare_arms_copies, compare_live, compare_live_copies, compare_loaded, confirm_verdict,
-    copies_agree, copies_range, worker_read_timeout, worker_serve,
+pub use confirm::{confirm_verdict, copies_agree, copies_range};
+pub use pair::{
+    compare_arms, compare_arms_copies, compare_live, compare_live_copies, compare_loaded,
+};
+pub use worker::{
+    Frame, INTERNAL_ENV_PREFIX, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, worker_read_timeout,
+    worker_serve,
 };
 
 pub use crate::types::ConfirmDraw;
 
 mod clock;
-mod compare;
+mod confirm;
+mod pair;
 mod probe;
 mod rusage;
 mod solo;
 mod stats;
+mod worker;
+
+use std::time::Instant;
 
 use crate::{
     error::Error,
     types::{BenchFn, BenchMeta, BenchOutcome, MeasureConfig, SampleSet},
 };
+
+/// Time `iters` executions of `f`, in ns: the timing loop shared by the
+/// solo flow, the worker serve loop, and the in-process arm pairing.
+fn time_n(iters: u64, f: BenchFn<'_>) -> u64 {
+    let start = Instant::now();
+    for _ in 0..iters {
+        f();
+    }
+    start.elapsed().as_nanos() as u64
+}
 
 /// Validate a measurement config at the engine's public boundary. The
 /// CLI validates what it parses; programmatic callers do not, and an

@@ -33,6 +33,10 @@ use crate::{Body, SharedInput};
 /// is one more physically distinct body per arm in the binary.
 pub const MAX_LAYOUT_COPIES: usize = 8;
 
+// The copy_dispatch!/copy_padding! arms are enumerated by hand; the assertion makes a raised cap a
+// compile error instead of a runtime panic.
+const _: () = assert!(MAX_LAYOUT_COPIES == 8);
+
 /// Internal environment key selecting the layout copy a spawned worker
 /// serves (DESIGN section 5.3): the redraw spawn sites set it to one
 /// copy index, so a worker process serves that copy of a duplicated arm.

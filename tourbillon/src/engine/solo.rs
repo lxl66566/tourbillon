@@ -32,13 +32,7 @@ const CLONE_COST_ITERS_CAP: u64 = 10_000_000;
 /// measurement.
 pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> BenchOutcome {
     // cfg is validated at the engine's public boundary (engine::measure).
-    let measure = |iters: u64| {
-        let start = Instant::now();
-        for _ in 0..iters {
-            f();
-        }
-        start.elapsed().as_nanos() as u64
-    };
+    let measure = |iters: u64| super::time_n(iters, f);
     run(measure, cfg)
 }
 /// Per-call cost of one shared-input clone (DESIGN section 4.4): the
@@ -47,13 +41,7 @@ pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> 
 /// median. One call of `f` must perform exactly one clone (and drop) of
 /// the shared input.
 pub(super) fn clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
-    let measure = |iters: u64| {
-        let start = Instant::now();
-        for _ in 0..iters {
-            f();
-        }
-        start.elapsed().as_nanos() as u64
-    };
+    let measure = |iters: u64| super::time_n(iters, f);
     clone_cost_run(measure, cfg)
 }
 
