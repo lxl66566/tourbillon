@@ -8,7 +8,8 @@
 
 use super::{ConfigHash, RunMeta, StoredComparison, StoredResult};
 use crate::types::{
-    BenchOutcome, CompareMode, ComparisonOutcome, Estimate, Note, SampleSet, Verdict,
+    BenchOutcome, CompareMode, ComparisonOutcome, Confirmation, Estimate, InconclusiveReason, Note,
+    SampleSet, Verdict,
 };
 
 /// Persisted file version; readers reject anything else (safe direction:
@@ -221,6 +222,13 @@ fn parse_comparison(value: &serde_json::Value) -> FieldResult<StoredComparison> 
         confidence: get_f64(value, "confidence")?,
         verdict: parse_verdict(get_str(value, "verdict")?)?,
         mode: parse_mode(get_str(value, "mode")?)?,
+        // Optional since schema version 1: records written before the
+        // layout confirmation carry neither field; corrupt values read
+        // as absent.
+        inconclusive_reason: value
+            .get("inconclusive_reason")
+            .and_then(parse_inconclusive_reason),
+        confirmation: value.get("confirmation").and_then(parse_confirmation),
         pairs: get_usize(value, "pairs")?,
         iters: get_u64(value, "iters")?,
         // The raw per-side arrays persist through the sample sets; parse
@@ -244,7 +252,7 @@ fn parse_sample_set(value: &serde_json::Value) -> FieldResult<SampleSet> {
 
 fn comparison_to_json(stored: &StoredComparison) -> serde_json::Value {
     let outcome = &stored.outcome;
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "a": &outcome.a,
         "b": &outcome.b,
         "diff_mean": outcome.diff_mean,
@@ -257,7 +265,14 @@ fn comparison_to_json(stored: &StoredComparison) -> serde_json::Value {
         "iters": outcome.iters,
         "a_samples": sample_set_to_json(&stored.a_samples),
         "b_samples": sample_set_to_json(&stored.b_samples),
-    })
+    });
+    if let Some(reason) = outcome.inconclusive_reason {
+        value["inconclusive_reason"] = serde_json::json!(inconclusive_reason_str(reason));
+    }
+    if let Some(confirmation) = &outcome.confirmation {
+        value["confirmation"] = confirmation_to_json(confirmation);
+    }
+    value
 }
 
 fn sample_set_to_json(samples: &SampleSet) -> serde_json::Value {
@@ -312,6 +327,81 @@ fn mode_str(mode: CompareMode) -> &'static str {
     }
 }
 
+fn inconclusive_reason_str(reason: InconclusiveReason) -> &'static str {
+    match reason {
+        InconclusiveReason::Cap => "cap",
+        InconclusiveReason::Unconfirmed => "unconfirmed",
+    }
+}
+
+fn parse_inconclusive_reason(value: &serde_json::Value) -> Option<InconclusiveReason> {
+    match value.as_str()? {
+        "cap" => Some(InconclusiveReason::Cap),
+        "unconfirmed" => Some(InconclusiveReason::Unconfirmed),
+        _ => None,
+    }
+}
+
+fn confirmation_to_json(confirmation: &Confirmation) -> serde_json::Value {
+    match confirmation {
+        Confirmation::Confirmed {
+            second_pct,
+            second_ci,
+        } => serde_json::json!({
+            "status": "confirmed",
+            "second_pct": second_pct,
+            "second_ci": [second_ci.0, second_ci.1],
+        }),
+        Confirmation::Unconfirmed {
+            second_verdict,
+            second_pct,
+            second_ci,
+        } => serde_json::json!({
+            "status": "unconfirmed",
+            "second_verdict": verdict_str(*second_verdict),
+            "second_pct": second_pct,
+            "second_ci": [second_ci.0, second_ci.1],
+        }),
+        Confirmation::Failed { reason } => serde_json::json!({
+            "status": "failed",
+            "reason": reason,
+        }),
+        Confirmation::Skipped => serde_json::json!({ "status": "skipped" }),
+    }
+}
+
+fn parse_confirmation(value: &serde_json::Value) -> Option<Confirmation> {
+    let status = value.get("status")?.as_str()?;
+    let second = |value: &serde_json::Value| {
+        Some((
+            get_f64(value, "second_pct").ok()?,
+            get_ci(value, "second_ci").ok()?,
+        ))
+    };
+    match status {
+        "confirmed" => {
+            let (second_pct, second_ci) = second(value)?;
+            Some(Confirmation::Confirmed {
+                second_pct,
+                second_ci,
+            })
+        },
+        "unconfirmed" => {
+            let (second_pct, second_ci) = second(value)?;
+            Some(Confirmation::Unconfirmed {
+                second_verdict: parse_verdict(get_str(value, "second_verdict").ok()?).ok()?,
+                second_pct,
+                second_ci,
+            })
+        },
+        "failed" => Some(Confirmation::Failed {
+            reason: get_str(value, "reason").ok()?.to_owned(),
+        }),
+        "skipped" => Some(Confirmation::Skipped),
+        _ => None,
+    }
+}
+
 fn parse_mode(s: &str) -> FieldResult<CompareMode> {
     match s {
         "replay_interleave" => Ok(CompareMode::ReplayInterleave),
@@ -360,6 +450,8 @@ mod tests {
                     confidence: 0.95,
                     verdict: Verdict::Improved,
                     mode: CompareMode::ReplayInterleave,
+                    inconclusive_reason: None,
+                    confirmation: None,
                     pairs: 30,
                     iters: 8,
                     a_samples: vec![100, 101],
@@ -422,6 +514,88 @@ mod tests {
             result_from_json(&value).expect("parse").outcome.clone_share,
             None
         );
+    }
+
+    #[test]
+    fn confirmation_and_reason_round_trip_and_stay_optional() {
+        let mut stored = fixture_result(true);
+        let comparison = stored
+            .comparison
+            .as_mut()
+            .expect("fixture carries a comparison");
+        comparison.outcome.verdict = Verdict::Inconclusive;
+        comparison.outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        comparison.outcome.confirmation = Some(Confirmation::Unconfirmed {
+            second_verdict: Verdict::Unchanged,
+            second_pct: 0.2,
+            second_ci: (0.1, 0.3),
+        });
+        let value = result_to_json(&stored);
+        assert_eq!(
+            value["comparison"]["inconclusive_reason"],
+            json!("unconfirmed")
+        );
+        assert_eq!(
+            value["comparison"]["confirmation"]["status"],
+            json!("unconfirmed")
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+
+        // Records written before the confirmation carry neither field;
+        // a corrupt value reads as absent.
+        let mut value = result_to_json(&stored);
+        value["comparison"]
+            .as_object_mut()
+            .expect("object")
+            .remove("confirmation");
+        value["comparison"]
+            .as_object_mut()
+            .expect("object")
+            .remove("inconclusive_reason");
+        let parsed = result_from_json(&value).expect("parse");
+        let outcome = &parsed.comparison.expect("comparison").outcome;
+        assert_eq!(outcome.confirmation, None);
+        assert_eq!(outcome.inconclusive_reason, None);
+        let mut value = result_to_json(&stored);
+        value["comparison"]["confirmation"] = json!("garbage");
+        let parsed = result_from_json(&value).expect("parse");
+        assert_eq!(
+            parsed.comparison.expect("comparison").outcome.confirmation,
+            None
+        );
+
+        // The failed and skipped variants round trip with their payloads.
+        let mut stored = fixture_result(true);
+        let outcome = &mut stored.comparison.as_mut().expect("comparison").outcome;
+        outcome.inconclusive_reason = None;
+        outcome.confirmation = Some(Confirmation::Failed {
+            reason: "spawn failed".to_owned(),
+        });
+        let value = result_to_json(&stored);
+        assert_eq!(
+            value["comparison"]["confirmation"]["reason"],
+            json!("spawn failed")
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        let outcome = &mut stored.comparison.as_mut().expect("comparison").outcome;
+        outcome.confirmation = Some(Confirmation::Confirmed {
+            second_pct: 1.5,
+            second_ci: (1.4, 1.6),
+        });
+        let value = result_to_json(&stored);
+        assert_eq!(
+            value["comparison"]["confirmation"]["status"],
+            json!("confirmed")
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        let outcome = &mut stored.comparison.as_mut().expect("comparison").outcome;
+        outcome.confirmation = Some(Confirmation::Skipped);
+        let value = result_to_json(&stored);
+        assert_eq!(
+            value["comparison"]["confirmation"],
+            json!({"status": "skipped"})
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
     }
 
     #[test]

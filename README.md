@@ -133,6 +133,8 @@ fn main() {
 
 The first routine is the candidate, the second the baseline; the report carries a dedicated A/B table with the interleaved ratio and verdict, and pairs gate `cargo bench` with exit 1 on regression. As with the setup forms, pick the pair form by input mutability: `ab_pair` for read-only bodies, `ab_pair_mut` for bodies that modify their input.
 
+An `improved`/`regressed` verdict — from a pair or from `--compare` — is settled against a second measurement in fresh processes: where the two bodies land in the address space is fixed for the life of a process, and interleaving cancels machine drift but not that placement. The verdict is kept only when the second draw reproduces both its direction and its magnitude; otherwise it is downgraded to `inconclusive (unconfirmed)`, told apart from the sampling cap's `inconclusive (cap)` — a larger budget helps the cap, never an unconfirmed draw. A failed confirmation draw keeps the single-draw verdict under a stderr warning. The confirmation costs one more draw plus two process spawns and is skipped when the first draw plus the spawn floor exceeds a quarter of `--max-time`. Both draws' numbers land in the JSON report's `confirmation` record.
+
 ### Throughput
 
 Attach per-iteration work volume to display a `throughput` column (SI 1000-based: `B/s`..`PB/s` or `elem/s`..`Pelem/s`) in the table and a `throughput` object (`unit`, `count`, `per_sec`) in JSON output. The column appears only when at least one bench declares throughput.

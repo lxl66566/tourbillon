@@ -672,6 +672,8 @@ mod tests {
             confidence: 0.95,
             verdict: crate::types::Verdict::Regressed,
             mode: crate::types::CompareMode::ReplayInterleave,
+            inconclusive_reason: None,
+            confirmation: None,
             pairs: 4,
             iters: 8,
             a_samples: vec![820, 824, 821, 823],

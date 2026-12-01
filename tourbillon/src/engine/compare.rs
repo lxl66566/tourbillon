@@ -16,7 +16,8 @@ use super::{probe, stats};
 use crate::{
     error::Error,
     types::{
-        AbOutcome, BenchFn, CompareMode, ComparisonOutcome, MeasureConfig, SampleSet, Verdict,
+        AbOutcome, BenchFn, CompareMode, ComparisonOutcome, Confirmation, InconclusiveReason,
+        MeasureConfig, SampleSet, Verdict,
     },
 };
 
@@ -598,6 +599,8 @@ pub fn compare_live(
         confidence: cfg.confidence,
         verdict: stats.verdict,
         mode: CompareMode::ReplayInterleave,
+        inconclusive_reason: stats.inconclusive_reason,
+        confirmation: None,
         pairs: stats.pairs,
         iters,
         a_samples: stats.cand_ns,
@@ -663,6 +666,8 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
         ci: stats.ci,
         confidence: cfg.confidence,
         verdict: stats.verdict,
+        inconclusive_reason: stats.inconclusive_reason,
+        confirmation: None,
         pairs: stats.pairs,
         cand_samples: stats.cand_ns,
         base_samples: stats.base_ns,
@@ -714,6 +719,10 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
         confidence: cfg.confidence,
         verdict,
         mode: CompareMode::LoadedCrossSession,
+        // No sequential sampling happened, so no cap can be named; the
+        // verdict stands without a stop reason.
+        inconclusive_reason: None,
+        confirmation: None,
         pairs: a.ns.len().min(b.ns.len()),
         iters: a.iters,
         // The stored sample sets are the raw data of this mode: the
@@ -730,6 +739,11 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
 #[derive(Debug)]
 pub(super) struct PairStats {
     pub verdict: Verdict,
+    /// Stop reason when `verdict` is `Inconclusive`: `Some(Cap)` when the
+    /// sampling cap fired, `None` otherwise (an exhausted source has no
+    /// further sampling to wait for, so the loop never records the cap
+    /// for it).
+    pub inconclusive_reason: Option<InconclusiveReason>,
     /// Mean per-iteration diff (candidate minus baseline), ns.
     pub diff_mean: f64,
     pub ci: (f64, f64),
@@ -772,6 +786,7 @@ fn pair_loop(
     let mut cand_acc = stats::Welford::new();
     let mut base_acc = stats::Welford::new();
     let mut elapsed_ns = 0u64;
+    let mut cap_hit = false;
     let verdict = 'stop: loop {
         for _ in 0..BATCH_PAIRS {
             let Some(pair) = src.next_pair()? else {
@@ -798,12 +813,14 @@ fn pair_loop(
             _ => {},
         }
         if elapsed_ns > cfg.max_time_ns {
+            cap_hit = true;
             break 'stop Verdict::Inconclusive;
         }
     };
     let (diff_mean, ci) = diff_estimate(&d, cfg.confidence);
     Ok(PairStats {
         verdict,
+        inconclusive_reason: cap_hit.then_some(InconclusiveReason::Cap),
         diff_mean,
         ci,
         base_mean: base_acc.mean(),
@@ -871,6 +888,114 @@ fn verdict_from_ci(ci: (f64, f64), threshold: f64) -> Option<Verdict> {
 /// leaves the percent undefined; report 0 alongside the signed diff.
 fn percent(diff_mean: f64, base_mean: f64) -> f64 {
     if base_mean == 0.0 { 0.0 } else { diff_mean / base_mean * 100.0 }
+}
+
+/// Fraction of `max_time_ns` a first draw may cost to earn a
+/// confirmation draw.
+const CONFIRM_BUDGET_DIVISOR: u64 = 4;
+
+/// Fixed spawn-cost floor added to the first draw's wall time in the
+/// confirmation budget: the redraw pays two process spawns (exec,
+/// dynamic linking, plan construction, handshake) on top of the
+/// repeated measurement.
+const SPAWN_FLOOR_NS: u64 = 30_000_000;
+
+/// Magnitude tolerance of the confirmation: the two draws agree when
+/// `|pct1 - pct2| <= CONFIRM_MAGNITUDE_TOL * max(|pct1|, |pct2|)`
+/// (magnitudes within a factor of about two). Placement bias perturbs
+/// both the sign and the magnitude of the effect, while genuine effects
+/// are magnitude-stable across draws, so sign agreement alone would
+/// keep a verdict whose headline number is placement-dependent. A zero
+/// baseline mean degenerates both percents to zero, and zero against
+/// zero agrees under this rule, leaving verdict equality to decide.
+const CONFIRM_MAGNITUDE_TOL: f64 = 0.5;
+
+/// One confirmation draw's reply: the second measurement's verdict and
+/// the fields the magnitude check compares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfirmDraw {
+    pub verdict: Verdict,
+    /// Percent effect of the second draw.
+    pub pct: f64,
+    /// t-interval on the second draw's diff, `(lo, hi)`.
+    pub ci: (f64, f64),
+}
+
+impl From<&ComparisonOutcome> for ConfirmDraw {
+    fn from(outcome: &ComparisonOutcome) -> Self {
+        Self {
+            verdict: outcome.verdict,
+            pct: outcome.pct,
+            ci: outcome.ci,
+        }
+    }
+}
+
+impl From<&AbOutcome> for ConfirmDraw {
+    fn from(outcome: &AbOutcome) -> Self {
+        Self {
+            verdict: outcome.verdict,
+            pct: outcome.pct,
+            ci: outcome.ci,
+        }
+    }
+}
+
+/// Settle a change verdict against an independent code-layout draw.
+///
+/// The per-process placement of the two bodies is a fixed effect: identical
+/// machine code at two addresses has measured from about one percent to a
+/// 1.9x difference. Interleaving cancels drift, and more pairs only tighten
+/// the CI around a biased mean. A change verdict (`Improved`/`Regressed`)
+/// is therefore confirmed when `redraw`, the same measurement in a fresh
+/// process (a new address-space placement), reproduces both its verdict
+/// and its magnitude; any other reply downgrades it to `Inconclusive`.
+/// `Unchanged` and `Inconclusive` stand as measured.
+///
+/// The returned record tells what happened ([`Confirmation`]); the caller
+/// derives the settled verdict from it. `None` means no confirmation was
+/// attempted. The confirmation costs one more draw plus two process
+/// spawns, so it runs only while the first draw's wall time (probes
+/// included; the redraw repeats the probe) plus [`SPAWN_FLOOR_NS`] stays
+/// within `max_time_ns / CONFIRM_BUDGET_DIVISOR`: light bodies always
+/// confirm, and an expensive draw keeps its single-draw verdict instead
+/// of doubling a long measurement.
+pub fn confirm_verdict(
+    first: Verdict,
+    first_pct: f64,
+    first_cost_ns: u64,
+    cfg: &MeasureConfig,
+    redraw: impl FnOnce() -> Result<ConfirmDraw, Error>,
+) -> Option<Confirmation> {
+    if !matches!(first, Verdict::Improved | Verdict::Regressed) {
+        return None;
+    }
+    if first_cost_ns.saturating_add(SPAWN_FLOOR_NS) > cfg.max_time_ns / CONFIRM_BUDGET_DIVISOR {
+        return Some(Confirmation::Skipped);
+    }
+    match redraw() {
+        // The failure is environmental (spawn, protocol, worker crash):
+        // it decides nothing about the verdict, which stands.
+        Err(err) => Some(Confirmation::Failed {
+            reason: err.to_string(),
+        }),
+        Ok(second) => {
+            let magnitudes_agree = (second.pct - first_pct).abs()
+                <= CONFIRM_MAGNITUDE_TOL * first_pct.abs().max(second.pct.abs());
+            Some(if second.verdict == first && magnitudes_agree {
+                Confirmation::Confirmed {
+                    second_pct: second.pct,
+                    second_ci: second.ci,
+                }
+            } else {
+                Confirmation::Unconfirmed {
+                    second_verdict: second.verdict,
+                    second_pct: second.pct,
+                    second_ci: second.ci,
+                }
+            })
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1268,6 +1393,146 @@ mod tests {
             pairs.next_pair().unwrap().unwrap();
         }
         assert_eq!(*log.borrow(), ["A", "B", "B", "A", "A", "B", "B", "A"]);
+    }
+
+    #[test]
+    fn confirm_verdict_keeps_non_change_verdicts_without_redraw() {
+        for verdict in [Verdict::Unchanged, Verdict::Inconclusive] {
+            let record = confirm_verdict(verdict, 1.0, 0, &cfg(10_000), || {
+                panic!("no confirmation draw for {verdict:?}")
+            });
+            assert_eq!(record, None);
+        }
+    }
+
+    #[test]
+    fn confirm_verdict_skips_expensive_draws() {
+        // The budget gate compares the first draw's wall time plus the
+        // spawn floor against a quarter of the cap: the redraw pays one
+        // more draw plus two process spawns on top of the first.
+        let skipped = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            30_000_001,
+            &cfg(240_000_000),
+            || panic!("no confirmation draw"),
+        );
+        assert_eq!(skipped, Some(Confirmation::Skipped));
+        let attempted = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            29_999_999,
+            &cfg(240_000_000),
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Unchanged,
+                    pct: 0.0,
+                    ci: (0.0, 0.0),
+                })
+            },
+        );
+        assert!(
+            matches!(attempted, Some(Confirmation::Unconfirmed { .. })),
+            "{attempted:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_verdict_requires_the_same_verdict_on_redraw() {
+        let draw = |verdict, pct| ConfirmDraw {
+            verdict,
+            pct,
+            ci: (pct - 0.2, pct + 0.2),
+        };
+        for (second, expected) in [
+            (
+                draw(Verdict::Regressed, 1.6),
+                Some(Confirmation::Confirmed {
+                    second_pct: 1.6,
+                    second_ci: (1.6 - 0.2, 1.6 + 0.2),
+                }),
+            ),
+            (
+                draw(Verdict::Improved, -1.6),
+                Some(Confirmation::Unconfirmed {
+                    second_verdict: Verdict::Improved,
+                    second_pct: -1.6,
+                    second_ci: (-1.6 - 0.2, -1.6 + 0.2),
+                }),
+            ),
+            (
+                draw(Verdict::Unchanged, 0.0),
+                Some(Confirmation::Unconfirmed {
+                    second_verdict: Verdict::Unchanged,
+                    second_pct: 0.0,
+                    second_ci: (-0.2, 0.2),
+                }),
+            ),
+        ] {
+            let record =
+                confirm_verdict(Verdict::Regressed, 1.6, 0, &cfg(240_000_000), || Ok(second));
+            assert_eq!(record, expected, "second draw {second:?}");
+        }
+    }
+
+    #[test]
+    fn confirm_verdict_requires_magnitude_agreement() {
+        let confirm = |first_pct, second_pct| {
+            confirm_verdict(Verdict::Regressed, first_pct, 0, &cfg(240_000_000), || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: second_pct,
+                    ci: (second_pct - 0.2, second_pct + 0.2),
+                })
+            })
+        };
+        // Same verdict, magnitudes within the tolerance: confirmed.
+        for (first_pct, second_pct) in [(1.6, 1.1), (2.0, 3.9), (-3.0, -4.4)] {
+            assert!(
+                matches!(
+                    confirm(first_pct, second_pct),
+                    Some(Confirmation::Confirmed { .. })
+                ),
+                "{first_pct} vs {second_pct} must agree"
+            );
+        }
+        // Same verdict, magnitudes beyond the tolerance: downgraded.
+        for (first_pct, second_pct) in [(1.6, 0.4), (2.0, 6.1), (-3.0, -10.0), (1.0, 0.0)] {
+            assert!(
+                matches!(
+                    confirm(first_pct, second_pct),
+                    Some(Confirmation::Unconfirmed { .. })
+                ),
+                "{first_pct} vs {second_pct} must disagree"
+            );
+        }
+        // Both percents degenerate to zero (a zero baseline mean):
+        // verdict equality alone decides.
+        let record = confirm_verdict(Verdict::Improved, 0.0, 0, &cfg(240_000_000), || {
+            Ok(ConfirmDraw {
+                verdict: Verdict::Improved,
+                pct: 0.0,
+                ci: (0.0, 0.0),
+            })
+        });
+        assert_eq!(
+            record,
+            Some(Confirmation::Confirmed {
+                second_pct: 0.0,
+                second_ci: (0.0, 0.0)
+            })
+        );
+    }
+
+    #[test]
+    fn confirm_verdict_records_a_failed_draw() {
+        let record = confirm_verdict(Verdict::Improved, 1.0, 0, &cfg(240_000_000), || {
+            Err(Error::Worker("crashed".to_owned()))
+        });
+        let Some(Confirmation::Failed { reason }) = &record else {
+            panic!("expected a failed record, got {record:?}");
+        };
+        assert!(reason.contains("crashed"), "{reason}");
     }
 
     #[test]

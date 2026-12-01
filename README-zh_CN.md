@@ -131,6 +131,8 @@ fn main() {
 
 第一个闭包是 candidate，第二个是 baseline；报告会输出独立的 A/B 表格，带交替执行的比率和 verdict，pair 回归时同样以退出码 1 阻断 `cargo bench`。与 setup 形式同理，按输入是否可变来选：只读负载用 `ab_pair`，原地修改输入的负载用 `ab_pair_mut`。
 
+`improved`/`regressed` verdict（pair 或 `--compare` 产生的均可）会在新进程里再测一次来确认：两段代码在地址空间中的位置在进程存活期间固定不变，交替执行能抵消机器漂移，却抵消不了这个位置效应。只有第二次测量同时复现方向和幅度时才保留原 verdict；否则降级为 `inconclusive (unconfirmed)`，与采样时间上限导致的 `inconclusive (cap)` 在表格和 JSON 中都有区分：提高预算对上限有效，对未复现的测量无效。确认失败（进程启动、协议、worker 崩溃）时保留单次测量的 verdict，并输出一条 stderr 警告。这次确认的代价是多一次测量加两次进程创建；第一次测量耗时加上固定的启动开销超过 `--max-time` 的四分之一时跳过。两次测量的数值都会记录在 JSON 报告的 `confirmation` 字段里。
+
 ### 吞吐量输出
 
 为 benchmark 声明每次迭代的处理量后，终端表格会自动显示 `throughput` 列（SI 十进制单位：`B/s`..`PB/s` 或 `elem/s`..`Pelem/s`），JSON 报告中也会包含对应的 `throughput` 字段（`unit`、`count`、`per_sec`）。只有当至少一个 bench 声明了吞吐量时才会显示该列。

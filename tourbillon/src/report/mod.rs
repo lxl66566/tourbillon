@@ -16,8 +16,8 @@ use crate::{
     cli::ColorMode,
     error::Error,
     types::{
-        AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Note, Throughput,
-        Verdict,
+        AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation,
+        InconclusiveReason, Note, Throughput, Verdict,
     },
 };
 
@@ -121,14 +121,34 @@ fn note_present(outcome: &BenchOutcome) -> bool {
             .is_some_and(|share| share >= CLONE_SHARE_NOTE_THRESHOLD)
 }
 
-/// Verdict text and style for the verdict column.
-fn verdict_label(verdict: Verdict) -> (&'static str, Option<Style>) {
-    match verdict {
-        Verdict::Improved => ("improved", Some(Style::Green)),
-        Verdict::Regressed => ("regressed", Some(Style::Red)),
-        Verdict::Unchanged => ("unchanged", Some(Style::Dim)),
-        Verdict::Inconclusive => ("inconclusive", Some(Style::Yellow)),
-    }
+/// Verdict text and style for the verdict cell (DESIGN section 5.3):
+/// `inconclusive` carries its stop reason — the cap and a failed layout
+/// confirmation call for different actions — and a change verdict whose
+/// confirmation draw failed is marked, since it was never reproduced. A
+/// confirmed change verdict stays clean.
+fn verdict_label(
+    verdict: Verdict,
+    inconclusive_reason: Option<InconclusiveReason>,
+    confirmation: Option<&Confirmation>,
+) -> (String, Option<Style>) {
+    let (text, style) = match verdict {
+        Verdict::Improved => ("improved".to_owned(), Some(Style::Green)),
+        Verdict::Regressed => ("regressed".to_owned(), Some(Style::Red)),
+        Verdict::Unchanged => ("unchanged".to_owned(), Some(Style::Dim)),
+        Verdict::Inconclusive => (
+            match inconclusive_reason {
+                Some(InconclusiveReason::Cap) => "inconclusive (cap)".to_owned(),
+                Some(InconclusiveReason::Unconfirmed) => "inconclusive (unconfirmed)".to_owned(),
+                None => "inconclusive".to_owned(),
+            },
+            Some(Style::Yellow),
+        ),
+    };
+    let text = match confirmation {
+        Some(Confirmation::Failed { .. }) => format!("{text} (confirm failed)"),
+        _ => text,
+    };
+    (text, style)
 }
 
 /// Percent-form CI bracket of a paired diff relative to the baseline
@@ -453,7 +473,11 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     outcome,
                     comparison,
                 } => {
-                    let (verdict_text, verdict_style) = verdict_label(comparison.verdict);
+                    let (verdict_text, verdict_style) = verdict_label(
+                        comparison.verdict,
+                        comparison.inconclusive_reason,
+                        comparison.confirmation.as_ref(),
+                    );
                     let pct = format::format_percent(comparison.pct);
                     let dci = delta_percent_ci(comparison);
                     let delta_cell = Cell::spans(
@@ -477,7 +501,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     }
                     row_cells.extend([
                         delta_cell,
-                        label_cell(verdict_text, verdict_style),
+                        label_cell(&verdict_text, verdict_style),
                         Cell::new(comparison.pairs.to_string(), Align::Right),
                     ]);
                     if has_notes {
@@ -626,7 +650,11 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
         };
         let count = end - idx;
         for (i, (meta, outcome)) in sorted[idx..end].iter().enumerate() {
-            let (verdict_text, verdict_style) = verdict_label(outcome.verdict);
+            let (verdict_text, verdict_style) = verdict_label(
+                outcome.verdict,
+                outcome.inconclusive_reason,
+                outcome.confirmation.as_ref(),
+            );
             let delta_cell = Cell::spans(
                 vec![
                     Span::opt(
@@ -660,7 +688,7 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
             }
             row_cells.extend([
                 delta_cell,
-                label_cell(verdict_text, verdict_style),
+                label_cell(&verdict_text, verdict_style),
                 Cell::new(outcome.pairs.to_string(), Align::Right),
             ]);
             table.push(row_cells);
@@ -764,6 +792,8 @@ mod tests {
             confidence: 0.95,
             verdict,
             mode,
+            inconclusive_reason: None,
+            confirmation: None,
             pairs: 40,
             iters: 10,
             a_samples: Vec::new(),
@@ -975,6 +1005,8 @@ sort
             ci: (pct - 0.4, pct + 0.4),
             confidence: 0.95,
             verdict,
+            inconclusive_reason: None,
+            confirmation: None,
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
@@ -998,6 +1030,109 @@ hash
 sort
 └─ pdq_vs_insertion │    410 µs  [405..416] │ -89.50% [±0.40%] │ improved  │    24";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn verdicts_distinguish_inconclusive_reasons_and_failed_confirmations() {
+        let mut cap = comparison(0.0, Verdict::Inconclusive, CompareMode::ReplayInterleave);
+        cap.inconclusive_reason = Some(InconclusiveReason::Cap);
+        let mut downgraded = comparison(2.0, Verdict::Inconclusive, CompareMode::ReplayInterleave);
+        downgraded.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        downgraded.confirmation = Some(Confirmation::Unconfirmed {
+            second_verdict: Verdict::Unchanged,
+            second_pct: 0.1,
+            second_ci: (0.0, 0.2),
+        });
+        let mut failed = comparison(1.0, Verdict::Regressed, CompareMode::ReplayInterleave);
+        failed.confirmation = Some(Confirmation::Failed {
+            reason: "spawn failed".to_owned(),
+        });
+        let rows = [
+            CompareRow::Compared {
+                meta: meta("sort/cap", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: cap,
+            },
+            CompareRow::Compared {
+                meta: meta("sort/downgraded", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: downgraded,
+            },
+            CompareRow::Compared {
+                meta: meta("sort/failed", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: failed,
+            },
+            CompareRow::Compared {
+                meta: meta("sort/clean", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(1.0, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+        ];
+        let (table, cross) = compare_table(&rows, "abc123");
+        assert!(!cross, "no cross-session rows");
+        let out = table.render(140, false);
+        assert!(out.contains("inconclusive (cap)"), "{out}");
+        assert!(out.contains("inconclusive (unconfirmed)"), "{out}");
+        assert!(out.contains("regressed (confirm failed)"), "{out}");
+        // A confirmed change verdict and an unattributed inconclusive
+        // stay clean.
+        let clean = out
+            .lines()
+            .find(|line| line.contains("clean"))
+            .expect("row rendered");
+        assert!(
+            clean.contains("regressed") && !clean.contains('(',),
+            "confirmed row stays clean: {clean}"
+        );
+        assert!(
+            !out.contains("│ inconclusive │"),
+            "plain inconclusive only without a recorded reason:\n{out}"
+        );
+
+        // The A/B table carries the same annotations.
+        let mut pair = ab_table_rows(-89.5, Verdict::Inconclusive);
+        pair.1.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        pair.1.confirmation = Some(Confirmation::Unconfirmed {
+            second_verdict: Verdict::Unchanged,
+            second_pct: 0.0,
+            second_ci: (0.0, 0.0),
+        });
+        let mut confirmed = ab_table_rows(1.2, Verdict::Regressed);
+        confirmed.1.confirmation = Some(Confirmation::Confirmed {
+            second_pct: 1.1,
+            second_ci: (1.0, 1.2),
+        });
+        let out = ab_table(&[pair, confirmed]).render(140, false);
+        assert!(out.contains("inconclusive (unconfirmed)"), "{out}");
+        let clean = out
+            .lines()
+            .find(|line| line.contains("regressed"))
+            .expect("row rendered");
+        assert!(!clean.contains('('), "confirmed pair stays clean: {clean}");
+    }
+
+    /// One A/B table row from raw outcome fields.
+    fn ab_table_rows(pct: f64, verdict: Verdict) -> (BenchMeta, AbOutcome) {
+        (meta("sort/pdq_vs_insertion", &["sort"]), AbOutcome {
+            id: String::new(),
+            candidate: String::new(),
+            baseline: String::new(),
+            cand_iters: 10,
+            base_iters: 8,
+            cand_mean: 410_000.0,
+            cand_ci: (405_000.0, 416_000.0),
+            diff_mean: pct,
+            pct,
+            ci: (pct - 0.4, pct + 0.4),
+            confidence: 0.95,
+            verdict,
+            inconclusive_reason: None,
+            confirmation: None,
+            pairs: 24,
+            cand_samples: Vec::new(),
+            base_samples: Vec::new(),
+        })
     }
 
     #[test]

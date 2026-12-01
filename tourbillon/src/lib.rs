@@ -68,7 +68,7 @@
 
 use std::{
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[doc(hidden)]
@@ -92,8 +92,8 @@ pub use crate::engine::WORKER_ARG;
 pub use crate::{
     error::Error,
     types::{
-        AbOutcome, BenchFn, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Estimate,
-        MeasureConfig, Note, SampleSet, Throughput, Verdict,
+        AbOutcome, BenchFn, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation,
+        Estimate, InconclusiveReason, MeasureConfig, Note, SampleSet, Throughput, Verdict,
     },
 };
 
@@ -861,7 +861,27 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(selected_pairs.len());
     for pair in selected_pairs {
         let (mut cand_body, mut base_body) = (pair.start)();
+        let started = Instant::now();
         let mut outcome = engine::compare_arms(&mut *cand_body, &mut *base_body, &cfg);
+        let first_cost_ns = elapsed_ns_since(started);
+        let (settled, confirmation) = settle(
+            &pair.meta.id,
+            outcome.verdict,
+            outcome.pct,
+            first_cost_ns,
+            &cfg,
+            || {
+                redraw_pair(&pair.candidate, &pair.baseline, &cfg)
+                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
+            },
+        );
+        outcome.verdict = settled;
+        outcome.confirmation = confirmation;
+        if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
+            (settled, &outcome.confirmation)
+        {
+            outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        }
         outcome.id.clone_from(&pair.meta.id);
         outcome.candidate.clone_from(&pair.candidate.id);
         outcome.baseline.clone_from(&pair.baseline.id);
@@ -1072,22 +1092,87 @@ fn compare_bench(
     // baseline built by an older protocol — falls back to the labeled
     // loaded comparison with a warning instead of failing the run;
     // wrong bodies can never reach the pairing loop.
-    let live = || -> Result<ComparisonOutcome, Error> {
+    let live = || -> Result<(ComparisonOutcome, u64), Error> {
         let cand = engine::Worker::spawn(&target.cand_exe, meta.index, &meta.id, worker_env)?;
         let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[])?;
+        let started = Instant::now();
         let mut comparison = engine::compare_live(cand, base, cfg)?;
         comparison.a = target.cand_fp.to_hex();
         comparison.b = target.fp.to_hex();
-        Ok(comparison)
+        Ok((comparison, elapsed_ns_since(started)))
     };
-    Ok(match live() {
-        Ok(comparison) => comparison,
+    let (mut comparison, first_cost_ns) = match live() {
+        Ok(drawn) => drawn,
         Err(Error::Protocol(msg)) => {
             eprintln!("warning: {msg}; falling back to a cross-session comparison");
-            loaded()
+            return Ok(loaded());
         },
         Err(err) => return Err(err),
-    })
+    };
+    let (settled, confirmation) = settle(
+        &meta.id,
+        comparison.verdict,
+        comparison.pct,
+        first_cost_ns,
+        cfg,
+        || live().map(|(drawn, _)| engine::ConfirmDraw::from(&drawn)),
+    );
+    comparison.verdict = settled;
+    comparison.confirmation = confirmation;
+    if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
+        (settled, &comparison.confirmation)
+    {
+        comparison.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+    }
+    Ok(comparison)
+}
+
+/// Monotonic nanoseconds since `started`, saturating at `u64::MAX`.
+fn elapsed_ns_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Settle a change verdict against one confirmation draw in fresh
+/// processes. The returned record reports what the confirmation did;
+/// the first-draw verdict stands unless the second draw disagreed,
+/// which downgrades it to `inconclusive`. A failed draw keeps the
+/// single-draw verdict under a warning: the failure is environmental.
+fn settle(
+    id: &str,
+    verdict: Verdict,
+    first_pct: f64,
+    first_cost_ns: u64,
+    cfg: &MeasureConfig,
+    redraw: impl FnOnce() -> Result<engine::ConfirmDraw, Error>,
+) -> (Verdict, Option<Confirmation>) {
+    let Some(record) = engine::confirm_verdict(verdict, first_pct, first_cost_ns, cfg, redraw)
+    else {
+        return (verdict, None);
+    };
+    if let Confirmation::Failed { reason } = &record {
+        eprintln!(
+            "warning: layout confirmation draw of `{id}` failed: {reason}; keeping the \
+             single-draw verdict"
+        );
+    }
+    match &record {
+        Confirmation::Unconfirmed { .. } => (Verdict::Inconclusive, Some(record)),
+        _ => (verdict, Some(record)),
+    }
+}
+
+/// One confirmation draw of an A/B pair: both arms served by worker
+/// processes of this binary, so the placement of the two bodies is a fresh
+/// address-space draw instead of the parent's.
+fn redraw_pair(
+    candidate: &BenchMeta,
+    baseline: &BenchMeta,
+    cfg: &MeasureConfig,
+) -> Result<ComparisonOutcome, Error> {
+    let exe = std::env::current_exe()?;
+    let cand = engine::Worker::spawn(&exe, candidate.index, &candidate.id, &[])?;
+    let base = engine::Worker::spawn(&exe, baseline.index, &baseline.id, &[])?;
+    engine::compare_live(cand, base, cfg)
 }
 
 /// Comparison table rows (DESIGN section 5): both-sided rows with their

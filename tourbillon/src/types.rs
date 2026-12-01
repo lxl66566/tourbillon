@@ -74,6 +74,15 @@ pub struct ComparisonOutcome {
     pub confidence: f64,
     pub verdict: Verdict,
     pub mode: CompareMode,
+    /// Stop reason when `verdict` is `Inconclusive` (DESIGN section 5.3):
+    /// the sampling cap, or the layout confirmation downgrade. `None`
+    /// when no reason was recorded (a verdict other than `Inconclusive`,
+    /// or a degenerate interval with no further sampling).
+    pub inconclusive_reason: Option<InconclusiveReason>,
+    /// Record of the layout confirmation draw (DESIGN section 5.3):
+    /// `None` when no confirmation was attempted (the first verdict was
+    /// not a change verdict).
+    pub confirmation: Option<Confirmation>,
     /// Number of collected pairs.
     pub pairs: usize,
     /// Fixed iteration count shared by both sides.
@@ -93,6 +102,45 @@ pub enum Verdict {
     Regressed,
     Unchanged,
     Inconclusive,
+}
+
+/// Why a comparison stopped at [`Verdict::Inconclusive`] (DESIGN section
+/// 5.3). The two call for different actions: a larger budget can help
+/// the cap, never an unconfirmed draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InconclusiveReason {
+    /// The sampling cap fired before the CI left the noise band.
+    Cap,
+    /// A change verdict was downgraded: the confirmation draw did not
+    /// reproduce it.
+    Unconfirmed,
+}
+
+/// Record of the layout confirmation draw on a comparison or A/B pair
+/// outcome (DESIGN section 5.3): what happened when the change verdict
+/// was re-measured in fresh processes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Confirmation {
+    /// The second draw reproduced the verdict and its magnitude; the
+    /// first-draw verdict stands.
+    Confirmed {
+        second_pct: f64,
+        second_ci: (f64, f64),
+    },
+    /// The second draw disagreed; the verdict was downgraded to
+    /// `Inconclusive` with reason [`InconclusiveReason::Unconfirmed`].
+    Unconfirmed {
+        second_verdict: Verdict,
+        second_pct: f64,
+        second_ci: (f64, f64),
+    },
+    /// The confirmation draw failed (spawn, protocol, worker crash);
+    /// the failure is environmental, so the single-draw verdict stands,
+    /// under a stderr warning.
+    Failed { reason: String },
+    /// The first draw cost too much for a confirmation; the
+    /// single-draw verdict stands.
+    Skipped,
 }
 
 /// How a comparison was executed.
@@ -133,6 +181,12 @@ pub struct AbOutcome {
     /// Confidence level in `[0, 1]`.
     pub confidence: f64,
     pub verdict: Verdict,
+    /// Stop reason when `verdict` is `Inconclusive`; same meaning as on
+    /// [`ComparisonOutcome`].
+    pub inconclusive_reason: Option<InconclusiveReason>,
+    /// Record of the layout confirmation draw; same meaning as on
+    /// [`ComparisonOutcome`].
+    pub confirmation: Option<Confirmation>,
     /// Number of collected pairs.
     pub pairs: usize,
     /// Raw candidate-side wall time per pair, in ns, in pair order.

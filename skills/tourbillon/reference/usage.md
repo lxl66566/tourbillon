@@ -237,7 +237,9 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 
 - `improved` / `regressed`: CI outside the noise band in that direction.
 - `unchanged`: CI inside the noise band.
-- `inconclusive`: the time cap was hit first.
+- `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation. The stop reason separates the two in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed`): a larger budget helps the cap, never an unconfirmed draw.
+
+An `improved`/`regressed` verdict is settled against one confirmation draw: the same interleaved measurement again in fresh worker processes. The placement of the two bodies in the address space is fixed for the life of a process and interleaving cannot cancel it, so a change verdict is kept only when the second draw reproduces both the verdict and its magnitude (`|pct1 - pct2| <= 0.5 * max(|pct1|, |pct2|)`); otherwise it is downgraded to `inconclusive`. A failed draw keeps the single-draw verdict under a stderr warning, marked `(confirm failed)` in the table; the JSON record `confirmation` carries the status (`confirmed` / `unconfirmed` / `failed` / `skipped`) and the second draw's numbers. The confirmation costs one more draw plus two process spawns and is skipped when the first draw's wall time plus a fixed spawn floor exceeds a quarter of `--max-time`.
 
 Exit codes: 0 for a normal run (unchanged verdicts included), 1 when any verdict is `regressed` (CI-friendly), 2 for usage/IO errors. This makes `--compare` a drop-in gate.
 

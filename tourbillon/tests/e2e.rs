@@ -74,6 +74,8 @@ const ALL_IDS: &[&str] = &[
     "ab/mut/baseline",
     "ab/env/candidate",
     "ab/env/baseline",
+    "ab/layout/candidate",
+    "ab/layout/baseline",
 ];
 
 /// Input type without `Clone`: registering it through the by-ref
@@ -238,6 +240,32 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     let deadline =
                         std::time::Instant::now() + std::time::Duration::from_millis(*SLOW_MS);
                     while std::time::Instant::now() < deadline {}
+                }
+            },
+            |data: &Vec<u64>| {
+                black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+            },
+        ))
+        // Worker-mode-aware pair: the candidate arm does extra work only
+        // when the process is not a worker. The in-process first draw
+        // (pair arms run in the parent) regresses; the confirmation
+        // redraw serves both arms in fresh worker processes, where the
+        // bodies are identical, so the verdict fails to reproduce and
+        // downgrades to `inconclusive (unconfirmed)`.
+        .ab_pair(tourbillon::ab_pair(
+            "ab/layout",
+            || {
+                (0..4096u64)
+                    .map(|i| i.wrapping_mul(2_654_435_761))
+                    .collect::<Vec<u64>>()
+            },
+            |data: &Vec<u64>| {
+                let popcount =
+                    |data: &Vec<u64>| black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+                if std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG) {
+                    popcount(data);
+                } else {
+                    black_box(popcount(data).wrapping_add(popcount(data)));
                 }
             },
             |data: &Vec<u64>| {
@@ -471,6 +499,10 @@ fn run_tests() -> i32 {
             ab_pairs_measure_report_and_json,
         ),
         ("ab_pair_regression_exits_one", ab_pair_regression_exits_one),
+        (
+            "ab_layout_confirmation_downgrades_unreproduced_verdict",
+            ab_layout_confirmation_downgrades_unreproduced_verdict,
+        ),
         (
             "ab_arms_resume_but_pairs_remeasure",
             ab_arms_resume_but_pairs_remeasure,
@@ -890,7 +922,7 @@ fn ab_pairs_measure_report_and_json() {
     assert_success(&out);
     let doc = json_stdout(&out);
     let records = ab_records(&doc);
-    assert_eq!(records.len(), 3, "one record per pair: {doc}");
+    assert_eq!(records.len(), 4, "one record per pair: {doc}");
     for record in &records {
         assert!(record["pairs"].as_u64().expect("pairs") >= 4, "{record}");
         // The record carries the pairing: pair id plus both arm ids.
@@ -922,6 +954,14 @@ fn ab_pairs_measure_report_and_json() {
     );
     assert_eq!(asym["verdict"], "improved");
     assert!(asym["pct"].as_f64().expect("pct") < -50.0, "{asym}");
+    // The reproduced verdict carries its confirmation record, with the
+    // second draw's percent in the same direction.
+    let confirmation = &asym["confirmation"];
+    assert_eq!(confirmation["status"], "confirmed", "{asym}");
+    assert!(
+        confirmation["second_pct"].as_f64().expect("second_pct") < -50.0,
+        "{confirmation}"
+    );
     // Equal-work pair: unchanged inside the noise band.
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
     // The cloning pair measures too, without asserting a verdict between
@@ -965,8 +1005,52 @@ fn ab_pair_regression_exits_one() {
     );
     let doc = json_stdout(&out);
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "regressed");
+    // The workers spawned by the confirmation redraw inherit the knob,
+    // so the regressed verdict reproduces and stays confirmed.
+    assert_eq!(
+        ab_record(&doc, "ab/env")["confirmation"]["status"],
+        "confirmed"
+    );
     // Both signs coexist in one run; the exit code is the union.
     assert_eq!(ab_record(&doc, "ab/asym")["verdict"], "improved");
+}
+
+/// Layout-confirmation downgrade path: the `ab/layout` pair regresses
+/// in the parent-process first draw (the candidate arm skips its extra
+/// work only in worker mode), the confirmation redraw serves both arms
+/// in fresh worker processes where the bodies are identical, and the
+/// unreproduced verdict downgrades to `inconclusive` with the
+/// `unconfirmed` stop reason — so the run exits 0.
+fn ab_layout_confirmation_downgrades_unreproduced_verdict() {
+    let ws = TempWorkspace::new("ab-layout");
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let record = ab_record(&doc, "ab/layout");
+    assert_eq!(record["verdict"], "inconclusive", "{record}");
+    assert_eq!(record["inconclusive_reason"], "unconfirmed", "{record}");
+    // The headline numbers stay the first draw's: the candidate arm
+    // doubled its work in the parent process.
+    assert!(
+        record["pct"].as_f64().expect("pct") > 50.0,
+        "first draw must regress clearly: {record}"
+    );
+    let confirmation = &record["confirmation"];
+    assert_eq!(confirmation["status"], "unconfirmed", "{record}");
+    // The redraw measured identical bodies in fresh workers.
+    let second_pct = confirmation["second_pct"].as_f64().expect("second_pct");
+    assert!(
+        second_pct.abs() < 25.0,
+        "the redraw compares identical work: {confirmation}"
+    );
+    // The human table tells the downgrade apart from a cap hit.
+    let out = ws.run(&["--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("inconclusive (unconfirmed)"),
+        "the downgrade must be distinguishable in the table:\n{text}"
+    );
 }
 
 fn ab_arms_resume_but_pairs_remeasure() {
@@ -1045,8 +1129,11 @@ fn clone_share_measures_annotates_and_persists() {
     let heavy_pct = heavy["clone_share_pct"]
         .as_f64()
         .expect("shared-input entry carries the share");
+    // Headroom above 100%: the share's numerator (clone cost) and
+    // denominator (clone + body) come from separate probe runs, so a
+    // few percent of measurement noise can push the ratio past one.
     assert!(
-        (30.0..=101.0).contains(&heavy_pct),
+        (30.0..=110.0).contains(&heavy_pct),
         "sane clone-dominated share: {heavy_pct}"
     );
     let tiny_pct = result_by_id(&doc, "setup_tiny")["clone_share_pct"]

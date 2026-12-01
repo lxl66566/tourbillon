@@ -16,12 +16,18 @@
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
-//!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`.
+//!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`, plus two
+//!   optional layout-confirmation fields (DESIGN 5.3): `inconclusive_reason` (`"cap"` |
+//!   `"unconfirmed"`, present when an `inconclusive` verdict records its stop reason) and
+//!   `confirmation` (present when a change verdict was confirmed or its confirmation was skipped:
+//!   `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed", second_verdict,
+//!   second_pct, second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}`).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
-//!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`,
-//!   `pairs`, `cand_samples`, `base_samples` (raw per-pair wall times; pairs persist nowhere else,
-//!   so the run document carries the raw data).
+//!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
+//!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, `pairs`,
+//!   `cand_samples`, `base_samples` (raw per-pair wall times; pairs persist nowhere else, so the
+//!   run document carries the raw data).
 
 use std::{
     io::{self, Write},
@@ -32,8 +38,8 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::types::{
-    AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, MeasureConfig, Note,
-    Throughput, Verdict,
+    AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation,
+    InconclusiveReason, MeasureConfig, Note, Throughput, Verdict,
 };
 
 /// Current run-document schema version.
@@ -168,6 +174,57 @@ fn verdict_value(verdict: Verdict) -> &'static str {
     }
 }
 
+fn inconclusive_reason_value(reason: InconclusiveReason) -> &'static str {
+    match reason {
+        InconclusiveReason::Cap => "cap",
+        InconclusiveReason::Unconfirmed => "unconfirmed",
+    }
+}
+
+/// Layout-confirmation record (DESIGN section 5.3).
+fn confirmation_value(confirmation: &Confirmation) -> Value {
+    match confirmation {
+        Confirmation::Confirmed {
+            second_pct,
+            second_ci,
+        } => json!({
+            "status": "confirmed",
+            "second_pct": second_pct,
+            "second_ci": [second_ci.0, second_ci.1],
+        }),
+        Confirmation::Unconfirmed {
+            second_verdict,
+            second_pct,
+            second_ci,
+        } => json!({
+            "status": "unconfirmed",
+            "second_verdict": verdict_value(*second_verdict),
+            "second_pct": second_pct,
+            "second_ci": [second_ci.0, second_ci.1],
+        }),
+        Confirmation::Failed { reason } => json!({
+            "status": "failed",
+            "reason": reason,
+        }),
+        Confirmation::Skipped => json!({ "status": "skipped" }),
+    }
+}
+
+/// The optional layout-confirmation fields shared by comparison records
+/// and A/B pair records.
+fn confirm_fields(
+    value: &mut Value,
+    inconclusive_reason: Option<InconclusiveReason>,
+    confirmation: Option<&Confirmation>,
+) {
+    if let Some(reason) = inconclusive_reason {
+        value["inconclusive_reason"] = json!(inconclusive_reason_value(reason));
+    }
+    if let Some(confirmation) = confirmation {
+        value["confirmation"] = confirmation_value(confirmation);
+    }
+}
+
 /// Comparison record in the run document. Raw per-side sample arrays are
 /// omitted here: they persist per bench in the history results files, and
 /// the run document stays a summary (DESIGN section 7.2).
@@ -176,7 +233,7 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
         CompareMode::ReplayInterleave => ("replay_interleave", "high"),
         CompareMode::LoadedCrossSession => ("loaded_cross_session", "low"),
     };
-    json!({
+    let mut value = json!({
         "candidate": comparison.a,
         "baseline": comparison.b,
         "diff_mean_ns": comparison.diff_mean,
@@ -188,7 +245,13 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
         "confidence": confidence,
         "pairs": comparison.pairs,
         "iters": comparison.iters,
-    })
+    });
+    confirm_fields(
+        &mut value,
+        comparison.inconclusive_reason,
+        comparison.confirmation.as_ref(),
+    );
+    value
 }
 
 fn throughput_value(tp: Throughput, per_sec: Option<f64>) -> Value {
@@ -225,6 +288,11 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         "cand_samples": outcome.cand_samples,
         "base_samples": outcome.base_samples,
     });
+    confirm_fields(
+        &mut value,
+        outcome.inconclusive_reason,
+        outcome.confirmation.as_ref(),
+    );
     if let Some(tp) = throughput {
         value["throughput"] = throughput_value(tp, tp.per_sec(outcome.cand_mean));
     }
@@ -291,8 +359,8 @@ pub fn read(path: &Path) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::types::{
-        AbOutcome, BenchOutcome, CompareMode, ComparisonOutcome, Estimate, MeasureConfig, Note,
-        SampleSet, Verdict,
+        AbOutcome, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation, Estimate,
+        InconclusiveReason, MeasureConfig, Note, SampleSet, Verdict,
     };
 
     fn estimate() -> Estimate {
@@ -328,6 +396,8 @@ mod tests {
             confidence: 0.95,
             verdict: Verdict::Regressed,
             mode,
+            inconclusive_reason: None,
+            confirmation: None,
             pairs: 40,
             iters: 10,
             a_samples: vec![1000; 40],
@@ -419,6 +489,8 @@ mod tests {
             ci: (-3600.0, -3400.0),
             confidence: 0.95,
             verdict: Verdict::Improved,
+            inconclusive_reason: None,
+            confirmation: None,
             pairs: 24,
             cand_samples: vec![49_000; 24],
             base_samples: vec![460_000; 24],
@@ -478,6 +550,100 @@ mod tests {
         let plain = run_document(&info, &entries);
         assert!(plain.get("ab").is_none(), "no ab field without pairs");
         assert_eq!(plain["results"].as_array().expect("results").len(), 1);
+    }
+
+    #[test]
+    fn confirmation_and_reason_fields_are_optional() {
+        // Confirmed: both fields present with the second draw's numbers.
+        let mut confirmed = comparison(CompareMode::ReplayInterleave);
+        confirmed.confirmation = Some(Confirmation::Confirmed {
+            second_pct: 1.20,
+            second_ci: (1.0, 1.4),
+        });
+        let entries = [ReportEntry {
+            id: "sort/quick",
+            outcome: &outcome(Note::None),
+            comparison: Some(&confirmed),
+            throughput: None,
+        }];
+        let info = RunInfo {
+            session_start: None,
+            fingerprint: None,
+            config: config(),
+            compare_baseline: None,
+        };
+        let doc = run_document(&info, &entries);
+        let confirmation = &doc["results"][0]["comparison"]["confirmation"];
+        assert_eq!(confirmation["status"], "confirmed");
+        assert_eq!(confirmation["second_pct"], 1.20);
+        assert_eq!(confirmation["second_ci"], json!([1.0, 1.4]));
+        assert!(
+            doc["results"][0]["comparison"]
+                .get("inconclusive_reason")
+                .is_none(),
+            "a change verdict carries no stop reason"
+        );
+
+        // Unconfirmed downgrade: the verdict turns inconclusive with its
+        // stop reason.
+        let mut downgraded = comparison(CompareMode::ReplayInterleave);
+        downgraded.verdict = Verdict::Inconclusive;
+        downgraded.pct = 0.0;
+        downgraded.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        downgraded.confirmation = Some(Confirmation::Unconfirmed {
+            second_verdict: Verdict::Unchanged,
+            second_pct: 0.1,
+            second_ci: (0.0, 0.2),
+        });
+        let doc = run_document(&info, &[ReportEntry {
+            id: "sort/quick",
+            outcome: &outcome(Note::None),
+            comparison: Some(&downgraded),
+            throughput: None,
+        }]);
+        let record = &doc["results"][0]["comparison"];
+        assert_eq!(record["verdict"], "inconclusive");
+        assert_eq!(record["inconclusive_reason"], "unconfirmed");
+        let confirmation = &record["confirmation"];
+        assert_eq!(confirmation["status"], "unconfirmed");
+        assert_eq!(confirmation["second_verdict"], "unchanged");
+        assert_eq!(confirmation["second_pct"], 0.1);
+
+        // A/B records carry the same fields; absent without a
+        // confirmation.
+        let mut ab = AbOutcome {
+            id: "pair".to_owned(),
+            candidate: "pair/candidate".to_owned(),
+            baseline: "pair/baseline".to_owned(),
+            cand_iters: 8,
+            base_iters: 8,
+            cand_mean: 100.0,
+            cand_ci: (90.0, 110.0),
+            diff_mean: 50.0,
+            pct: 100.0,
+            ci: (40.0, 60.0),
+            confidence: 0.95,
+            verdict: Verdict::Regressed,
+            inconclusive_reason: None,
+            confirmation: Some(Confirmation::Skipped),
+            pairs: 4,
+            cand_samples: vec![800; 4],
+            base_samples: vec![400; 4],
+        };
+        let meta = BenchMeta {
+            id: "pair".to_owned(),
+            group: Vec::new(),
+            index: 0,
+            throughput: None,
+        };
+        let doc = run_document_with_ab(&info, &[], &[(meta.clone(), ab.clone())]);
+        assert_eq!(doc["ab"][0]["confirmation"]["status"], "skipped");
+        ab.confirmation = None;
+        ab.verdict = Verdict::Inconclusive;
+        ab.inconclusive_reason = Some(InconclusiveReason::Cap);
+        let doc = run_document_with_ab(&info, &[], &[(meta, ab)]);
+        assert_eq!(doc["ab"][0]["inconclusive_reason"], "cap");
+        assert!(doc["ab"][0].get("confirmation").is_none());
     }
 
     #[test]

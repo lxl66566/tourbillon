@@ -1,12 +1,14 @@
 ---
 id: pair-layout-bias-verdicts
-description: A/B pair and replay verdicts at ~1% effect size are dominated by per-process code-layout bias; the example's sum_styles pair flips sign across runs
-status: open
+description: "Layout confirmation landed: change verdicts are re-measured in fresh processes, disagreement downgrades to inconclusive; skipped past max-time/4"
+status: done
 priority: 1
 type: task
 tags: [ab, statistics]
+assignee: zcode-main
 created_at: 2026-12-01T19:18:41.158607848Z
-updated_at: 2026-12-01T19:26:40.27332654Z
+updated_at: 2026-12-01T19:47:19.669624164Z
+done_at: 2026-12-01T19:47:19.669624164Z
 ---
 Measured on the example suite (release, AMD pstate powersave box): `sum_styles` (manual sum loop vs `iter().sum()`, semantically identical work) reports `regressed +1.5..+2.1%` in 9 of 12 runs and `improved -1.1..-1.2%` in the other 3, each with a tight CI, and each `regressed` run exits 1. A control pair of one closure against itself reports pct = ±0.1% `unchanged` in 10 of 10 runs, so the bias is not iters/order/normalization: it is the per-process layout draw of the two bodies (same root cause as the e2e flakiness note, where the noise threshold had to be raised to 25% for debug builds). Interleaving cancels temporal drift, not layout bias fixed for the process lifetime.
 
@@ -24,3 +26,8 @@ Scratch binary (release, ICF disabled), three pairs in one process: `a_vs_b`, `b
 - The same machine code at addresses 0x43cf0 and 0x43e50: `objdump` disassembly is byte-identical (54 instructions), per-iteration 409 ns vs 782 ns -- a 1.9x difference from address placement alone, stable over 6/6 runs.
 - Role swap negates only the absolute diff: `a_vs_b` diff -372.4 ns, `b_vs_a` +373.0 ns; the percentage does not mirror (-47.7% vs +91.1%) because the denominator changes. Averaging the two directions is identically zero, so it cancels real differences too -- swapping roles is not a control.
 - Cancellation requires varying the address: re-exec across ASLR draws and compare per-arm means as distributions, duplicate each body at K addresses via const generics, or calibrate a per-run floor with a same-body twin pair.
+
+## 2026-12-02 layout confirmation
+`engine::confirm_verdict`: an `improved`/`regressed` verdict is re-measured once in fresh worker processes (replay: both workers respawned; A/B pairs: the arm benches served by workers of this binary) and downgraded to `inconclusive (unconfirmed)` unless the second draw reproduces both the verdict and its magnitude (`|pct1 - pct2| <= 0.5 * max(|pct1|, |pct2|)`). `unchanged`/`inconclusive` stand as measured; a failed redraw keeps the single-draw verdict under a warning. It runs only when the first draw's wall time plus a 30 ms spawn floor stays within `max_time/4`, so light bodies always confirm and an expensive draw keeps its single-draw verdict. The status and both draws' numbers are surfaced (todo `layout-confirm-surface`).
+
+Verified: strace shows 4 worker execs in a solo example run; 6/6 runs stable (`sort_styles` improved, `sum_styles` regressed). Both draws agree on `sum_styles` +90.8% in the current build: that component is fixed at link time and confirmation cannot see it.
