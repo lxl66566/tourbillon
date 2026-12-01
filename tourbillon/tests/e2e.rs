@@ -66,6 +66,8 @@ const ALL_IDS: &[&str] = &[
     "ref_nonclone",
     "env_bench",
     "lazy_bench",
+    "setup_mb",
+    "setup_tiny",
     "ab/asym/candidate",
     "ab/asym/baseline",
     "ab/mut/candidate",
@@ -141,13 +143,33 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             LazyLock::force(&INIT);
             black_box(0u64);
         }))
-        // Cross-implementation A/B pairs (DESIGN 5.5). Read-only pairs
-        // share one input build and borrow it per execution (the by-ref
-        // form: nothing is cloned inside the timing loop); both arms
-        // count the set bits of identical input bytes by genuinely
-        // different implementations: popcount vs a divide-by-two loop
-        // (~75x slower, so the arms probe to independent iteration
-        // counts).
+        // Clone-share visibility (DESIGN 4.4): a nanosecond-scale body
+        // over a 4 MB shared input is clone-dominated, while a u64 input
+        // with a microsecond-scale body stays far under the annotation
+        // threshold.
+        .bench(tourbillon::bench_with_setup_mut(
+            "setup_mb",
+            || vec![0u8; 4 << 20],
+            |data: Vec<u8>| {
+                black_box(data.len());
+            },
+        ))
+        .bench(tourbillon::bench_with_setup_mut(
+            "setup_tiny",
+            || 0xfeed_u64,
+            |n: u64| {
+                let mut acc = 0u64;
+                for i in 0..4096u64 {
+                    acc = acc.wrapping_mul(31).wrapping_add(n + i);
+                }
+                black_box(acc);
+            },
+        ))
+        // Cross-implementation A/B pairs (DESIGN 5.5). Both pairs share
+        // one input build; both arms count the set bits of identical
+        // input bytes by genuinely different implementations: popcount
+        // vs a divide-by-two loop (~75x slower, so the arms probe to
+        // independent iteration counts).
         .ab_pair(tourbillon::ab_pair(
             "ab/asym",
             || {
@@ -454,6 +476,10 @@ fn run_tests() -> i32 {
             ab_arms_resume_but_pairs_remeasure,
         ),
         ("ab_pairs_list_and_filter", ab_pairs_list_and_filter),
+        (
+            "clone_share_measures_annotates_and_persists",
+            clone_share_measures_annotates_and_persists,
+        ),
     ];
     let mut failed = 0;
     for (name, test) in tests {
@@ -990,5 +1016,104 @@ fn ab_pairs_list_and_filter() {
         ids,
         HashSet::from(["ab/asym/candidate", "ab/asym/baseline"]),
         "{doc}"
+    );
+}
+
+/// The run result of one bench id.
+fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    results_of(doc)
+        .into_iter()
+        .find(|result| result["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("`{id}` missing from doc: {doc}"))
+}
+
+/// Clone-share visibility (DESIGN 4.4): a clone-dominated shared-input
+/// bench annotates its row and reports the share in the JSON document;
+/// a cheap clone stays under the annotation threshold; entries without
+/// a harness-managed shared input carry no field; cached rows render
+/// the persisted share without re-measuring.
+fn clone_share_measures_annotates_and_persists() {
+    let ws = TempWorkspace::new("clone-share");
+    // Run 1: measured. The 4 MB input dwarfs the nanosecond-scale body,
+    // so the clone dominates the iteration; the u64 input clones for
+    // nanoseconds against a microsecond-scale body.
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let heavy = result_by_id(&doc, "setup_mb");
+    assert_eq!(heavy["provenance"], "measured", "{heavy}");
+    let heavy_pct = heavy["clone_share_pct"]
+        .as_f64()
+        .expect("shared-input entry carries the share");
+    assert!(
+        (30.0..=101.0).contains(&heavy_pct),
+        "sane clone-dominated share: {heavy_pct}"
+    );
+    let tiny_pct = result_by_id(&doc, "setup_tiny")["clone_share_pct"]
+        .as_f64()
+        .expect("shared-input entry carries the share");
+    assert!(
+        tiny_pct < 5.0,
+        "cheap clone must stay under the annotation threshold: {tiny_pct}"
+    );
+    // No harness-managed shared input: no field at all.
+    assert!(
+        result_by_id(&doc, "takes_n/4096")
+            .get("clone_share_pct")
+            .is_none()
+    );
+    // The by-ref pair arms borrow the shared input per execution, so
+    // they carry no clone share at all; the pair record carries none
+    // either (the symmetric clone of the `_mut` form cancels in the
+    // interleaved ratio).
+    assert!(
+        result_by_id(&doc, "ab/asym/candidate")
+            .get("clone_share_pct")
+            .is_none()
+    );
+    assert!(ab_record(&doc, "ab/asym").get("clone_share_pct").is_none());
+
+    // The table annotates the heavy row and leaves the cheap row clean.
+    let out = ws.run(&["--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    let row = |id: &str| {
+        text.lines()
+            .find(|line| line.contains(id))
+            .unwrap_or_else(|| panic!("`{id}` missing from:\n{text}"))
+            .to_owned()
+    };
+    assert!(
+        row("setup_mb").contains("clone "),
+        "clone-dominated row must annotate:\n{text}"
+    );
+    assert!(
+        !row("setup_tiny").contains("clone "),
+        "cheap-clone row must stay clean:\n{text}"
+    );
+
+    // Run 2: every row cached. The persisted share renders without
+    // re-measuring and keeps its value.
+    let out = ws.run(&["--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    let heavy_row = text
+        .lines()
+        .find(|line| line.contains("setup_mb"))
+        .expect("row rendered")
+        .to_owned();
+    assert!(
+        heavy_row.contains("cached") && heavy_row.contains("clone "),
+        "cached row must carry the persisted share: {heavy_row}"
+    );
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let heavy = result_by_id(&doc, "setup_mb");
+    assert_eq!(heavy["provenance"], "cached", "{heavy}");
+    let cached_pct = heavy["clone_share_pct"].as_f64().expect("share persisted");
+    assert_eq!(
+        cached_pct, heavy_pct,
+        "cached rows must not re-measure the clone"
     );
 }

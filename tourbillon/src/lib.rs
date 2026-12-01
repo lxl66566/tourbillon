@@ -114,6 +114,11 @@ pub struct BenchSpec {
     /// Tags reserved for filtering (no v1 CLI effect).
     pub tags: Vec<String>,
     runner: Box<dyn FnOnce() -> Body>,
+    /// Clone probe of a cloning shared-input entry (DESIGN section 4.4):
+    /// the start thunk joins the built input, and one call of the
+    /// returned body performs exactly one clone (and drop) of it. `None`
+    /// for every other entry, by-ref shared input included.
+    clone_probe: Option<StartBody>,
 }
 
 impl BenchSpec {
@@ -123,6 +128,7 @@ impl BenchSpec {
             group: Vec::new(),
             tags: Vec::new(),
             runner,
+            clone_probe: None,
         }
     }
 }
@@ -146,8 +152,10 @@ pub fn bench_fn(id: &str, f: impl FnMut() + 'static) -> BenchSpec {
 /// Pick the shared-input form by input mutability: bodies that modify
 /// the input in place need a fresh clone per execution and belong in
 /// [`bench_with_setup_mut`] (the clone is then part of the honest
-/// measurement); read-only bodies belong here, so the clone cost,
-/// memory traffic, and allocator walk never enter the measurement.
+/// measurement, and the entry carries a clone probe so the run reports
+/// the clone's share of the per-iteration estimate, DESIGN section 4.4);
+/// read-only bodies belong here, so the clone cost, memory traffic, and
+/// allocator walk never enter the measurement.
 pub fn bench_with_setup<I>(
     id: &str,
     setup: impl FnOnce() -> I + 'static,
@@ -183,13 +191,18 @@ pub fn bench_with_setup_mut<I>(
 where
     I: Clone + 'static,
 {
-    BenchSpec::from_runner(
-        id,
-        Box::new(move || {
-            let input = std::hint::black_box(setup());
-            Box::new(move || routine(std::hint::black_box(input.clone()))) as Body
+    let input = SharedInput::new(setup);
+    let probe_input = Arc::clone(&input);
+    BenchSpec {
+        id: id.to_owned(),
+        group: Vec::new(),
+        tags: Vec::new(),
+        runner: Box::new(move || {
+            input.get();
+            Box::new(move || routine(std::hint::black_box(input.get()))) as Body
         }),
-    )
+        clone_probe: Some(clone_probe_start(probe_input)),
+    }
 }
 
 /// Accumulates [`BenchSpec`]s for [`main_with`].
@@ -280,6 +293,12 @@ pub struct AbPairSpec {
     pub group: Vec<String>,
     candidate: StartBody,
     baseline: StartBody,
+    /// Clone probes of the two arms (DESIGN section 4.4). Both arms
+    /// clone the same shared input, so the probes measure the same
+    /// clone; each arm reports its own share against its own estimate.
+    /// By-ref arms clone nothing, so they carry no probe.
+    candidate_probe: Option<StartBody>,
+    baseline_probe: Option<StartBody>,
     pair: StartPair,
 }
 
@@ -307,6 +326,20 @@ where
     Box::new(move || {
         input.get();
         Box::new(move || f(std::hint::black_box(input.get()))) as Body
+    })
+}
+
+/// Clone-probe start thunk for one shared input (DESIGN section 4.4):
+/// joins the built input at entry start, then performs exactly one
+/// clone (and drop) of it per call, mirroring the per-execution clone
+/// the timed body performs.
+fn clone_probe_start<I>(input: Arc<SharedInput<I>>) -> StartBody
+where
+    I: Clone + 'static,
+{
+    Box::new(move || {
+        input.get();
+        Box::new(move || drop(std::hint::black_box(input.get()))) as Body
     })
 }
 
@@ -363,6 +396,8 @@ where
         group: Vec::new(),
         candidate: arm_start(Arc::clone(&input), cand),
         baseline: arm_start(Arc::clone(&input), base),
+        candidate_probe: None,
+        baseline_probe: None,
         pair,
     }
 }
@@ -402,8 +437,10 @@ where
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
-        candidate: arm_start_mut(Arc::clone(&input), cand),
-        baseline: arm_start_mut(Arc::clone(&input), base),
+        candidate: arm_start_mut(Arc::clone(&input), Arc::clone(&cand)),
+        baseline: arm_start_mut(Arc::clone(&input), Arc::clone(&base)),
+        candidate_probe: Some(clone_probe_start(Arc::clone(&input))),
+        baseline_probe: Some(clone_probe_start(input)),
         pair,
     }
 }
@@ -422,11 +459,13 @@ pub fn main_with(builder: RegistryBuilder) {
     std::process::exit(run(Some(builder)));
 }
 
-/// One planned benchmark: identity plus the start thunk producing the
-/// per-iteration body runner.
+/// One planned benchmark: identity plus the start thunks producing the
+/// per-iteration body runner and, for cloning shared-input entries, the
+/// clone probe (DESIGN section 4.4).
 struct PlannedBench {
     meta: BenchMeta,
     start: StartBody,
+    clone_probe: Option<StartBody>,
 }
 
 /// One planned A/B pair (DESIGN section 5.5): the pair's own identity, the
@@ -538,6 +577,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
         .map(|entry| PlannedBench {
             meta: entry.meta(),
             start: Box::new(move || entry.runner()),
+            clone_probe: None,
         })
         .collect();
     let mut pairs: Vec<PlannedAbPair> = Vec::new();
@@ -549,10 +589,12 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 group,
                 tags: _,
                 runner,
+                clone_probe,
             } = spec;
             benches.push(PlannedBench {
                 meta: BenchMeta { id, group, index },
                 start: runner,
+                clone_probe,
             });
         }
         pairs = builder
@@ -575,16 +617,20 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 benches.push(PlannedBench {
                     meta: candidate.clone(),
                     start: spec.candidate,
+                    clone_probe: spec.candidate_probe,
                 });
                 benches.push(PlannedBench {
                     meta: baseline.clone(),
                     start: spec.baseline,
+                    clone_probe: spec.baseline_probe,
                 });
                 let AbPairSpec {
                     id,
                     group,
                     candidate: _,
                     baseline: _,
+                    candidate_probe: _,
+                    baseline_probe: _,
                     pair,
                 } = spec;
                 PlannedAbPair {
@@ -686,7 +732,8 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         } else {
             let mut body = (bench.start)();
             let started = SystemTime::now();
-            let outcome = engine::measure(&meta, &mut *body, &cfg);
+            let mut outcome = engine::measure(&meta, &mut *body, &cfg);
+            attach_clone_share(bench.clone_probe, &mut outcome, &cfg);
             if let Some((history, fp)) = history.as_ref().zip(fp) {
                 let result = history::StoredResult::new(
                     meta.id.clone(),
@@ -849,6 +896,28 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     }
 
     exit
+}
+
+/// Attach the clone share of a cloning shared-input entry (DESIGN
+/// section 4.4):
+/// measure the per-execution clone cost once with the same probe
+/// machinery as the solo run and record its share of the per-iteration
+/// estimate. The measurement stays work+clone; the share informs, it
+/// never adjusts the estimate. A degenerate estimate (sub-timer-resolution
+/// samples) leaves the share undefined.
+fn attach_clone_share(probe: Option<StartBody>, outcome: &mut BenchOutcome, cfg: &MeasureConfig) {
+    let Some(probe) = probe else {
+        return;
+    };
+    if outcome.note == Note::TooFast
+        || !outcome.estimate.mean.is_finite()
+        || outcome.estimate.mean <= 0.0
+    {
+        return;
+    }
+    let mut clone = probe();
+    let cost = engine::measure_clone_cost(&mut *clone, cfg);
+    outcome.clone_share = Some(cost / outcome.estimate.mean);
 }
 
 /// Filter semantics (DESIGN section 9): substring match on the canonical
@@ -1280,6 +1349,99 @@ mod tests {
         assert_eq!(pairs[0].meta.id, "matrix/l3");
         assert_eq!(pairs[0].candidate.id, "matrix/l3/candidate");
         assert_eq!(pairs[0].baseline.id, "matrix/l3/baseline");
+        // Cloning arms carry clone probes; by-ref arms and registry
+        // entries never do.
+        assert!(benches.iter().all(|b| b.clone_probe.is_none()));
+        let builder = RegistryBuilder::new().ab_pair(ab_pair_mut(
+            "matrix/l3",
+            || 0u64,
+            |n: u64| {
+                std::hint::black_box(n);
+            },
+            |n: u64| {
+                std::hint::black_box(n);
+            },
+        ));
+        let (benches, _) = plan(Some(builder));
+        assert!(benches.iter().all(|b| b.clone_probe.is_some()));
+    }
+
+    /// Input counting its clones into its own counter, so probe behavior
+    /// is observable and parallel tests stay isolated.
+    struct Counted(Arc<AtomicUsize>, Vec<u64>);
+
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Counted(Arc::clone(&self.0), self.1.clone())
+        }
+    }
+
+    #[test]
+    fn clone_probe_performs_one_clone_per_call() {
+        static SETUPS: AtomicUsize = AtomicUsize::new(0);
+        let clones = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&clones);
+        let spec = bench_with_setup_mut(
+            "probe",
+            move || {
+                SETUPS.fetch_add(1, Ordering::Relaxed);
+                Counted(Arc::clone(&clones), vec![1, 2, 3])
+            },
+            |input: Counted| {
+                assert_eq!(input.1.len(), 3);
+            },
+        );
+        let mut body = (spec.runner)();
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup runs once");
+        let probe = spec
+            .clone_probe
+            .expect("cloning shared-input entries carry a clone probe");
+        let mut probe = probe();
+        // Starting the probe joins the already built input without
+        // rebuilding it.
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1);
+        let before = observed.load(Ordering::Relaxed);
+        body();
+        body();
+        assert_eq!(observed.load(Ordering::Relaxed) - before, 2, "body clones");
+        probe();
+        probe();
+        probe();
+        assert_eq!(
+            observed.load(Ordering::Relaxed) - before - 2,
+            3,
+            "one clone per probe call"
+        );
+    }
+
+    #[test]
+    fn ab_pair_arm_probes_clone_per_call() {
+        let clones = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&clones);
+        let spec = ab_pair_mut(
+            "pair",
+            move || Counted(Arc::clone(&clones), vec![1, 2, 3]),
+            |input: Counted| {
+                std::hint::black_box(&input.1);
+            },
+            |input: Counted| {
+                std::hint::black_box(&input.1);
+            },
+        );
+        let mut cand_body = (spec.candidate)();
+        let mut cand_probe = (spec.candidate_probe.expect("_mut arms carry probes"))();
+        let mut base_probe = (spec.baseline_probe.expect("_mut arms carry probes"))();
+        cand_body();
+        let before = observed.load(Ordering::Relaxed);
+        cand_probe();
+        base_probe();
+        base_probe();
+        assert_eq!(
+            observed.load(Ordering::Relaxed) - before,
+            3,
+            "one clone per probe call"
+        );
     }
 
     #[test]

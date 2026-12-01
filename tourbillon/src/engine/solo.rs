@@ -19,6 +19,12 @@ const BATCH_LEN: usize = 4;
 /// Hard cap on sample count (DESIGN section 4.2).
 const MAX_SAMPLES: usize = 100_000;
 
+/// Iteration-count ceiling for the clone-cost probe (DESIGN section 4.4):
+/// a clone below timer resolution drives the doubling search to its own
+/// saturation point, and one capped batch still resolves per-clone
+/// nanoseconds from a sample of at most `slice_ns` scale.
+const CLONE_COST_ITERS_CAP: u64 = 10_000_000;
+
 /// One timer tick in ns: the IQR floor for Tukey fences, so sub-resolution
 /// noise on constant samples cannot collapse the fences.
 const TIMER_TICK_NS: f64 = 1.0;
@@ -40,6 +46,33 @@ pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> 
         start.elapsed().as_nanos() as u64
     };
     run(measure, cfg)
+}
+
+/// Per-call cost of one shared-input clone (DESIGN section 4.4): the
+/// same probe machinery as a solo run sizes a batch of clones against
+/// `slice_ns`, then one batch of `BATCH_LEN` samples feeds the per-clone
+/// median. One call of `f` must perform exactly one clone (and drop) of
+/// the shared input.
+pub(super) fn clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
+    let measure = |iters: u64| {
+        let start = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        start.elapsed().as_nanos() as u64
+    };
+    clone_cost_run(measure, cfg)
+}
+
+/// Clone-cost loop over an injected `measure(iters) -> ns` seam; tests
+/// pass synthetic clocks.
+fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f64 {
+    let iters = probe::probe(&mut measure, cfg.slice_ns).min(CLONE_COST_ITERS_CAP);
+    let mut per_clone: Vec<f64> = (0..BATCH_LEN)
+        .map(|_| measure(iters) as f64 / iters as f64)
+        .collect();
+    per_clone.sort_by(f64::total_cmp);
+    stats::median(&per_clone)
 }
 
 /// Sampling loop over an injected `measure(iters) -> ns` seam. Production
@@ -74,6 +107,9 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
         estimate,
         samples: SampleSet { iters, ns },
         note,
+        // Attached by the dispatch layer for cloning shared-input
+        // entries (DESIGN section 4.4); the engine measures the body only.
+        clone_share: None,
     }
 }
 
@@ -231,6 +267,25 @@ mod tests {
         assert_eq!(outcome.note, Note::None);
         assert_close(outcome.estimate.mean, 2000.0, 1e-12);
         assert_eq!(outcome.estimate.ci, (2000.0, 2000.0));
+    }
+
+    #[test]
+    fn clone_cost_uses_probe_and_median() {
+        // 100 ns per clone, 1 ms slice: the probe converges on iters =
+        // 10_000, one batch of four samples feeds the per-clone median.
+        let cost = clone_cost_run(|iters| iters * 100, &cfg(1_000_000, 0.02, u64::MAX));
+        assert_close(cost, 100.0, 1e-12);
+    }
+
+    #[test]
+    fn clone_cost_caps_sub_resolution_clones() {
+        // A zero-reporting clock drives the doubling probe to its
+        // saturation point; the cap keeps the batch bounded and the
+        // per-clone estimate resolves from the capped iteration count.
+        let cost = clone_cost_run(|_| 0, &cfg(1_000_000, 0.02, u64::MAX));
+        assert_eq!(cost, 0.0);
+        let cost = clone_cost_run(|_| 1, &cfg(1_000_000, 0.02, u64::MAX));
+        assert!(cost > 0.0 && cost < 1.0, "capped estimate: {cost}");
     }
 
     #[test]

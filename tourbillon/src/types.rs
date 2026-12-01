@@ -34,6 +34,14 @@ pub struct BenchOutcome {
     pub estimate: Estimate,
     pub samples: SampleSet,
     pub note: Note,
+    /// Clone share of the per-iteration estimate: the fraction of one
+    /// measured iteration spent cloning the shared input, for entries
+    /// whose bodies consume a fresh clone per execution (DESIGN section
+    /// 4.4). `None` for entries that do not receive a fresh clone
+    /// (by-ref shared input included) and when the estimate is
+    /// degenerate (`Note::TooFast`).
+    /// Informational only: it never adjusts the estimate.
+    pub clone_share: Option<f64>,
 }
 
 /// Annotation on a measured benchmark.

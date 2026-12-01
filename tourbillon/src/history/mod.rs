@@ -554,6 +554,7 @@ mod tests {
                     ns: vec![40, 39, 38, 43],
                 },
                 note: Note::Imprecise,
+                clone_share: None,
             },
             1_700_000_000,
             1_000_000_000,

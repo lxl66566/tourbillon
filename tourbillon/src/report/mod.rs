@@ -79,14 +79,43 @@ fn name_cell(id: &str, group_prefix: Option<&str>, is_last_in_group: bool) -> Ce
     )
 }
 
-/// Note text and style for the note column.
-fn note_label(note: Note) -> (&'static str, Option<Style>) {
-    match note {
-        Note::None => ("", None),
-        Note::Imprecise => ("imprecise", Some(Style::Dim)),
-        Note::TooFast => ("too fast", Some(Style::Dim)),
-        Note::Cached => ("cached", Some(Style::Yellow)),
+/// Note text and style for the note column, with the clone-share
+/// annotation appended when the share is significant (DESIGN section
+/// 4.4). A significant share styles yellow: it is the actionable
+/// signal, stronger than a provenance note.
+fn note_label(note: Note, clone_share: Option<f64>) -> (String, Option<Style>) {
+    let (text, style) = match note {
+        Note::None => (String::new(), None),
+        Note::Imprecise => ("imprecise".to_owned(), Some(Style::Dim)),
+        Note::TooFast => ("too fast".to_owned(), Some(Style::Dim)),
+        Note::Cached => ("cached".to_owned(), Some(Style::Yellow)),
+    };
+    let Some(share) = clone_share else {
+        return (text, style);
+    };
+    if share < CLONE_SHARE_NOTE_THRESHOLD {
+        return (text, style);
     }
+    // Whole percent: the annotation informs, the JSON field carries the
+    // exact value.
+    let annotation = format!("clone {:.0}%", share * 100.0);
+    let text = if text.is_empty() { annotation } else { format!("{text} {annotation}") };
+    (text, Some(Style::Yellow))
+}
+
+/// Clone-share annotation threshold (DESIGN section 4.4): a shared-input
+/// clone at or above this fraction of the per-iteration estimate
+/// annotates the row. Below it the share stays in the JSON document
+/// only.
+const CLONE_SHARE_NOTE_THRESHOLD: f64 = 0.05;
+
+/// Whether a row needs the note column: an explicit note, or a
+/// significant clone-share annotation (DESIGN section 4.4).
+fn note_present(outcome: &BenchOutcome) -> bool {
+    outcome.note != Note::None
+        || outcome
+            .clone_share
+            .is_some_and(|share| share >= CLONE_SHARE_NOTE_THRESHOLD)
 }
 
 /// Verdict text and style for the verdict column.
@@ -170,9 +199,7 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
     let conf = results
         .first()
         .map_or(0.95, |(_, outcome)| outcome.estimate.confidence);
-    let has_notes = results
-        .iter()
-        .any(|(_, outcome)| outcome.note != Note::None);
+    let has_notes = results.iter().any(|(_, outcome)| note_present(outcome));
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
@@ -212,8 +239,8 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
                 Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
             ];
             if has_notes {
-                let (label, style) = note_label(outcome.note);
-                cells.push(label_cell(label, style));
+                let (label, style) = note_label(outcome.note, outcome.clone_share);
+                cells.push(label_cell(&label, style));
             }
             table.push(cells);
         }
@@ -306,7 +333,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
             ..
         } = row
         {
-            if outcome.note != Note::None || comparison.mode == CompareMode::LoadedCrossSession {
+            if note_present(outcome) || comparison.mode == CompareMode::LoadedCrossSession {
                 has_notes = true;
             }
             pct_w = pct_w.max(format::visible_width(&format::format_percent(
@@ -386,11 +413,11 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         Cell::new(comparison.pairs.to_string(), Align::Right),
                     ];
                     if has_notes {
-                        let (note, note_style) = note_label(outcome.note);
+                        let (note, note_style) = note_label(outcome.note, outcome.clone_share);
                         let note_text = match (note.is_empty(), is_cross) {
                             (false, true) => format!("{note} †cross-session"),
                             (true, true) => "†cross-session".to_owned(),
-                            _ => note.to_owned(),
+                            _ => note,
                         };
                         let note_style = if is_cross { Some(Style::Yellow) } else { note_style };
                         row_cells.push(label_cell(&note_text, note_style));
@@ -615,6 +642,7 @@ mod tests {
                 ns: vec![100; samples],
             },
             note,
+            clone_share: None,
         }
     }
 
@@ -862,6 +890,80 @@ hash
 sort
 └─ pdq_vs_insertion │    410 µs  [405..416] │ -89.50% [±0.40%] │ improved  │    24";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn clone_share_annotates_only_when_significant() {
+        // A clone-dominated row annotates; a cheap clone below the
+        // threshold and a plain bench stay clean, and the annotation
+        // composes with a provenance note.
+        let mut heavy = outcome(300_000.0, 290_000.0, 310_000.0, 60, Note::Cached);
+        heavy.clone_share = Some(0.97);
+        let mut cheap = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
+        cheap.clone_share = Some(0.03);
+        let mut boundary = outcome(890.0, 885.0, 896.0, 60, Note::None);
+        boundary.clone_share = Some(0.05);
+        let rows = [
+            (meta("setup/heavy", &["setup"]), heavy),
+            (meta("setup/cheap", &["setup"]), cheap),
+            (
+                meta("plain", &[]),
+                outcome(890.0, 885.0, 896.0, 60, Note::None),
+            ),
+            (meta("edge/boundary", &["edge"]), boundary),
+        ];
+        let out = solo_table(&rows).render(120, false);
+        let expected = "\
+benchmark   │ time/iter  95% CI     │ samples │ note
+────────────┼───────────────────────┼─────────┼─────────────────
+plain       │    890 ns  [885..896] │      60 │
+edge
+└─ boundary │    890 ns  [885..896] │      60 │ clone 5%
+setup
+├─ cheap    │    1.5 ms  [1.4..1.6] │      48 │
+└─ heavy    │    300 µs  [290..310] │      60 │ cached clone 97%";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn insignificant_clone_share_keeps_note_column_hidden() {
+        // The share is recorded but below the annotation threshold, so
+        // the note column stays hidden exactly as before.
+        let mut shared = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
+        shared.clone_share = Some(0.04);
+        let rows = [(meta("setup/cheap", &["setup"]), shared)];
+        let out = solo_table(&rows).render(100, false);
+        assert!(!out.contains("note"), "note column visible:\n{out}");
+        assert!(!out.contains("clone"), "annotation below threshold:\n{out}");
+    }
+
+    #[test]
+    fn compare_note_composes_cross_session_and_clone_share() {
+        let mut shared = outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise);
+        shared.clone_share = Some(0.624);
+        let rows = [
+            CompareRow::Compared {
+                meta: meta("sort/insertion", &["sort"]),
+                outcome: shared,
+                comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
+            },
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+        ];
+        let (table, cross) = compare_table(&rows, "abc123");
+        let out = table.render(140, false);
+        let insertion = out
+            .lines()
+            .find(|line| line.contains("insertion"))
+            .expect("row rendered");
+        assert!(
+            insertion.contains("imprecise clone 62% †cross-session"),
+            "{out}"
+        );
+        assert!(cross, "footer requested");
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
         "started_at": result.started_at,
         "duration_ns": result.duration_ns,
     });
+    if let Some(share) = outcome.clone_share {
+        value["clone_share"] = serde_json::json!(share);
+    }
     if let Some(comparison) = &result.comparison {
         value["comparison"] = comparison_to_json(comparison);
     }
@@ -170,6 +173,10 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     let ns = get_u64_vec(value, "samples")?;
     let estimate = parse_estimate(get_obj(value, "estimate")?)?;
     let note = parse_note(get_str(value, "note")?)?;
+    // Optional since schema version 1: absent on entries that clone
+    // nothing (by-ref shared input included); a non-number value reads
+    // as absent.
+    let clone_share = value.get("clone_share").and_then(serde_json::Value::as_f64);
     let started_at = get_u64(value, "started_at")?;
     let duration_ns = get_u64(value, "duration_ns")?;
     let comparison = match value.get("comparison") {
@@ -181,6 +188,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
             estimate,
             samples: SampleSet { iters, ns },
             note,
+            clone_share,
         },
         id,
         config_hash,
@@ -336,6 +344,7 @@ mod tests {
                     ns: vec![100, 101, 99, 102, 98, 100, 103, 97],
                 },
                 note: Note::Imprecise,
+                clone_share: None,
             },
             1_700_000_000,
             5_000_000,
@@ -390,6 +399,29 @@ mod tests {
             }
             assert_eq!(result_from_json(&value).expect("parse"), stored);
         }
+    }
+
+    #[test]
+    fn clone_share_round_trips_and_stays_optional() {
+        let mut stored = fixture_result(false);
+        stored.outcome.clone_share = Some(0.624);
+        let value = result_to_json(&stored);
+        assert_eq!(value["clone_share"], 0.624);
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        // An absent field reads back as `None`; a non-number value is
+        // tolerated the same way.
+        let mut value = result_to_json(&stored);
+        value.as_object_mut().expect("object").remove("clone_share");
+        assert_eq!(
+            result_from_json(&value).expect("parse").outcome.clone_share,
+            None
+        );
+        let mut value = result_to_json(&stored);
+        value["clone_share"] = json!("garbage");
+        assert_eq!(
+            result_from_json(&value).expect("parse").outcome.clone_share,
+            None
+        );
     }
 
     #[test]

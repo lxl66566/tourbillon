@@ -113,6 +113,16 @@ For sub-microsecond functions the per-iteration estimate uses the mean over samp
 
 Hand-rolled, no dependencies: Welford, quantile (R-7 linear interpolation, matching criterion), MAD (×1.4826), Tukey fences, t-interval (two-sided), and the comparison statistics of section 5.4. Everything unit-tested against known closed forms; no bootstrap in v1 (raw samples in history keep the door open).
 
+### 4.4 Clone-share visibility
+
+The cloning shared-input entries — `bench_with_setup_mut` and the `ab_pair_mut` arms (5.5) — keep the clone inside the timing loop by design: in-place-mutating bodies (sorts, compress-in-place) need a fresh input each execution. The harness reports how large that clone is relative to the measured iteration, so an author can tell a clean cell from a clone-dominated one without profiling.
+
+- Once per measured entry, after the solo sampling, the harness measures the per-execution clone cost with the same machinery as the solo run: a primed doubling probe sizes a batch of clones against `slice_ns`, then one batch of four samples feeds the per-clone median. The probe's iteration count is capped, so a near-zero-cost clone cannot stretch the measurement. Entries that pass the shared input by reference report no share by construction.
+- The share is the clone cost divided by the per-iteration estimate. It lands in three places: the per-bench persisted record (`clone_share`, a fraction — cached rows render it without re-measuring), the run document (`clone_share_pct`, percent, present only on cloning shared-input entries, so CI can catch a share that crept up), and the note column of the table (`clone N%`, only at or above 5% of the estimate; below that the share stays in the JSON document).
+- A/B arms report their own share against their own estimate; the pair record carries none: both arms clone the same input, so the symmetric clone cancels in the interleaved ratio.
+- Entries without a harness-managed shared input (plain benches, `args`/`types` entries) and clones a bench body performs itself inside its timing loop report no share: the harness can only speak for the clones it performs. A degenerate estimate (`too_fast`) leaves the share undefined.
+- Rejected on purpose: subtracting clone time from the estimate. The clone's bandwidth and cache interference is not time-additive with the body, and subtracting a noisy quantity inflates the CI. The measurement stays work+clone; the share only informs.
+
 ## 5. Comparison protocol (impl-core)
 
 Two modes, by precedence:
@@ -160,6 +170,7 @@ builder.ab_pair(tourbillon::ab_pair_mut("sort/l3/n64k", setup, candidate, baseli
 - Shared-input modes: every shared-input entry point comes in two forms picked by input mutability. The primary by-ref form (`ab_pair`, `bench_with_setup`) passes a reference to the once-built input: nothing is cloned inside the timing loop, the input type needs only `'static` (not `Clone`), and the `Fn(&I)` signature makes the read-only body a compile-time guarantee instead of a documented convention — a reference cannot be written through. The `_mut` form (`ab_pair_mut`, `bench_with_setup_mut`) passes a fresh clone per execution for bodies that modify the input in place (sorts, in-place compression): such bodies need a fresh input every execution, so the clone is part of the honest measurement, and on pairs it is symmetric, so the ratio still compares the arms on equal terms. For read-only workloads the by-value form is a measurement hazard: the clone cost dilutes pair ratios toward 1.0, the clone traffic competes with the workload for memory bandwidth and warms the input cache, and the allocator walk adds noise — none of it time-subtractable, because the interference is not additive.
 - `setup` builds the shared input once, lazily, outside every timing loop; the first of the pair's entries to start runs it; by-ref entries then borrow the same built value and `_mut` entries clone it, so identical input bytes are structural, not a convention. The reference or clone and the result pass through `black_box` at the boundary.
 - A pair expands into three plan entries: `<id>/candidate` and `<id>/baseline` are ordinary benches — solo-measured, cached, resumed, replay-compared across builds like any bench — plus the pair itself.
+- Arm entries carry a clone probe (4.4): each arm reports its own clone share against its own estimate. The pair record carries none, because both arms clone the same input and the symmetric clone cancels in the interleaved ratio.
 - The pair verdict is a fresh interleaved measurement in every run: `compare_arms` probes each arm independently (asymmetric arms run at their own iteration counts), alternates request order per pair, and feeds per-iteration diffs into the same sequential stopping loop and verdict rules as comparisons (5.3). Cached arm results never stand in for the ratio.
 - Convention: the first routine is the candidate, the second the baseline; `regressed` means the candidate is slower, and swapping the two flips the sign and the verdict. Any `regressed` pair verdict exits 1.
 - Pairs run in solo and compare runs alike: the pairing question (arm vs arm within one build) is independent of the comparison question (build vs build). The pair record goes to the run document only (the `ab` array, 7.2); the arms persist their solo results, and the ratio is meaningless to resume.
@@ -203,7 +214,7 @@ Machine-local user cache (Windows `%LOCALAPPDATA%`, elsewhere `XDG_CACHE_HOME` o
 
 `meta.json` (versioned, `schema_version: 1`): fingerprint, harness version, `rustc -vV`, target triple, profile flags if observable, `Cargo.lock` hash if present, argv, session start/end, host info (CPU model string, OS version), list of benchmark ids of the binary's full plan, independent of any run filter (the selection is recoverable from argv). All annotations are informational, never part of any key.
 
-`results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, CI lo/hi/level, trimmed count), duration, wall start. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
+`results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, CI lo/hi/level, trimmed count), duration, wall start, and — for cloning shared-input entries — the clone share `clone_share` (4.4), so cached rows render it without re-measuring. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
 
 Write discipline: temp file + rename (remove-then-rename on Windows). A corrupt entry is skipped with a warning; it never aborts the run (criterion's summary abort is the anti-pattern). The executable copy is written once after the first successful benchmark of a run.
 
@@ -240,7 +251,7 @@ benchmark                      time/iter (95% CI)      Δ vs <fp-prefix>   verdi
 sort/quick/n=1000              890.1 ns [885..896]     +1.2% [±0.4%]      regressed  40
 ```
 
-`note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback). Group headers when ids form groups; long names truncated against terminal width, never wrapped. Under width pressure whole low-value columns drop rightmost first (`note`, then `samples`) so the id column truncates last, with an 8-column floor. Sorted by group then name; `--sort time|name` optional post-v1.
+`note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback), and the clone-share annotation `clone N%` (4.4: shared-input clone at or above 5% of the per-iteration estimate; below it the share stays in the JSON document). Group headers when ids form groups; long names truncated against terminal width, never wrapped. Under width pressure whole low-value columns drop rightmost first (`note`, then `samples`) so the id column truncates last, with an 8-column floor. Sorted by group then name; `--sort time|name` optional post-v1.
 
 A run with A/B pairs (section 5.5) appends a second table section, `A/B pairs — interleaved candidate vs baseline`, with one row per pair: the candidate arm's interleaved time/iter with its CI, the ratio against the baseline arm with a CI bracket, the verdict, and the pair count:
 
@@ -250,14 +261,14 @@ sort/n20000 │  174.1 µs  [170.0..178.1] │ -85.13% [±0.60%] │ improved �
 
 ### 7.2 JSON
 
-One JSON document per run to `--json <path>` (or `stdout` with `--json -`): schema-versioned, containing run metadata (same fields as `meta.json`), the list of results (same shape as the per-benchmark files plus `cached`/`measured` provenance), for compare runs the full comparison records, and for runs with A/B pairs an `ab` array with one record per pair (pair and arm ids, per-arm iteration counts, candidate mean and CI, diff/pct/CI, verdict, pair count, and the raw per-pair sample arrays — pairs persist nowhere else, section 5.5). The `ab` field is absent when no pairs ran, so pair-less documents keep their exact shape. Stable field names; floats via serde_json. Machine-readability is a contract: field renames require a schema version bump; additive fields do not.
+One JSON document per run to `--json <path>` (or `stdout` with `--json -`): schema-versioned, containing run metadata (same fields as `meta.json`), the list of results (same shape as the per-benchmark files plus `cached`/`measured` provenance and the clone share as `clone_share_pct` in percent, present only on cloning shared-input entries, 4.4), for compare runs the full comparison records, and for runs with A/B pairs an `ab` array with one record per pair (pair and arm ids, per-arm iteration counts, candidate mean and CI, diff/pct/CI, verdict, pair count, and the raw per-pair sample arrays — pairs persist nowhere else, section 5.5). The `ab` field is absent when no pairs ran, so pair-less documents keep their exact shape. Stable field names; floats via serde_json. Machine-readability is a contract: field renames require a schema version bump; additive fields do not.
 
 ## 8. Shared contract types (src/types.rs — frozen during parallel phase)
 
 ```rust
 pub struct Estimate { pub mean: f64, pub median: f64, pub mad: f64, pub ci: (f64, f64), pub confidence: f64, pub trimmed: usize }
 pub struct SampleSet { pub iters: u64, pub ns: Vec<u64> }                    // raw, untrimmed
-pub struct BenchOutcome { pub estimate: Estimate, pub samples: SampleSet, pub note: Note }
+pub struct BenchOutcome { pub estimate: Estimate, pub samples: SampleSet, pub note: Note, pub clone_share: Option<f64> }   // clone_share: fraction of the per-iteration estimate for cloning shared-input entries (section 4.4); None otherwise
 pub enum Note { None, Imprecise, TooFast, Cached }
 pub struct ComparisonOutcome { pub a: String, pub b: String, pub diff_mean: f64, pub pct: f64, pub ci: (f64, f64), pub confidence: f64, pub verdict: Verdict, pub mode: CompareMode, pub pairs: usize, pub iters: u64 }
 pub enum Verdict { Improved, Regressed, Unchanged, Inconclusive }
@@ -271,6 +282,7 @@ Engine API (impl-core provides):
 
 ```rust
 pub fn measure(meta: &BenchMeta, f: BenchFn, cfg: &MeasureConfig) -> BenchOutcome;
+pub fn measure_clone_cost(f: BenchFn, cfg: &MeasureConfig) -> f64;   // per-call cost of one shared-input clone (section 4.4); one call of `f` performs exactly one clone
 pub fn compare_live(a_child: Worker, b_child: Worker, cfg: &MeasureConfig) -> Result<ComparisonOutcome, Error>;
 pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> ComparisonOutcome;
 pub fn compare_arms(a: BenchFn, b: BenchFn, cfg: &MeasureConfig) -> AbOutcome;   // in-process interleaved pair (section 5.5)
@@ -338,6 +350,7 @@ Tests, few and sharp:
 - registry: attribute on private fn in src collected via the feature pattern (compile-test).
 - end-to-end smoke: a `too_fast` bench and a synthetic-slow bench through main() with a stubbed clock where determinism is needed; one real benchmark measured in the CI smoke job only, with wide `--precision` so CI noise cannot fail it.
 - comparison: paired stopping rules against synthetic sample streams.
+- clone share: the probe-based clone-cost measurement against synthetic clocks, plus one clone-dominated and one cheap-clone entry end to end (annotation, JSON field, persistence across cached rows).
 - A/B pairs: per-arm iteration normalization against synthetic streams; registration, shared-input (by-ref and cloning modes), verdict, and exit-code plumbing end to end; a real dual-implementation workload at least once outside the tree (scratch crate, discarded).
 
 Benchmarks of the harness itself: deferred (gungraun) — not in v1.

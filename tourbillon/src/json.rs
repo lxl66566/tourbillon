@@ -10,8 +10,9 @@
 //!   `MeasureConfig`).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `estimate` (`mean_ns`,
 //!   `median_ns`, `mad_ns`, `ci` as `[lo, hi]`, `confidence`, `trimmed`), `samples` (`iters`,
-//!   `count`), `note` (`"none"` | `"imprecise"` | `"too_fast"` | `"cached"`), and for compare runs
-//!   `comparison`.
+//!   `count`), `note` (`"none"` | `"imprecise"` | `"too_fast"` | `"cached"`), `clone_share_pct`
+//!   (optional; percent of the per-iteration estimate spent cloning the shared input, present only
+//!   on cloning shared-input entries, DESIGN 4.4), and for compare runs `comparison`.
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
@@ -120,6 +121,11 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         },
         "note": note_value(outcome.note),
     });
+    if let Some(share) = outcome.clone_share {
+        // Percent units, matching the document's `pct` fields; the
+        // persisted record stores the fraction (DESIGN section 4.4).
+        value["clone_share_pct"] = json!(share * 100.0);
+    }
     if let Some(comparison) = entry.comparison {
         value["comparison"] = comparison_value(comparison);
     }
@@ -282,6 +288,7 @@ mod tests {
                 ns: vec![8900; 60],
             },
             note,
+            clone_share: None,
         }
     }
 
@@ -441,6 +448,37 @@ mod tests {
         let plain = run_document(&info, &entries);
         assert!(plain.get("ab").is_none(), "no ab field without pairs");
         assert_eq!(plain["results"].as_array().expect("results").len(), 1);
+    }
+
+    #[test]
+    fn clone_share_pct_is_optional_and_in_percent() {
+        let mut shared = outcome(Note::None);
+        shared.clone_share = Some(0.624);
+        let entries = [
+            ReportEntry {
+                id: "setup/heavy",
+                outcome: &shared,
+                comparison: None,
+            },
+            ReportEntry {
+                id: "plain",
+                outcome: &outcome(Note::None),
+                comparison: None,
+            },
+        ];
+        let info = RunInfo {
+            session_start: None,
+            fingerprint: None,
+            config: config(),
+            compare_baseline: None,
+        };
+        let doc = run_document(&info, &entries);
+        let results = doc["results"].as_array().expect("results");
+        assert_eq!(results[0]["clone_share_pct"], 62.4);
+        assert!(
+            results[1].get("clone_share_pct").is_none(),
+            "entries without a shared input carry no share"
+        );
     }
 
     #[test]

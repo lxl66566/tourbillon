@@ -23,3 +23,10 @@ use crate::types::{BenchFn, BenchMeta, BenchOutcome, MeasureConfig};
 pub fn measure(meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> BenchOutcome {
     solo::sample(meta, f, cfg)
 }
+
+/// Measure the per-call cost of one shared-input clone with the same
+/// probe machinery as a solo run (DESIGN section 4.4). One call of `f`
+/// must perform exactly one clone (and drop) of the shared input.
+pub fn measure_clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
+    solo::clone_cost(f, cfg)
+}
