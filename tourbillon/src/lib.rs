@@ -746,6 +746,10 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     };
 
     let mut results: Vec<(BenchMeta, BenchOutcome)> = Vec::with_capacity(selected.len());
+    // Per-draw layout pad lengths for spawned comparison workers
+    // (Mytkowicz): one RNG per run, so every draw samples a fresh
+    // length.
+    let mut layout_pad = engine::LayoutPadRng::from_clock();
     let mut comparisons: Vec<Option<ComparisonOutcome>> = Vec::with_capacity(selected.len());
     for bench in selected {
         let meta = bench.meta;
@@ -793,14 +797,21 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             && let Some(stored) = history.load_result(&target.fp, &key)
         {
             baseline_iters = stored.outcome.samples.iters;
-            comparison =
-                match compare_bench(target, &meta, &outcome, &stored, &cfg, &cli.worker_env) {
-                    Ok(comparison) => Some(comparison),
-                    Err(err) => {
-                        let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
-                        return 2;
-                    },
-                };
+            comparison = match compare_bench(
+                target,
+                &meta,
+                &outcome,
+                &stored,
+                &cfg,
+                &cli.worker_env,
+                &mut layout_pad,
+            ) {
+                Ok(comparison) => Some(comparison),
+                Err(err) => {
+                    let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
+                    return 2;
+                },
+            };
         }
         // The comparison record persists with the per-bench result file
         // (DESIGN section 6.3), raw paired samples included, so later runs
@@ -871,7 +882,8 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             first_cost_ns,
             &cfg,
             || {
-                redraw_pair(&pair.candidate, &pair.baseline, &cfg)
+                let pad_len = Some(layout_pad.next_pad_len());
+                redraw_pair(&pair.candidate, &pair.baseline, &cfg, pad_len)
                     .map(|drawn| engine::ConfirmDraw::from(&drawn))
             },
         );
@@ -1069,6 +1081,7 @@ fn compare_bench(
     stored: &history::StoredResult,
     cfg: &MeasureConfig,
     worker_env: &[engine::WorkerEnv],
+    layout_pad: &mut engine::LayoutPadRng,
 ) -> Result<ComparisonOutcome, Error> {
     let loaded = || {
         let mut comparison = engine::compare_loaded(&outcome.samples, &stored.outcome.samples, cfg);
@@ -1092,9 +1105,13 @@ fn compare_bench(
     // baseline built by an older protocol — falls back to the labeled
     // loaded comparison with a warning instead of failing the run;
     // wrong bodies can never reach the pairing loop.
-    let live = || -> Result<(ComparisonOutcome, u64), Error> {
-        let cand = engine::Worker::spawn(&target.cand_exe, meta.index, &meta.id, worker_env)?;
-        let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[])?;
+    let mut live = || -> Result<(ComparisonOutcome, u64), Error> {
+        // One pad length per draw, shared by both workers so the pair
+        // stays fair.
+        let pad_len = Some(layout_pad.next_pad_len());
+        let cand =
+            engine::Worker::spawn(&target.cand_exe, meta.index, &meta.id, worker_env, pad_len)?;
+        let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[], pad_len)?;
         let started = Instant::now();
         let mut comparison = engine::compare_live(cand, base, cfg)?;
         comparison.a = target.cand_fp.to_hex();
@@ -1163,15 +1180,17 @@ fn settle(
 
 /// One confirmation draw of an A/B pair: both arms served by worker
 /// processes of this binary, so the placement of the two bodies is a fresh
-/// address-space draw instead of the parent's.
+/// address-space draw instead of the parent's. The workers share one
+/// random-length layout pad (`pad_len`), like any other draw.
 fn redraw_pair(
     candidate: &BenchMeta,
     baseline: &BenchMeta,
     cfg: &MeasureConfig,
+    pad_len: Option<u16>,
 ) -> Result<ComparisonOutcome, Error> {
     let exe = std::env::current_exe()?;
-    let cand = engine::Worker::spawn(&exe, candidate.index, &candidate.id, &[])?;
-    let base = engine::Worker::spawn(&exe, baseline.index, &baseline.id, &[])?;
+    let cand = engine::Worker::spawn(&exe, candidate.index, &candidate.id, &[], pad_len)?;
+    let base = engine::Worker::spawn(&exe, baseline.index, &baseline.id, &[], pad_len)?;
     engine::compare_live(cand, base, cfg)
 }
 

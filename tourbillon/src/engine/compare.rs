@@ -7,7 +7,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::{Value, json};
@@ -42,6 +42,59 @@ const PROTOCOL_VERSION: u64 = 2;
 pub struct WorkerEnv {
     pub key: String,
     pub value: Option<String>,
+}
+
+/// Internal environment key carrying the random layout pad on spawned
+/// workers. Never routed through the public [`WorkerEnv`] API: the pad
+/// is applied by the spawn sites after the user overrides, and the
+/// `__TOURBILLON_` prefix cannot collide with a sane `--worker-env` key.
+const LAYOUT_PAD_KEY: &str = "__TOURBILLON_LAYOUT_PAD";
+
+/// Maximum layout pad length in bytes: one page, the placement-relevant
+/// granularity of the initial stack offset.
+const LAYOUT_PAD_MAX: u16 = 4096;
+
+/// RNG for the per-draw layout pad (Mytkowicz 2009): environment size
+/// shifts the initial stack and everything below it, so an equal
+/// random-length pad on both workers of a draw samples the intra-page
+/// placement component that ASLR's page-granular shifts never touch.
+/// Both workers of one draw share the drawn length (the pair stays
+/// fair); each draw draws a fresh length. Xorshift64 with a Stafford
+/// mix13 on the output, hand-rolled to keep the dependency set fixed.
+#[derive(Debug)]
+pub struct LayoutPadRng {
+    state: u64,
+}
+
+impl LayoutPadRng {
+    /// One RNG per run, seeded from the wall clock. A zero state would
+    /// lock xorshift at zero, so the low bit is forced on.
+    #[must_use]
+    pub fn from_clock() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        Self { state: nanos | 1 }
+    }
+
+    /// Exact-state seam for tests.
+    #[must_use]
+    pub fn from_state(state: u64) -> Self {
+        Self {
+            state: state.max(1),
+        }
+    }
+
+    /// Pad length of one draw, a byte count in `0..=LAYOUT_PAD_MAX`.
+    pub fn next_pad_len(&mut self) -> u16 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        let mixed = self.state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        // u64 modulo 4097 (one page, zero included) leaves a bias far
+        // below timer noise.
+        (mixed % (u64::from(LAYOUT_PAD_MAX) + 1)) as u16
+    }
 }
 
 /// Parent-side reply timeout. Exceeding it means the child crashed or
@@ -109,29 +162,17 @@ impl Worker {
     /// must complete the version and bench-id handshake before the
     /// endpoint is usable: the child serves the body of `bench_id`, and a
     /// desynced index is rejected instead of silently pairing wrong
-    /// bodies. `env` overrides the child's environment (see [`WorkerEnv`]).
+    /// bodies. `env` overrides the child's environment (see [`WorkerEnv`]);
+    /// `pad_len` additionally applies the per-draw layout pad (see
+    /// [`LayoutPadRng`]) — both workers of a draw pass the same length.
     pub fn spawn(
         exe: &Path,
         bench_index: usize,
         bench_id: &str,
         env: &[WorkerEnv],
+        pad_len: Option<u16>,
     ) -> Result<Worker, Error> {
-        let mut command = Command::new(exe);
-        command
-            .arg(WORKER_ARG)
-            .arg(bench_index.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        for entry in env {
-            match &entry.value {
-                Some(value) => {
-                    command.env(&entry.key, value);
-                },
-                None => {
-                    command.env_remove(&entry.key);
-                },
-            }
-        }
+        let mut command = worker_command(exe, bench_index, env, pad_len);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
@@ -265,6 +306,39 @@ impl Drop for Worker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Build the worker command: `exe` in worker mode for the benchmark at
+/// `bench_index`, with the user's `--worker-env` overrides and the
+/// per-draw layout pad applied after them. The pad sets [`LAYOUT_PAD_KEY`]
+/// to `pad_len` filler bytes; it never routes through the public
+/// [`WorkerEnv`] API.
+fn worker_command(
+    exe: &Path,
+    bench_index: usize,
+    env: &[WorkerEnv],
+    pad_len: Option<u16>,
+) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .arg(WORKER_ARG)
+        .arg(bench_index.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    for entry in env {
+        match &entry.value {
+            Some(value) => {
+                command.env(&entry.key, value);
+            },
+            None => {
+                command.env_remove(&entry.key);
+            },
+        }
+    }
+    if let Some(len) = pad_len {
+        command.env(LAYOUT_PAD_KEY, "X".repeat(usize::from(len)));
+    }
+    command
 }
 
 /// Forward the child's stdout lines to the parent. Ends at EOF, on a read
@@ -1001,7 +1075,11 @@ pub fn confirm_verdict(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // test assertions on valid inputs
 mod tests {
-    use std::io::Cursor;
+    use std::{
+        collections::HashMap,
+        ffi::{OsStr, OsString},
+        io::Cursor,
+    };
 
     use super::*;
 
@@ -1533,6 +1611,51 @@ mod tests {
             panic!("expected a failed record, got {record:?}");
         };
         assert!(reason.contains("crashed"), "{reason}");
+    }
+
+    #[test]
+    fn layout_pad_lengths_cover_one_page_and_vary_per_draw() {
+        // Exact state, exact sequence: consecutive draws draw different
+        // lengths, each a byte count within 0..=4096 (one page, zero
+        // included).
+        let mut rng = LayoutPadRng::from_state(0x1234_5678_9abc_def0);
+        let lens: Vec<u16> = (0..4).map(|_| rng.next_pad_len()).collect();
+        assert!(lens.iter().all(|&len| len <= LAYOUT_PAD_MAX), "{lens:?}");
+        assert_eq!(lens, [3270, 2633, 412, 2206]);
+        // A second RNG at the same state replays the same sequence: the
+        // seam is the draw identity.
+        let mut replay = LayoutPadRng::from_state(0x1234_5678_9abc_def0);
+        assert_eq!(replay.next_pad_len(), 3270);
+        // One RNG at a different state draws a different first length.
+        let mut other = LayoutPadRng::from_state(0x0fed_cba9_8765_4321);
+        assert_ne!(other.next_pad_len(), 3270);
+    }
+
+    #[test]
+    fn worker_command_pads_both_sides_of_a_draw_after_user_overrides() {
+        let env = [WorkerEnv {
+            key: "USER_KEY".to_owned(),
+            value: Some("v".to_owned()),
+        }];
+        // The spawn sites pass one length per draw to both workers, so
+        // the same call here stands for either side of the pair.
+        let command = worker_command(Path::new("exe"), 7, &env, Some(2048));
+        let envs: HashMap<&OsStr, &OsStr> = command
+            .get_envs()
+            .map(|(key, value)| (key, value.expect("pad and overrides set values")))
+            .collect();
+        assert_eq!(envs.get(OsStr::new("USER_KEY")), Some(&OsStr::new("v")));
+        let pad = envs
+            .get(OsStr::new("__TOURBILLON_LAYOUT_PAD"))
+            .expect("pad set");
+        assert_eq!(pad, &OsString::from("X".repeat(2048)).as_os_str());
+        // Without a pad the key stays unset.
+        let command = worker_command(Path::new("exe"), 7, &[], None);
+        assert!(
+            command
+                .get_envs()
+                .all(|(key, _)| key != "__TOURBILLON_LAYOUT_PAD")
+        );
     }
 
     #[test]

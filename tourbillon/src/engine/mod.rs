@@ -9,8 +9,8 @@
 )]
 
 pub use compare::{
-    ConfirmDraw, WORKER_ARG, Worker, WorkerEnv, compare_arms, compare_live, compare_loaded,
-    confirm_verdict, worker_serve,
+    ConfirmDraw, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, compare_arms, compare_live,
+    compare_loaded, confirm_verdict, worker_serve,
 };
 
 mod compare;

@@ -20,7 +20,9 @@ name    = "example"
 
 [dependencies]
 lexopt            = { workspace = true }
-serde_json        = { workspace = true }
+# float_roundtrip: the history reader must parse persisted f64s back
+# to the exact bits, or loaded estimates and shares drift by an ULP.
+serde_json        = { workspace = true, features = ["float_roundtrip"] }
 terminal_size     = { workspace = true }
 tourbillon-macros = { workspace = true }
 unicode-width     = { workspace = true }
