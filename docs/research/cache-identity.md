@@ -1,5 +1,7 @@
 # Code-identity fingerprinting and persistent history (research)
 
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
 Research for the tourbillon cache/history layer. The goal: a persistent, machine-local benchmark history keyed by a code-identity fingerprint, such that (a) an interrupted run resumes without re-measuring benchmarks that already produced results for the same code, and (b) any branch can be compared against any previously measured code state by loading stored results instead of re-running old code. People are bad at naming baselines and commit hashes are unstable under rebase, so the key must be derived from the code itself, not from names.
 
 All `[verified]` claims below were measured on this machine (rustc 1.102.0-nightly (9c5648833 2026-11-10) x86_64-pc-windows-msvc, MSVC link.exe from VS2022) using throwaway crates in `Z:/Temp`, `cargo clean` rebuilds, byte-level diffs and `cargo build -v` flag capture. The machine's global cargo config sets `rustc-wrapper = "kache"` (an sccache-like compiler cache) and `[profile.bench] opt-level = 3, debug = true, lto = "thin", codegen-units = 1`; experiments controlled the wrapper with `RUSTC_WRAPPER=""` unless noted. Claims marked `[known]` are from toolchain documentation or reproducible-builds practice and were not re-measured here.

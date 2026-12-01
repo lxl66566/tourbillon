@@ -11,7 +11,7 @@ Lean adaptive benchmarking harness for Rust. Three ideas replace fixed budgets a
 2. **Fingerprint history** — results are stored under a hash of the bench binary itself. Re-running unchanged code loads stored results instead of re-measuring. No baseline names, no commit tracking.
 3. **Interleaved comparison** — `--compare` re-runs the cached baseline executable back to back with the current one, alternating order per pair, so machine drift hits both sides equally; `ab_pair` does the same in-process for two implementations of one workload.
 
-Runnable example suite: `tourbillon/benches/example.rs`.
+A runnable example suite ships with the crate as a `[[bench]]` target (harness-free, registered through the same macros as user benches).
 
 ## Quick start
 
@@ -53,6 +53,6 @@ Zero flags needed for the default flow. Benching private code in `src/` needs th
 
 ## For agents working in this repo
 
-- Work management: `.agents/todograph/` via todograph (pick/done discipline).
+- Work management: todograph todo entries (pick/done discipline) when the surrounding repo provides them.
 - Validation: cargo build/test/clippy under the shared machine lock (`flock -s /tmp/myflock.lock`), real measurement runs (`cargo bench`) under the exclusive lock (`flock -x`), both with explicit timeouts. `cargo fmt`, `tombi format .`, `cargo clippy --workspace --all-targets -- -D warnings` before every commit.
 - Known limits: history is machine-local by design; harness upgrades invalidate history (the harness is inside the hashed binary); cross-session comparisons are labeled low-confidence and prefer replay interleave.

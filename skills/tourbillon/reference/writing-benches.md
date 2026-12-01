@@ -1,6 +1,6 @@
 # Writing benches with tourbillon
 
-The Rust API: attribute macros, `args`/`types` expansion, throughput declaration, groups, programmatic registration, and cross-implementation A/B pairs. The parent [SKILL.md](../SKILL.md) is the quick reference; [usage.md](usage.md) covers the CLI, [output.md](output.md) reading results, [fine-control.md](fine-control.md) measurement machinery. A runnable example suite lives in `tourbillon/benches/example.rs`.
+The Rust API: attribute macros, `args`/`types` expansion, throughput declaration, groups, programmatic registration, and cross-implementation A/B pairs. The parent [SKILL.md](../SKILL.md) is the quick reference; [usage.md](usage.md) covers the CLI, [output.md](output.md) reading results, [fine-control.md](fine-control.md) measurement machinery. A runnable example suite ships with the crate as a `[[bench]]` target.
 
 ## The measured contract
 

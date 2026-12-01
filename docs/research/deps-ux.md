@@ -1,5 +1,7 @@
 # Dependency and UX research for tourbillon
 
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
 Research date: 2026-12-01. All dependency trees measured with `cargo tree -e normal` against a scratch crate (crates downloaded fresh), so versions are current as of today. Facts marked "verified" were reproduced locally on Windows with cargo 1.102 nightly.
 
 ## Baseline: what we are replacing

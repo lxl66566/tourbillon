@@ -1,5 +1,7 @@
 # Tango (bazhenov/tango) research notes for tourbillon
 
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
 Source studied: `bazhenov/tango` at commit `6226638` (release 0.9.0), sparse clone in temp, deleted after research. Key files: `tango-bench/src/lib.rs` (sampling + statistics), `tango-bench/src/cli.rs` (runner/compare loop), `tango-bench/src/worker.rs` (child measurement loop), `tango-bench/src/commpage.rs` (lock-step sync), `doc/commpage.md`, `doc/metrics.md`, plus the author's blog post "Paired benchmarking. How to measure performance" (bazhenov.me).
 
 ## Mechanism walkthrough

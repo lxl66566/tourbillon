@@ -1,11 +1,13 @@
 # JMH and pytest-benchmark: measurement-technique inventory for tourbillon
 
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
 Research for the tourbillon benchmark framework. Sources read in sparse clones (deleted after research):
 
 - JMH, `openjdk/jmh` master: `jmh-core` (runner, results, statistics, util) and `jmh-samples`.
 - pytest-benchmark, `ionelmc/pytest-benchmark` master: `fixture.py`, `plugin.py`, `stats.py`, `table.py`, `session.py`, `utils.py`, `storage/file.py`.
 
-Tourbillon cross-references checked against the working tree: `docs/DESIGN.md`, `docs/reviews/layout-confirmation.md`, `tourbillon/src/engine/{solo,compare,stats}.rs`.
+Tourbillon cross-references checked against the working tree: `docs/DESIGN.md`, the layout-confirmation design review (a note since removed from the tree), `tourbillon/src/engine/{solo,compare,stats}.rs`.
 All claims cite code; where a circulated doc claim could not be confirmed in code, it says so.
 
 ## 1. JMH (Java Microbenchmark Harness)

@@ -1,5 +1,7 @@
 # Research: executable-lane benchmark frameworks (hyperfine, google benchmark, iai-callgrind)
 
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
 Read-only research for tourbillon, 2026-12.
 
 Sources studied in sparse clones (deleted afterwards):
@@ -150,7 +152,7 @@ Each item: mechanism → goal (error = measurement error / honesty = honest repo
    - Goal: error (layout bias).
    - Adoption shape: pad both compare workers' environments to the same random length per draw, so a pair stays fair while different draws sample different placements. This widens what tourbillon's layout-confirmation draw actually varies: ASLR shifts whole pages, but env-size changes shift the initial stack and everything below it, sampling intra-page placement effects ASLR never touches.
    - Wall-time cost: ~0.
-   - Status: not present. Directly strengthens the F1 weakness documented in `docs/reviews/layout-confirmation.md`; the same lever class as duplicate-bodies but without codegen tricks.
+   - Status: not present. Directly strengthens the F1 weakness documented in the layout-confirmation design review (a note since removed from the tree); the same lever class as duplicate-bodies but without codegen tricks.
    - Caveat: a link-time-fixed bias component (loop alignment, I-cache sets) still reproduces in every draw; padding does not replace the multi-draw knob, it multiplies what each draw varies.
 2. **CPU-time distortion signal via `getrusage`.**
    - Mechanism: hyperfine measures user/system time per run; the tango research note already flagged the warning variant (>5% kernel time → warn).

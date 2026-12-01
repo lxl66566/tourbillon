@@ -1,6 +1,8 @@
 # Peer framework research: synthesis and adoption decisions
 
-Covers eight frameworks beyond the already-researched tango (`tango.md`) and criterion 0.8.2's comparison method (`docs/reviews/layout-confirmation.md`):
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
+Covers eight frameworks beyond the already-researched tango (`tango.md`) and criterion 0.8.2's comparison method (the layout-confirmation design review (a note since removed from the tree)):
 
 - `peers-criterion-divan-nanobench.md` — criterion's solo protocol (warm-up overshoot, linear iteration ramp, quick mode, slope estimator), divan (tuning stage, loop-overhead subtraction, no A/B at all), nanobench (clock-driven epochs, err%, paired compare, anti-peeking pilot).
 - `peers-hyperfine-gbench-counters.md` — hyperfine (env randomization, getrusage, Iglewicz-Hoaglin outlier census), google benchmark (repetitions, random interleaving, scaling-governor warning), gungraun (ex-iai-callgrind, deterministic counters).

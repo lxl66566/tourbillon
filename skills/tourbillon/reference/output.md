@@ -14,7 +14,7 @@ sort
 └─ insertion   │    611 ns  [610..612]     │       4
 ```
 
-Compare runs insert `Δ vs <fp>` and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (declaration syntax: [writing-benches.md](writing-benches.md)). The throughput cell prints the point rate, or a CI bracket when the rate's relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); `too_fast` entries print a dash, and entries without a declaration leave the column empty.
+Compare runs insert `Δ vs <spec> (fp-prefix)` — the user-facing `--compare` argument plus a fingerprint prefix, so an archived table row maps back to the baseline run — and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (declaration syntax: [writing-benches.md](writing-benches.md)). The throughput cell prints the point rate, or a CI bracket when the rate's relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); `too_fast` entries print a dash, and entries without a declaration leave the column empty.
 
 ### Note column
 
@@ -49,7 +49,7 @@ Green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color neve
 
 ### Narrow terminals
 
-The table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80 column compare table with notes, the note column drops instead of the id column collapsing.
+The table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, clamped to whatever width budget remains so the table never exceeds the terminal. On a standard 80 column compare table with notes, the note column drops instead of the id column collapsing.
 
 ## Verdicts
 
@@ -63,12 +63,12 @@ The confirmation machinery behind `unconfirmed` and `placement` is covered in [f
 
 Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries:
 
-- Run metadata: fingerprint, `config` (including the measured `timer_resolution_ns`), baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management.
-- Per-bench results with raw samples and provenance (`measured`/`cached`), each estimate's spread fields (`median_ns`, `mad_ns`, the raw extremes `min_ns`/`max_ns`, the Tukey-fenced extremes `fenced_lo_ns`/`fenced_hi_ns` — pytest-benchmark's `ld15iqr`/`hd15iqr`; the table keeps only time/CI, the extremes are JSON-only).
+- Run metadata: fingerprint, `session_start`/`session_end`, `harness_version`, `toolchain` (null when not observable), `host` (`os`/`arch`), `argv`, `bench_ids` (the binary's full plan), `config` (including the measured `timer_resolution_ns`), `config_hash`, the resolved baseline fingerprint `compare_baseline` with the user-facing `compare_baseline_label` on compare runs, `removed` (baseline-only ids) when a compare run has them, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management.
+- Per-bench results with raw samples (`samples`: `iters`, `count`, and the raw untrimmed array `ns`) and provenance (`measured`/`cached`), each estimate's spread fields (`median_ns`, `mad_ns`, the raw extremes `min_ns`/`max_ns`, the Tukey-fenced extremes `fenced_lo_ns`/`fenced_hi_ns` — pytest-benchmark's `ld15iqr`/`hd15iqr`; the table keeps only time/CI, the extremes are JSON-only).
 - An optional `throughput` object per result: `unit` (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, and the rate CI `per_sec_lo`/`per_sec_hi`.
 - An optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries).
 - An optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%).
-- Full comparison records, including the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw.
+- Full comparison records, including both sides' raw per-pair samples (`a_samples`/`b_samples` — the archive suffices for re-analysis without the local history) and the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw.
 - An `ab` array for A/B pair records (absent when the run has no pairs):
 
 ```json

@@ -1,12 +1,14 @@
 # Research: measurement, statistics, and reporting in criterion, divan, nanobench
 
+> Historical snapshot: written against the tree at research time; facts about external projects hold as written, while tourbillon-specific references (code paths, documents) may have drifted since.
+
 Sources (sparse clones, deleted after research; criterion lives in the Criterion-rs org — `bheisler/criterion.rs` is a redirect and has no 0.8.x tags):
 
 - criterion `criterion-v0.8.2` @ 7f0d745, https://github.com/Criterion-rs/criterion.rs
 - divan main @ 55ec68e, https://github.com/nvzqz/divan
 - nanobench (C++, martinus) main @ 7252da9, https://github.com/martinus/nanobench
 
-Scope excludes what `docs/reviews/layout-confirmation.md` already covers for criterion 0.8.2 (bootstrap comparison, two-stage significance, per-sample alloca stack shift, linear-sampling iteration ramp) and what `docs/research/tango.md` covers. Those mechanisms are listed for completeness with pointers, not re-analyzed.
+Scope excludes what the layout-confirmation design review (a note since removed from the tree) already covers for criterion 0.8.2 (bootstrap comparison, two-stage significance, per-sample alloca stack shift, linear-sampling iteration ramp) and what `docs/research/tango.md` covers. Those mechanisms are listed for completeness with pointers, not re-analyzed.
 
 ## 1. criterion 0.8.2
 
