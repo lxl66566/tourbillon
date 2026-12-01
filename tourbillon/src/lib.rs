@@ -852,6 +852,124 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
     (benches, pairs)
 }
 
+/// Order results and pair records by group path then id — the same
+/// order the tables render — so the JSON document and the printed run
+/// agree row for row.
+fn order_for_report(
+    results: &mut Vec<(BenchMeta, BenchOutcome)>,
+    comparisons: &mut Vec<Option<ComparisonOutcome>>,
+    ab_rows: &mut [(BenchMeta, AbOutcome)],
+) {
+    let mut zipped: Vec<_> = std::mem::take(results)
+        .into_iter()
+        .zip(std::mem::take(comparisons))
+        .collect();
+    zipped.sort_by(|a, b| {
+        a.0.0
+            .group
+            .cmp(&b.0.0.group)
+            .then_with(|| a.0.0.id.cmp(&b.0.0.id))
+    });
+    for ((meta, outcome), comparison) in zipped {
+        results.push((meta, outcome));
+        comparisons.push(comparison);
+    }
+    ab_rows.sort_by(|a, b| a.0.group.cmp(&b.0.group).then_with(|| a.0.id.cmp(&b.0.id)));
+}
+
+/// Run document metadata (DESIGN 7.2): the same best-effort annotations
+/// as `meta.json`, plus the resolved and user-facing baseline labels of
+/// a compare run. All informational; none participates in any key.
+#[allow(clippy::too_many_arguments)]
+fn json_run_info(
+    session_start: SystemTime,
+    fingerprint: Option<history::Fingerprint>,
+    config_hash: history::ConfigHash,
+    compare: Option<&CompareTarget>,
+    cli: &cli::Cli,
+    removed: Vec<String>,
+    bench_ids: Vec<String>,
+    config: MeasureConfig,
+    environment_warnings: Vec<String>,
+) -> json::RunInfo {
+    json::RunInfo {
+        session_start: Some(session_start),
+        session_end: Some(SystemTime::now()),
+        fingerprint: fingerprint.map(history::Fingerprint::to_hex),
+        harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+        // Not observable without spawning a compiler; left null rather
+        // than guessed, matching `meta.json`.
+        toolchain: None,
+        argv: std::env::args().collect(),
+        bench_ids,
+        config_hash: config_hash.to_hex(),
+        compare_baseline: compare.map(|target| target.fp.to_hex()),
+        compare_baseline_label: cli.compare.clone(),
+        removed,
+        config,
+        environment_warnings,
+    }
+}
+
+/// Measure the selected A/B pairs (DESIGN section 5.5): every pair runs
+/// fresh in this process, each arm duplicated at its resolved copy
+/// count, and each change verdict settled against confirmation draws.
+/// The pair record goes to the run document only: the arms persist
+/// their solo results like any bench, and the ratio itself is
+/// meaningless to resume (always re-measured).
+fn measure_pairs(
+    selected_pairs: Vec<PlannedAbPair>,
+    cli: &cli::Cli,
+    cfg: &MeasureConfig,
+    layout_pad: &mut engine::LayoutPadRng,
+) -> Vec<(BenchMeta, AbOutcome)> {
+    let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(selected_pairs.len());
+    for pair in selected_pairs {
+        // Resolved copy count (DESIGN section 5.3): the pair's explicit
+        // setting, else the CLI default; 0 and 1 both run the pair
+        // unduplicated.
+        let copies = pair.layout_copies.unwrap_or(cli.layout_copies).max(1);
+        let (mut cand_bodies, mut base_bodies) = (pair.start)(copies);
+        let cand: Vec<BenchFn> = cand_bodies
+            .iter_mut()
+            .map(|body| &mut **body as BenchFn)
+            .collect();
+        let base: Vec<BenchFn> = base_bodies
+            .iter_mut()
+            .map(|body| &mut **body as BenchFn)
+            .collect();
+        let started = Instant::now();
+        let mut outcome = engine::compare_arms_copies(cand, base, cfg);
+        let first_cost_ns = elapsed_ns_since(started);
+        let (settled, confirmation) = settle(
+            &pair.meta.id,
+            outcome.verdict,
+            outcome.pct,
+            first_cost_ns,
+            copies,
+            cli.confirm_draws,
+            cfg,
+            || {
+                let pad_len = Some(layout_pad.next_pad_len());
+                redraw_pair(&pair.candidate, &pair.baseline, copies, cfg, pad_len)
+                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
+            },
+        );
+        outcome.verdict = settled;
+        outcome.confirmation = confirmation;
+        if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
+            (settled, &outcome.confirmation)
+        {
+            outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        }
+        outcome.id.clone_from(&pair.meta.id);
+        outcome.candidate.clone_from(&pair.candidate.id);
+        outcome.baseline.clone_from(&pair.baseline.id);
+        ab_rows.push((pair.meta, outcome));
+    }
+    ab_rows
+}
+
 /// One run: filter, resume-or-measure each selected bench, persist each
 /// result as it completes, pair each one against its stored baseline
 /// when `--compare` is requested, then report the TUI table and/or the
@@ -1052,6 +1170,9 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         _ => Vec::new(),
     };
 
+    // The plan ids feed two consumers: `meta.json` (inside persist_run)
+    // and the JSON run document, both recording the full plan.
+    let plan_ids_for_json = plan_ids.clone();
     if let Some((history, fp)) = history.as_ref().zip(fp) {
         persist_run(
             history,
@@ -1068,53 +1189,10 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // interleaved in this process, regardless of `--compare` — the pair
     // ratio is its own question (arm vs arm), independent of the
     // build-vs-build comparison, and cached arm results never stand in
-    // for it. The pair record goes to the run document only: the arms
-    // persist their solo results like any bench, and the ratio itself is
-    // meaningless to resume (always re-measured).
-    let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(selected_pairs.len());
-    for pair in selected_pairs {
-        // Resolved copy count (DESIGN section 5.3): the pair's explicit
-        // setting, else the CLI default; 0 and 1 both run the pair
-        // unduplicated.
-        let copies = pair.layout_copies.unwrap_or(cli.layout_copies).max(1);
-        let (mut cand_bodies, mut base_bodies) = (pair.start)(copies);
-        let cand: Vec<BenchFn> = cand_bodies
-            .iter_mut()
-            .map(|body| &mut **body as BenchFn)
-            .collect();
-        let base: Vec<BenchFn> = base_bodies
-            .iter_mut()
-            .map(|body| &mut **body as BenchFn)
-            .collect();
-        let started = Instant::now();
-        let mut outcome = engine::compare_arms_copies(cand, base, &cfg);
-        let first_cost_ns = elapsed_ns_since(started);
-        let (settled, confirmation) = settle(
-            &pair.meta.id,
-            outcome.verdict,
-            outcome.pct,
-            first_cost_ns,
-            copies,
-            cli.confirm_draws,
-            &cfg,
-            || {
-                let pad_len = Some(layout_pad.next_pad_len());
-                redraw_pair(&pair.candidate, &pair.baseline, copies, &cfg, pad_len)
-                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
-            },
-        );
-        outcome.verdict = settled;
-        outcome.confirmation = confirmation;
-        if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
-            (settled, &outcome.confirmation)
-        {
-            outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
-        }
-        outcome.id.clone_from(&pair.meta.id);
-        outcome.candidate.clone_from(&pair.candidate.id);
-        outcome.baseline.clone_from(&pair.baseline.id);
-        ab_rows.push((pair.meta, outcome));
-    }
+    // for it.
+    let mut ab_rows = measure_pairs(selected_pairs, cli, &cfg, &mut layout_pad);
+
+    order_for_report(&mut results, &mut comparisons, &mut ab_rows);
 
     // Any regressed verdict exits 1 (DESIGN section 9).
     let exit = i32::from(
@@ -1134,11 +1212,19 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     if !cli.quiet && cli.json.as_deref() != Some("-") {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        let reported = if compare.is_some() {
+        let reported = if let Some(target) = &compare {
+            // The header names what was compared against: the user-facing
+            // spec plus a fingerprint prefix, so an archived table row can
+            // be mapped back to the exact baseline run.
+            let label = format!(
+                "{} ({})",
+                cli.compare.as_deref().unwrap_or_default(),
+                &target.fp.to_hex()[..8]
+            );
             report::report_compare(
                 &mut out,
                 &report_rows(&results, &comparisons, &removed),
-                cli.compare.as_deref().unwrap_or_default(),
+                &label,
                 cli.color,
             )
         } else {
@@ -1157,13 +1243,17 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     }
 
     if let Some(path) = &cli.json {
-        let info = json::RunInfo {
-            session_start: Some(session_start),
-            fingerprint: fp.map(history::Fingerprint::to_hex),
-            config: cfg,
-            compare_baseline: compare.as_ref().map(|target| target.fp.to_hex()),
-            environment_warnings: env_warnings,
-        };
+        let info = json_run_info(
+            session_start,
+            fp,
+            chash,
+            compare.as_ref(),
+            cli,
+            removed,
+            plan_ids_for_json,
+            cfg,
+            env_warnings,
+        );
         let entries: Vec<json::ReportEntry> = results
             .iter()
             .zip(&comparisons)

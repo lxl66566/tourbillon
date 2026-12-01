@@ -462,9 +462,10 @@ fn write_bytes_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     install_tmp(&tmp, path)
 }
 
-/// Rename `tmp` over `dest`, removing an existing `dest` first: `rename`
-/// refuses to overwrite on Windows.
-fn install_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
+/// Rename `tmp` over `dest`, removing an existing `dest` first when the
+/// rename refuses to replace it: the first `rename` keeps an atomic
+/// replace where the platform offers one (Unix).
+pub(crate) fn install_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
     let installed = if let Ok(()) = std::fs::rename(tmp, dest) {
         Ok(())
     } else {

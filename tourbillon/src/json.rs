@@ -4,31 +4,40 @@
 //! require a `schema_version` bump. Layout of the run document:
 //!
 //! - top level: `schema_version` (1), `session_start` (unix seconds, `null` when unknown),
-//!   `fingerprint` (hex string or `null`), `compare_baseline` (label or `null`), `config`,
-//!   `results`, and `environment_warnings` (array, present only when the run-start census found
-//!   something, DESIGN 3.1).
+//!   `session_end` (unix seconds, `null` while the run is in progress), `fingerprint` (hex string
+//!   or `null`), `harness_version`, `toolchain` (string or `null`), `host` (`os`/`arch` from
+//!   `std::env::consts`), `argv` (the run's full command line), `bench_ids` (the binary's full plan
+//!   in dispatch order, independent of any run filter), `config_hash` (hex of the measurement
+//!   knobs), `compare_baseline` (label or `null`), `config`, `results`, and `environment_warnings`
+//!   (array, present only when the run-start census found something, DESIGN 3.1). Compare runs
+//!   carry `compare_baseline_label` (the user-facing `--compare` spec) and, when the baseline held
+//!   benches absent from the current plan, a `removed` array of baseline-only bench ids. Run
+//!   metadata mirrors `meta.json`; unlike the per-run file the document is the CI archive, so
+//!   results and comparisons carry their raw sample arrays (DESIGN 7.2).
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
 //!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
 //!   DESIGN 4.1).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `estimate` (`mean_ns`,
 //!   `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`, `fenced_hi_ns`, `ci` as `[lo, hi]`,
-//!   `confidence`, `trimmed`), `samples` (`iters`, `count`), `note` (`"none"` | `"imprecise"` |
-//!   `"too_fast"` | `"cached"`), `throughput` (optional; `unit` (`"bytes"` IEC 1024 |
-//!   `"bytes_decimal"` SI | `"bits"` SI | `"elements"` SI), `count`, `per_sec`, plus the rate CI
-//!   `per_sec_lo`/`per_sec_hi` mapped monotonically from the time CI when it is positive-finite),
-//!   `clone_share_pct` (optional; percent of the per-iteration estimate spent cloning the shared
-//!   input, present only on cloning shared-input entries, DESIGN 4.4), and for compare runs
-//!   `comparison`.
+//!   `confidence`, `trimmed`), `samples` (`iters`, `count`, and the raw untrimmed sample array
+//!   `ns`, wall times in ns — the document is the re-analysis archive, so the raw data travels with
+//!   it), `note` (`"none"` | `"imprecise"` | `"too_fast"` | `"cached"`), `throughput` (optional;
+//!   `unit` (`"bytes"` IEC 1024 | `"bytes_decimal"` SI | `"bits"` SI | `"elements"` SI), `count`,
+//!   `per_sec`, plus the rate CI `per_sec_lo`/`per_sec_hi` mapped monotonically from the time CI
+//!   when it is positive-finite), `clone_share_pct` (optional; percent of the per-iteration
+//!   estimate spent cloning the shared input, present only on cloning shared-input entries, DESIGN
+//!   4.4), and for compare runs `comparison`.
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
-//!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`, plus two
-//!   optional layout-confirmation fields (DESIGN 5.3): `inconclusive_reason` (`"cap"` |
-//!   `"unconfirmed"` | `"placement"`, present when an `inconclusive` verdict records its stop
-//!   reason) and `confirmation` (present when a change verdict was confirmed or its confirmation
-//!   was skipped: `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed",
-//!   second_verdict, second_pct, second_ci}` | `{status: "failed", reason}` | `{status:
-//!   "skipped"}`).
+//!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`,
+//!   `a_samples`/`b_samples` (the raw per-pair wall times of both sides, so the pairing can be
+//!   re-analyzed without the history store), plus two optional layout-confirmation fields (DESIGN
+//!   5.3): `inconclusive_reason` (`"cap"` | `"unconfirmed"` | `"placement"`, present when an
+//!   `inconclusive` verdict records its stop reason) and `confirmation` (present when a change
+//!   verdict was confirmed or its confirmation was skipped: `{status: "confirmed", second_pct,
+//!   second_ci}` | `{status: "unconfirmed", second_verdict, second_pct, second_ci}` | `{status:
+//!   "failed", reason}` | `{status: "skipped"}`).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
@@ -63,12 +72,32 @@ pub const SCHEMA_VERSION: u64 = 1;
 pub struct RunInfo {
     /// Wall-clock time the run started.
     pub session_start: Option<SystemTime>,
+    /// Wall-clock time the run finished; `None` while still running.
+    pub session_end: Option<SystemTime>,
     /// Fingerprint hex of the measured executable, when the caller has one.
     pub fingerprint: Option<String>,
-    /// Measurement configuration summary.
-    pub config: MeasureConfig,
+    /// Harness version string (`env!("CARGO_PKG_VERSION")`).
+    pub harness_version: String,
+    /// Toolchain description; `None` when not observable (best-effort,
+    /// mirrors `meta.json`).
+    pub toolchain: Option<String>,
+    /// Full argv of the run.
+    pub argv: Vec<String>,
+    /// Benchmark ids of the binary's full plan, independent of any run
+    /// filter.
+    pub bench_ids: Vec<String>,
+    /// Hex of the measurement configuration hash.
+    pub config_hash: String,
     /// Baseline label for compare runs; `None` for solo runs.
     pub compare_baseline: Option<String>,
+    /// User-facing `--compare` spec (`latest` or a fingerprint prefix);
+    /// `None` for solo runs. `compare_baseline` carries the resolved
+    /// fingerprint, this field carries what the user asked for.
+    pub compare_baseline_label: Option<String>,
+    /// Baseline-only bench ids (removed rows); empty on solo runs.
+    pub removed: Vec<String>,
+    /// Measurement configuration summary.
+    pub config: MeasureConfig,
     /// Environment warnings from the run-start census (DESIGN section
     /// 3.1). The field appears only when the census found something, so
     /// quiet-machine documents keep their exact shape.
@@ -105,11 +134,24 @@ pub fn run_document_with_ab(
             .map(|d| d.as_secs())
             .unwrap_or_default()
     });
+    let session_end = info.session_end.map(|t| {
+        t.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default()
+    });
     let mut doc = json!({
         "schema_version": SCHEMA_VERSION,
         "session_start": session_start,
+        "session_end": session_end,
         "fingerprint": info.fingerprint,
-        "compare_baseline": info.compare_baseline,
+        "harness_version": info.harness_version,
+        "toolchain": info.toolchain,
+        "host": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "argv": info.argv,
+        "bench_ids": info.bench_ids,
         "config": {
             "slice_ns": info.config.slice_ns,
             "precision": info.config.precision,
@@ -118,8 +160,16 @@ pub fn run_document_with_ab(
             "noise_threshold": info.config.noise_threshold,
             "timer_resolution_ns": info.config.timer_resolution_ns,
         },
+        "config_hash": info.config_hash,
+        "compare_baseline": info.compare_baseline,
         "results": entries.iter().map(result_value).collect::<Vec<_>>(),
     });
+    if let Some(label) = &info.compare_baseline_label {
+        doc["compare_baseline_label"] = json!(label);
+    }
+    if !info.removed.is_empty() {
+        doc["removed"] = json!(&info.removed);
+    }
     if !info.environment_warnings.is_empty() {
         doc["environment_warnings"] = json!(&info.environment_warnings);
     }
@@ -155,6 +205,10 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         "samples": {
             "iters": outcome.samples.iters,
             "count": outcome.samples.ns.len(),
+            // Raw untrimmed wall times: the document is the archive a
+            // later analysis (different trim, different CI, distribution
+            // plot) re-runs from, without the history store.
+            "ns": outcome.samples.ns,
         },
         "note": note_value(outcome.note),
     });
@@ -297,9 +351,9 @@ fn confirm_fields(
     }
 }
 
-/// Comparison record in the run document. Raw per-side sample arrays are
-/// omitted here: they persist per bench in the history results files, and
-/// the run document stays a summary (DESIGN section 7.2).
+/// Comparison record in the run document, including both sides' raw
+/// per-pair wall times: the run document is the CI archive, so the
+/// pairing can be re-analyzed from the document alone.
 fn comparison_value(comparison: &ComparisonOutcome) -> Value {
     let (mode, confidence) = match comparison.mode {
         CompareMode::ReplayInterleave => ("replay_interleave", "high"),
@@ -317,6 +371,8 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
         "confidence": confidence,
         "pairs": comparison.pairs,
         "iters": comparison.iters,
+        "a_samples": comparison.a_samples,
+        "b_samples": comparison.b_samples,
     });
     confirm_fields(
         &mut value,
@@ -418,26 +474,27 @@ pub fn write_run_document(path: &str, doc: &Value) -> io::Result<()> {
     }
 }
 
-/// Write a JSON document atomically: temp file in the target directory,
-/// then rename (remove-then-rename on Windows; DESIGN section 6.3).
+/// Write a JSON document atomically: create the parent directory when
+/// missing, write to a temp file beside the target, then rename it over
+/// the target (an existing target is removed first only where the
+/// platform rename refuses to replace). Errors name the offending path.
 pub fn write(path: &Path, value: &Value) -> io::Result<()> {
-    let text = serde_json::to_string_pretty(value)?;
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| io::Error::other(format!("{}: {err}", path.display())))?;
     let tmp = sibling_temp(path);
-    if let Err(err) = std::fs::write(&tmp, text.as_bytes()) {
+    let result = (|| -> io::Result<()> {
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&tmp, text.as_bytes())?;
+        crate::history::install_tmp(&tmp, path)
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err);
     }
-    // Windows rename cannot replace; remove first, rename second.
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(err)
-        },
-    }
+    result.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))
 }
 
 /// Temp-file path next to `path` (same directory, so the rename stays on
@@ -544,7 +601,15 @@ mod tests {
         ];
         let info = RunInfo {
             session_start: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            session_end: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
             fingerprint: Some("deadbeef".to_owned()),
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: Some("deadbe".to_owned()),
             environment_warnings: Vec::new(),
@@ -555,8 +620,21 @@ mod tests {
 
         assert_eq!(doc["schema_version"], SCHEMA_VERSION);
         assert_eq!(doc["session_start"], 1_700_000_000);
+        assert_eq!(doc["session_end"], 1_700_000_000);
         assert_eq!(doc["fingerprint"], "deadbeef");
+        assert_eq!(doc["harness_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(doc["toolchain"], Value::Null);
+        assert_eq!(doc["host"]["os"], std::env::consts::OS);
+        assert_eq!(doc["host"]["arch"], std::env::consts::ARCH);
+        assert_eq!(doc["argv"], json!(["tourbillon"]));
+        assert_eq!(doc["bench_ids"], json!(["bench"]));
+        assert_eq!(doc["config_hash"], "0123abcd");
         assert_eq!(doc["compare_baseline"], "deadbe");
+        assert!(doc.get("compare_baseline_label").is_none(), "{doc}");
+        assert!(
+            doc.get("removed").is_none(),
+            "solo documents carry no removed array"
+        );
         assert_eq!(doc["config"]["slice_ns"], 5_000_000);
         assert_eq!(doc["config"]["noise_threshold"], 0.01);
         assert_eq!(doc["config"]["timer_resolution_ns"], 25);
@@ -568,6 +646,14 @@ mod tests {
         assert_eq!(results[0]["note"], "imprecise");
         assert_eq!(results[0]["samples"]["count"], 60);
         assert_eq!(results[0]["samples"]["iters"], 10);
+        assert_eq!(
+            results[0]["samples"]["ns"]
+                .as_array()
+                .expect("raw samples")
+                .len(),
+            60
+        );
+        assert_eq!(results[0]["samples"]["ns"][0], 8900);
         assert_eq!(results[0]["estimate"]["mean_ns"], 890.1);
         assert_eq!(results[0]["estimate"]["ci"][0], 885.0);
         assert_eq!(results[0]["estimate"]["trimmed"], 2);
@@ -588,6 +674,52 @@ mod tests {
         assert_eq!(cmp["confidence"], "low");
         assert_eq!(cmp["confidence_level"], 0.95);
         assert_eq!(cmp["pairs"], 40);
+        assert_eq!(
+            cmp["a_samples"]
+                .as_array()
+                .expect("raw candidate samples")
+                .len(),
+            40
+        );
+        assert_eq!(
+            cmp["b_samples"]
+                .as_array()
+                .expect("raw baseline samples")
+                .len(),
+            40
+        );
+    }
+
+    #[test]
+    fn run_document_lists_baseline_label_and_removed() {
+        // The resolved fingerprint and the user-facing spec travel as two
+        // fields, and baseline-only ids list in `removed`, so an archived
+        // compare document maps every table row to the actual baseline.
+        let entries = [ReportEntry {
+            id: "bench",
+            outcome: &outcome(Note::None),
+            comparison: None,
+            throughput: None,
+        }];
+        let info = RunInfo {
+            session_start: None,
+            session_end: None,
+            fingerprint: Some("deadbeef".to_owned()),
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline: Some("deadbeef".to_owned()),
+            compare_baseline_label: Some("latest".to_owned()),
+            removed: vec!["ghost/bench".to_owned()],
+            config: config(),
+            environment_warnings: Vec::new(),
+        };
+        let doc = run_document(&info, &entries);
+        assert_eq!(doc["compare_baseline"], "deadbeef");
+        assert_eq!(doc["compare_baseline_label"], "latest");
+        assert_eq!(doc["removed"], json!(["ghost/bench"]));
     }
 
     #[test]
@@ -632,7 +764,15 @@ mod tests {
         }];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -713,7 +853,15 @@ mod tests {
         };
         let info = RunInfo {
             session_start: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            session_end: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
             fingerprint: Some("deadbeef".to_owned()),
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: vec![],
@@ -766,7 +914,15 @@ mod tests {
         }];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -912,7 +1068,15 @@ mod tests {
         ];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -948,7 +1112,15 @@ mod tests {
         ];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1008,7 +1180,15 @@ mod tests {
         }];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1022,6 +1202,26 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(&dir).expect("test precondition").count(),
             1
+        );
+        // A nested path creates its parent directories.
+        let nested = dir.join("nested/deeper/doc.json");
+        write(&nested, &doc).expect("parent directory created");
+        assert_eq!(read(&nested).expect("document parses back"), doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_errors_name_the_offending_path() {
+        // A parent path blocked by a file fails the create step, and the
+        // error names the target path.
+        let dir = std::env::temp_dir().join(format!("tourbillon-json-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test precondition");
+        std::fs::write(dir.join("blocker"), b"x").expect("test precondition");
+        let path = dir.join("blocker/doc.json");
+        let err = write(&path, &json!({})).expect_err("create cannot traverse a file");
+        assert!(
+            err.to_string().contains("doc.json"),
+            "error must name the path: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1072,7 +1272,15 @@ mod tests {
         ];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1109,7 +1317,15 @@ mod tests {
         }];
         let info = RunInfo {
             session_start: None,
+            session_end: None,
             fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
             config: config(),
             compare_baseline: None,
             environment_warnings: vec![

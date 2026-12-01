@@ -190,10 +190,10 @@ fn verdict_label(
 }
 
 /// Percent-form CI bracket of a paired diff relative to the baseline
-/// mean (`[±0.40%]`). The outcome carries the diff in ns and the percent
-/// effect, so the baseline mean is derived as `100 × diff / pct`; a zero
-/// percent effect leaves the baseline underivable and the bracket prints
-/// `n/a`.
+/// mean (`[±0.4%]`). The baseline mean is derived as `100 × diff / pct`;
+/// a zero percent effect leaves the baseline underivable and the
+/// bracket prints `[±n/a]` — a genuine self-comparison with a tight
+/// interval prints `[±0.00%]` instead, a measured zero.
 fn delta_percent_ci(comparison: &ComparisonOutcome) -> String {
     delta_pct_ci(comparison.diff_mean, comparison.pct, comparison.ci)
 }
@@ -201,14 +201,11 @@ fn delta_percent_ci(comparison: &ComparisonOutcome) -> String {
 /// [`delta_percent_ci`] over the raw fields, shared by comparison records
 /// and A/B pair records (same diff/pct/ci conventions, DESIGN 5.5).
 fn delta_pct_ci(diff_mean: f64, pct: f64, ci: (f64, f64)) -> String {
-    let half = (ci.1 - ci.0) / 2.0;
-    if half == 0.0 {
-        return "[\u{b1}0.00%]".to_owned();
-    }
     let base = (diff_mean * 100.0 / pct).abs();
-    if !base.is_finite() || base == 0.0 || !half.is_finite() {
+    if !base.is_finite() || base == 0.0 {
         return "[\u{b1}n/a]".to_owned();
     }
+    let half = (ci.1 - ci.0) / 2.0;
     let relative = half / base * 100.0;
     format::format_pct_ci(-relative, relative)
 }
@@ -264,9 +261,12 @@ fn label_cell(label: &str, style: Option<Style>) -> Cell {
     }
 }
 
-/// CI sub-column header for the runs' confidence level.
+/// CI sub-column header for the runs' confidence level. Two or three
+/// significant digits match the JSON document exactly: a fractional
+/// level like 92.5% never rounds up to a different integer than what
+/// the archived `config.confidence` records.
 fn ci_header(confidence: f64) -> String {
-    format!("{}% CI", (confidence * 100.0).round())
+    format!("{}% CI", format::three_sig_figs(confidence * 100.0))
 }
 
 /// Render the solo-run table: benchmark, time/iter, CI, samples, and
@@ -548,19 +548,28 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
     let mut pct_w = 0usize;
     let mut ci_w = 0usize;
     for row in rows {
-        if let CompareRow::Compared {
-            outcome,
-            comparison,
-            ..
-        } = row
-        {
-            if note_present(outcome) || comparison.mode == CompareMode::LoadedCrossSession {
-                has_notes = true;
-            }
-            pct_w = pct_w.max(format::visible_width(&format::format_percent(
-                comparison.pct,
-            )));
-            ci_w = ci_w.max(format::visible_width(&delta_percent_ci(comparison)));
+        match row {
+            CompareRow::Compared {
+                outcome,
+                comparison,
+                ..
+            } => {
+                if note_present(outcome) || comparison.mode == CompareMode::LoadedCrossSession {
+                    has_notes = true;
+                }
+                pct_w = pct_w.max(format::visible_width(&format::format_percent(
+                    comparison.pct,
+                )));
+                ci_w = ci_w.max(format::visible_width(&delta_percent_ci(comparison)));
+            },
+            // One-sided rows carry the same notes as solo rows: a cached
+            // or clone-heavy added bench annotates its row like any other.
+            CompareRow::Added { outcome, .. } => {
+                if note_present(outcome) {
+                    has_notes = true;
+                }
+            },
+            CompareRow::Removed(_) => {},
         }
     }
 
@@ -685,7 +694,9 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
                     ]);
                     if has_notes {
-                        row_cells.push(Cell::empty());
+                        let (note, note_style) =
+                            note_label(outcome.note, outcome.clone_share, outcome.kernel_share);
+                        row_cells.push(label_cell(&note, note_style));
                     }
                     row_cells
                 },
@@ -1096,6 +1107,71 @@ sort
                 visible_width(line)
             );
         }
+        // 30 columns: the leftover id budget is 2 columns and the id
+        // column clamps to it — the rendered table never exceeds the
+        // terminal even below the old 8-column id floor.
+        let out = solo_table(&rows).render(30, false);
+        assert!(
+            !out.contains("insertion"),
+            "id column not clamped to the budget:\n{out}"
+        );
+        for line in out.lines() {
+            assert!(
+                visible_width(line) <= 30,
+                "line exceeds terminal width ({}): {line:?}",
+                visible_width(line)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_pct_differs_from_a_measured_zero_ci() {
+        // A zero percent effect leaves the baseline mean underivable
+        // (n/a bracket); a degenerate but real interval over a nonzero
+        // effect prints a measured zero. The two never share a shape.
+        assert_eq!(delta_pct_ci(0.0, 0.0, (0.0, 0.0)), "[\u{b1}n/a]");
+        assert_eq!(delta_pct_ci(5.0, 1.0, (5.0, 5.0)), "[\u{b1}0.00%]");
+        // Non-finite half-widths stay n/a.
+        assert_eq!(delta_pct_ci(1.0, 1.0, (f64::NAN, 1.0)), "[\u{b1}n/a]");
+    }
+
+    #[test]
+    fn ci_header_matches_the_confidence_exactly() {
+        // Fractional levels keep their digits: the header must agree
+        // with the JSON document's `config.confidence`.
+        assert_eq!(ci_header(0.95), "95% CI");
+        assert_eq!(ci_header(0.925), "92.5% CI");
+        assert_eq!(ci_header(0.80), "80% CI");
+        assert_eq!(ci_header(0.995), "99.5% CI");
+    }
+
+    #[test]
+    fn added_rows_carry_notes() {
+        // One-sided added rows annotate like solo rows: the note column
+        // appears when an added bench carries a note or a significant
+        // share, and the row renders it.
+        let mut shared = outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise);
+        shared.clone_share = Some(0.624);
+        let rows = [
+            CompareRow::Added {
+                meta: meta("sort/new", &["sort"]),
+                outcome: shared,
+            },
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+        ];
+        let out = compare_table(&rows, "abc123").0.render(100, false);
+        let added = out
+            .lines()
+            .find(|line| line.contains("new"))
+            .expect("added row rendered");
+        assert!(
+            added.contains("imprecise clone 62%"),
+            "added row must carry its notes: {added}"
+        );
     }
 
     #[test]
@@ -1115,11 +1191,11 @@ sort
         let (table, cross) = compare_table(&rows, "abc123");
         let out = table.render(100, false);
         let expected = "\
-benchmark    │ time/iter  95% CI         │ Δ vs abc123     │ verdict   │ samples │ note
-─────────────┼───────────────────────────┼─────────────────┼───────────┼─────────┼───────────────
+benchmark    │ time/iter  95% CI         │ Δ vs abc123    │ verdict   │ samples │ note
+─────────────┼───────────────────────────┼────────────────┼───────────┼─────────┼───────────────
 sort
-├─ insertion │  1.234 µs  [1.230..1.239] │ -0.45% [±0.40%] │ improved  │      40 │ †cross-session
-└─ quick     │    890 ns  [885..896]     │ +1.23% [±0.40%] │ regressed │      40 │";
+├─ insertion │  1.234 µs  [1.230..1.239] │ -0.45% [±0.4%] │ improved  │      40 │ †cross-session
+└─ quick     │    890 ns  [885..896]     │ +1.23% [±0.4%] │ regressed │      40 │";
         assert_eq!(out, expected);
         assert!(cross, "footer requested");
     }
@@ -1228,12 +1304,12 @@ sort
         ];
         let out = ab_table(&rows).render(100, false);
         let expected = "\
-benchmark           │ time/iter  95% CI     │ Δ vs baseline    │ verdict   │ pairs
-────────────────────┼───────────────────────┼──────────────────┼───────────┼──────
+benchmark           │ time/iter  95% CI     │ Δ vs baseline   │ verdict   │ pairs
+────────────────────┼───────────────────────┼─────────────────┼───────────┼──────
 hash
-└─ fnv_vs_fx        │    410 µs  [405..416] │  +1.23% [±0.40%] │ regressed │    24
+└─ fnv_vs_fx        │    410 µs  [405..416] │  +1.23% [±0.4%] │ regressed │    24
 sort
-└─ pdq_vs_insertion │    410 µs  [405..416] │ -89.50% [±0.40%] │ improved  │    24";
+└─ pdq_vs_insertion │    410 µs  [405..416] │ -89.50% [±0.4%] │ improved  │    24";
         assert_eq!(out, expected);
     }
 

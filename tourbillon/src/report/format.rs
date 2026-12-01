@@ -242,15 +242,46 @@ pub(super) fn format_throughput(throughput: Throughput, mean_ns: f64, ci: (f64, 
     }
 }
 
-/// CI half-width bracket for percentages, e.g. `[±0.42%]`. The t-interval
+/// CI half-width bracket for percentages, e.g. `[±0.4%]`. The t-interval
 /// is symmetric around the point estimate, so lo/hi carry no extra
-/// information beyond the half-width. Non-finite input prints `[±n/a]`.
+/// information beyond the half-width. Three significant digits keep a
+/// small half-width visible (`0.004%` never prints as `0.00%`);
+/// non-finite input prints `[±n/a]`.
 pub(super) fn format_pct_ci(lo: f64, hi: f64) -> String {
     let hw = (hi - lo).abs() / 2.0;
     if !hw.is_finite() {
         return "[±n/a]".to_owned();
     }
-    format!("[\u{b1}{hw:.2}%]")
+    format!("[\u{b1}{}%]", three_sig_figs(hw))
+}
+
+/// Three significant digits of a non-negative f64, trailing zeros
+/// trimmed. Zero keeps the two-decimal form so a degenerate interval
+/// still reads as a measured zero.
+pub(super) fn three_sig_figs(x: f64) -> String {
+    if !x.is_finite() {
+        return "n/a".to_owned();
+    }
+    if x == 0.0 {
+        return "0.00".to_owned();
+    }
+    // Scale until three significant digits fit, capped at six decimals.
+    let mut decimals = 0usize;
+    let mut scaled = x;
+    while scaled < 100.0 && decimals < 6 {
+        scaled *= 10.0;
+        decimals += 1;
+    }
+    let mut text = format!("{x:.decimals$}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -300,8 +331,15 @@ mod tests {
 
     #[test]
     fn pct_ci_brackets_use_half_width() {
-        assert_eq!(format_pct_ci(0.8, 1.6), "[\u{b1}0.40%]");
+        assert_eq!(format_pct_ci(0.8, 1.6), "[\u{b1}0.4%]");
         assert_eq!(format_pct_ci(f64::NAN, f64::NAN), "[\u{b1}n/a]");
+        // Three significant digits: a sub-hundredth half-width stays
+        // visible instead of collapsing to `0.00%`.
+        assert_eq!(format_pct_ci(1.0, 1.008), "[\u{b1}0.004%]");
+        assert_eq!(format_pct_ci(10.0, 13.0), "[\u{b1}1.5%]");
+        assert_eq!(format_pct_ci(10.0, 30.0), "[\u{b1}10%]");
+        // A degenerate (zero-width) interval reads as a measured zero.
+        assert_eq!(format_pct_ci(1.0, 1.0), "[\u{b1}0.00%]");
     }
 
     #[test]

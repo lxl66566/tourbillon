@@ -14,12 +14,15 @@
 use std::{
     collections::HashSet,
     hint::black_box,
+    io::Read,
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{
         LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 // Bench bodies are microsecond-scale so `--compare` verdicts are robust
@@ -121,18 +124,22 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
         ))
         .bench(tourbillon::bench_fn("env_bench", || {
             // Runtime-configuration divergence for the regressed-verdict
-            // test: --worker-env sets TOURBILLON_E2E_SLOW_MS in the
+            // test: --worker-env sets TOURBILLON_E2E_SLOW_ROUNDS in the
             // candidate worker only, so the replayed baseline worker runs
-            // the fast body.
-            static SLOW_MS: LazyLock<u64> = LazyLock::new(|| {
-                std::env::var("TOURBILLON_E2E_SLOW_MS")
+            // the fast body. The slowdown is proportional (extra rounds
+            // of the same work): a fixed busy-wait made the percent
+            // effect depend on the sub-microsecond baseline, and the
+            // confirmation draws then disagreed on magnitude under load.
+            static SLOW_ROUNDS: LazyLock<u64> = LazyLock::new(|| {
+                std::env::var("TOURBILLON_E2E_SLOW_ROUNDS")
                     .ok()
                     .and_then(|raw| raw.parse().ok())
-                    .unwrap_or(0)
+                    .unwrap_or(1)
+                    .max(1)
             });
-            black_box((0..2048u64).map(|i| i * 3 / 2).sum::<u64>());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(*SLOW_MS);
-            while std::time::Instant::now() < deadline {}
+            for _ in 0..*SLOW_ROUNDS {
+                black_box((0..2048u64).map(|i| i * 3 / 2).sum::<u64>());
+            }
         }))
         .bench(tourbillon::bench_fn("lazy_bench", || {
             // First-call one-time init above the 1 ms test slice (a
@@ -140,8 +147,8 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             // round must absorb it, or the run collapses to one
             // iteration per sample (the only warm-up it ever gets).
             static INIT: LazyLock<()> = LazyLock::new(|| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
-                while std::time::Instant::now() < deadline {}
+                let deadline = Instant::now() + Duration::from_millis(3);
+                while Instant::now() < deadline {}
             });
             LazyLock::force(&INIT);
             black_box(0u64);
@@ -234,10 +241,11 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             },
         ))
         // Verdict-direction pair: identical work, but the candidate arm
-        // slows by TOURBILLON_E2E_SLOW_MS when the variable is set in
-        // this process. Default: unchanged; with the knob: regressed and
-        // the run exits 1. Pair arms run in the parent process, so
-        // --worker-env (candidate worker only) never disturbs it.
+        // repeats its rounds TOURBILLON_E2E_SLOW_ROUNDS times when the
+        // variable is set in this process. Default: unchanged; with the
+        // knob: regressed and the run exits 1. Pair arms run in the
+        // parent process, so --worker-env (candidate worker only) never
+        // disturbs it.
         .ab_pair(tourbillon::ab_pair(
             "ab/env",
             || {
@@ -246,17 +254,17 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     .collect::<Vec<u64>>()
             },
             |data: &Vec<u64>| {
-                static SLOW_MS: LazyLock<u64> = LazyLock::new(|| {
-                    std::env::var("TOURBILLON_E2E_SLOW_MS")
+                // Same proportional knob as `env_bench`: rounds of real
+                // work keep the percent effect stable across draws.
+                static SLOW_ROUNDS: LazyLock<u64> = LazyLock::new(|| {
+                    std::env::var("TOURBILLON_E2E_SLOW_ROUNDS")
                         .ok()
                         .and_then(|raw| raw.parse().ok())
-                        .unwrap_or(0)
+                        .unwrap_or(1)
+                        .max(1)
                 });
-                black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
-                if *SLOW_MS > 0 {
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(*SLOW_MS);
-                    while std::time::Instant::now() < deadline {}
+                for _ in 0..*SLOW_ROUNDS {
+                    black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
                 }
             },
             |data: &Vec<u64>| {
@@ -294,12 +302,64 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `cargo test` runs the binary with no arguments: run the tests.
+    // Arguments cargo's libtest integration passes through (`cargo test
+    // -- --nocapture`) also reach the test runner, never the bench CLI.
     // Anything else dispatches into the harness, so child subprocesses
     // exercise the real entry, including the worker argv.
-    if args.is_empty() {
+    if args.is_empty() || only_libtest_args(&args) {
         std::process::exit(run_tests());
     }
     tourbillon::main_with(e2e_registry());
+}
+
+/// Whether every argument is one cargo's libtest integration passes to
+/// the test binary — a flag from its option set, or the separated value
+/// of one of its valued options. A harness=false target receives them
+/// verbatim (`cargo test --test e2e -- --nocapture`), and forwarding
+/// them to the bench CLI would turn every such invocation into a usage
+/// error (exit 2) with no tests run.
+fn only_libtest_args(args: &[String]) -> bool {
+    /// Flag-form libtest options.
+    const FLAGS: &[&str] = &[
+        "--nocapture",
+        "--show-output",
+        "--exact",
+        "--quiet",
+        "--ignored",
+        "--include-ignored",
+        "--list",
+        "--report-time",
+        "--ensure-time",
+        "-q",
+        "-Z",
+        "unstable-options",
+    ];
+    /// Options that may carry their value as a separate argument.
+    const VALUED: &[&str] = &[
+        "--test-threads",
+        "--logfile",
+        "--skip",
+        "--format",
+        "--color",
+    ];
+    let is_flag = |arg: &str| {
+        FLAGS.contains(&arg)
+            || VALUED
+                .iter()
+                .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
+    };
+    let mut expects_value = false;
+    for arg in args {
+        if expects_value {
+            expects_value = false;
+            continue;
+        }
+        if !is_flag(arg) {
+            return false;
+        }
+        expects_value = VALUED.iter().any(|flag| arg == *flag);
+    }
+    true
 }
 
 /// Hand-rolled heapsort: the baseline arm of the in-place-mutating pair.
@@ -394,8 +454,9 @@ impl TempWorkspace {
             // Piped stdout would fall back to the 80-column default; a
             // wide fixed width keeps ids untruncated for assertions.
             .env("COLUMNS", "200")
-            .output()
-            .expect("spawn child run")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run_with_deadline(command, CHILD_TIMEOUT)
     }
 
     /// All `runs/<fingerprint>` directories under the redirected cache.
@@ -429,6 +490,57 @@ impl Drop for TempWorkspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Wall-clock budget for one child run: generous against machine load,
+/// small against a hang (a worker deadlock or a runaway bench body must
+/// fail the suite, never stall it indefinitely).
+const CHILD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Run `command` to completion under a wall-clock deadline. The output
+/// pipes drain on reader threads, so a chatty child cannot fill the pipe
+/// buffer and block itself; past the deadline the child is killed and the
+/// run fails with a message instead of hanging the suite.
+fn run_with_deadline(mut command: Command, deadline: Duration) -> Output {
+    let mut child = command.spawn().expect("spawn child run");
+    let stdout = spawn_pipe_reader(child.stdout.take().expect("piped stdout"));
+    let stderr = spawn_pipe_reader(child.stderr.take().expect("piped stderr"));
+    let started = Instant::now();
+    let status;
+    loop {
+        match child.try_wait().expect("wait for child run") {
+            Some(exit) => {
+                status = exit;
+                break;
+            },
+            None if started.elapsed() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "child run exceeded the {}s wall-clock deadline; killed (likely a hang)",
+                    deadline.as_secs()
+                );
+            },
+            None => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let stdout = stdout.join().expect("stdout reader");
+    let stderr = stderr.join().expect("stderr reader");
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+/// Reader thread for one piped child stream: collects it to the end
+/// while the parent polls the exit status.
+fn spawn_pipe_reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        pipe.read_to_end(&mut buf).expect("read child output");
+        buf
+    })
 }
 
 fn stdout(output: &Output) -> String {
@@ -468,10 +580,18 @@ fn run_tests() -> i32 {
     std::panic::set_hook(Box::new(|info| eprintln!("    {info}")));
     let tests: &[(&str, fn())] = &[
         ("list_lists_all_benches", list_lists_all_benches),
+        (
+            "libtest_flags_reach_the_test_runner",
+            libtest_flags_reach_the_test_runner,
+        ),
         ("solo_run_reports_table", solo_run_reports_table),
         (
             "json_document_covers_all_results",
             json_document_covers_all_results,
+        ),
+        (
+            "json_document_archives_run_metadata_and_raw_samples",
+            json_document_archives_run_metadata_and_raw_samples,
         ),
         (
             "second_run_resumes_from_history",
@@ -557,6 +677,37 @@ fn run_tests() -> i32 {
     i32::from(failed != 0)
 }
 
+fn libtest_flags_reach_the_test_runner() {
+    // Pure classification: every libtest flag runs the tests, every
+    // bench CLI argument reaches the harness.
+    for arg in [
+        "--nocapture",
+        "--show-output",
+        "--exact",
+        "--quiet",
+        "--ignored",
+        "--test-threads=4",
+        "--skip=some_filter",
+        "-Z",
+        "unstable-options",
+    ] {
+        assert!(only_libtest_args(&[arg.to_owned()]), "{arg}");
+    }
+    assert!(only_libtest_args(&[
+        "--nocapture".to_owned(),
+        "--test-threads".to_owned(),
+        "2".to_owned(),
+        "--skip".to_owned(),
+        "some_filter".to_owned(),
+    ]));
+    assert!(!only_libtest_args(&["--slice".to_owned()]));
+    assert!(!only_libtest_args(&["1ms".to_owned()]));
+    assert!(!only_libtest_args(&[
+        "--nocapture".to_owned(),
+        "takes_n".to_owned(),
+    ]));
+}
+
 fn list_lists_all_benches() {
     let ws = TempWorkspace::new("list");
     let out = ws.run(&["--list"]);
@@ -623,6 +774,73 @@ fn json_document_covers_all_results() {
     for result in &results {
         assert_eq!(result["provenance"], "measured", "{result}");
         assert!(result["estimate"]["mean_ns"].as_f64().is_some(), "{result}");
+    }
+}
+
+/// The run document is the CI archive: run metadata mirrors `meta.json`
+/// (session window, harness version, host facts, argv, the full plan),
+/// results carry their raw sample arrays, and results list in the same
+/// group-then-id order the tables render.
+fn json_document_archives_run_metadata_and_raw_samples() {
+    let ws = TempWorkspace::new("json-meta");
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(doc["harness_version"], env!("CARGO_PKG_VERSION"), "{doc}");
+    assert_eq!(doc["host"]["os"], std::env::consts::OS, "{doc}");
+    assert_eq!(doc["host"]["arch"], std::env::consts::ARCH, "{doc}");
+    assert!(
+        doc["argv"]
+            .as_array()
+            .is_some_and(|argv| argv.iter().any(|arg| arg == "--json")),
+        "{doc}"
+    );
+    // `bench_ids` records the binary's full plan (registration order,
+    // independent of any filter): same id set as the plan.
+    let mut bench_ids: Vec<&str> = doc["bench_ids"]
+        .as_array()
+        .expect("bench_ids")
+        .iter()
+        .map(|id| id.as_str().expect("string id"))
+        .collect();
+    let mut expected: Vec<&str> = ALL_IDS.to_vec();
+    bench_ids.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(bench_ids, expected, "bench_ids record the full plan");
+    assert!(
+        doc["config_hash"].as_str().map(str::len) == Some(32),
+        "config hash is 32 hex digits: {doc}"
+    );
+    let session_start = doc["session_start"].as_u64().expect("session_start");
+    let session_end = doc["session_end"].as_u64().expect("session_end");
+    assert!(session_end >= session_start, "{doc}");
+    for result in results_of(&doc) {
+        let count = result["samples"]["count"].as_u64().expect("count");
+        assert_eq!(
+            result["samples"]["ns"]
+                .as_array()
+                .expect("raw samples")
+                .len() as u64,
+            count,
+            "{result}"
+        );
+    }
+    // Results list in table order: group path, then id.
+    let ids: Vec<&str> = results_of(&doc)
+        .iter()
+        .map(|result| result["id"].as_str().expect("id"))
+        .collect();
+    let mut expected: Vec<&str> = ALL_IDS.to_vec();
+    expected.sort_by_key(|id| (group_of(id).to_vec(), id.to_string()));
+    assert_eq!(ids, expected, "{doc}");
+}
+
+/// Group path of an e2e bench id as the plan records it: `grp/inner`
+/// sits in the `grp` group, every other id at the top level.
+fn group_of(id: &str) -> &[&str] {
+    match id {
+        "grp/inner" => &["grp"],
+        _ => &[],
     }
 }
 
@@ -742,10 +960,39 @@ fn compare_latest_replays_interleave() {
             "{value}"
         );
     }
-    // The table renders the delta column against the CLI label.
+    // The resolved baseline fingerprint and the user-facing spec travel
+    // as two JSON fields, and the table header names both.
+    assert_eq!(doc["compare_baseline_label"], "latest", "{doc}");
+    assert!(doc.get("removed").is_none(), "no baseline-only ids: {doc}");
+    assert!(
+        doc["config_hash"].as_str().map(str::len) == Some(32),
+        "{doc}"
+    );
+    for result in &results_of(&doc) {
+        let comparison = &result["comparison"];
+        let pairs = comparison["pairs"].as_u64().expect("pairs");
+        assert_eq!(
+            comparison["a_samples"]
+                .as_array()
+                .expect("raw candidate samples")
+                .len() as u64,
+            pairs,
+            "{result}"
+        );
+        assert_eq!(
+            comparison["b_samples"]
+                .as_array()
+                .expect("raw baseline samples")
+                .len() as u64,
+            pairs,
+            "{result}"
+        );
+    }
+    // The table renders the delta column against the CLI label plus a
+    // fingerprint prefix, so an archived row maps to the baseline run.
     let out = ws.run(&["--compare", "latest"]);
     let text = stdout(&out);
-    assert!(text.contains("Δ vs latest"), "{text}");
+    assert!(text.contains("Δ vs latest ("), "{text}");
     assert!(text.contains("unchanged"), "{text}");
 }
 
@@ -791,7 +1038,7 @@ fn regressed_verdict_exits_one() {
         "--compare",
         "latest",
         "--worker-env",
-        "TOURBILLON_E2E_SLOW_MS=5",
+        "TOURBILLON_E2E_SLOW_ROUNDS=40",
         "--json",
         "-",
     ]);
@@ -905,11 +1152,18 @@ fn removed_baseline_rows_list_ghost_benches() {
         serde_json::to_string_pretty(&meta).expect("serialize meta"),
     )
     .expect("write meta.json");
-    let out = ws.run(&["--compare", "latest"]);
+    // One run covers both surfaces: the table shows the removed row, and
+    // the run document lists the baseline-only ids in `removed`. A second
+    // compare run would overwrite meta.json's plan with the clean plan
+    // and lose the ghost.
+    let out = ws.run(&["--compare", "latest", "--json", "run.json"]);
     assert_success(&out);
     let text = stdout(&out);
     assert!(text.contains("ghost/bench"), "{text}");
     assert!(text.contains("removed"), "{text}");
+    let bytes = std::fs::read(ws.0.join("run.json")).expect("json file written");
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("run document parses");
+    assert_eq!(doc["removed"], serde_json::json!(["ghost/bench"]), "{doc}");
 }
 
 fn compare_rejects_plan_disagreement_in_worker_handshake() {
@@ -1056,7 +1310,7 @@ fn ab_pair_regression_exits_one() {
     // The knob slows only the `ab/env` pair's candidate arm (pairs run
     // in the parent process), so the pair regresses while the rest of
     // the run stays clean.
-    let out = ws.run_env(&["--json", "-"], &[("TOURBILLON_E2E_SLOW_MS", "5")]);
+    let out = ws.run_env(&["--json", "-"], &[("TOURBILLON_E2E_SLOW_ROUNDS", "40")]);
     assert_eq!(
         out.status.code(),
         Some(1),

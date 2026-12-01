@@ -11,11 +11,10 @@
 //! two-space gap (`  `). Group headings span the row without empty pipe
 //! cells. Every box-drawing glyph comes from the single U+2500 light
 //! group so monospaced fonts align consistently. Columns size to their
-//! content; under width pressure droppable columns ([`Squeeze::Drop`])
-//! are removed rightmost first, and only then does column 0 truncate
-//! with `…`.
-
-use unicode_width::UnicodeWidthChar;
+//! content; under width pressure droppable columns (`Drop`) are removed
+//! rightmost first, and only then does column 0 truncate with `…`,
+//! clamped to the remaining budget so the rendered width never exceeds
+//! the terminal.
 
 use super::format::visible_width;
 
@@ -153,7 +152,12 @@ impl Cell {
     }
 
     fn visible_width(&self) -> usize {
-        self.spans.iter().map(|s| visible_width(&s.text)).sum()
+        // Measure the concatenated text: unicode-width's str-level width
+        // merges zero-width-joined sequences (ZWJ emoji) that a per-char
+        // sum would overcount, and every width decision in the table
+        // (sizing, padding, truncation) must share this measure.
+        let text: String = self.spans.iter().map(|s| s.text.as_str()).collect();
+        visible_width(&text)
     }
 
     fn is_empty(&self) -> bool {
@@ -162,6 +166,9 @@ impl Cell {
 
     /// Truncate spans in order to at most `max_w` display columns,
     /// appending `…` on a cut without splitting wide CJK glyphs.
+    /// Candidate prefixes are measured with [`visible_width`] so a
+    /// zero-width-joined sequence stays one unit of accounting, matching
+    /// how the column was sized.
     fn truncate(&self, max_w: usize) -> Self {
         if self.visible_width() <= max_w {
             return self.clone();
@@ -174,19 +181,19 @@ impl Cell {
         }
         let budget = max_w - 1;
         let mut out = Vec::new();
-        let mut used = 0;
+        let mut accepted = String::new();
         for span in &self.spans {
-            if used >= budget {
+            if visible_width(&accepted) >= budget {
                 break;
             }
             let mut text = String::new();
             for ch in span.text.chars() {
-                let cw = ch.width().unwrap_or(0);
-                if used + cw > budget {
+                accepted.push(ch);
+                if visible_width(&accepted) > budget {
+                    accepted.pop();
                     break;
                 }
                 text.push(ch);
-                used += cw;
             }
             if !text.is_empty() {
                 out.push(Span {
@@ -265,9 +272,11 @@ impl Table {
 
     /// Render sized to content. Under width pressure, `Squeeze::Drop`
     /// columns are removed whole, rightmost first, while even the full id
-    /// column cannot fit; only then does column 0 truncate with `…`. On
-    /// very narrow terminals column 0 keeps an 8-column floor rather than
-    /// mangling the fixed stat columns.
+    /// column cannot fit; only then does column 0 truncate with `…`,
+    /// clamped to the remaining budget even below 8 columns so a
+    /// rendered table never exceeds the terminal width. At extreme
+    /// narrowness the id column collapses entirely before a fixed stat
+    /// column ever truncates mid-number.
     pub(super) fn render(&self, term_width: usize, color: bool) -> String {
         let mut widths: Vec<usize> = self
             .columns
@@ -297,9 +306,8 @@ impl Table {
         let overhead: usize = (1..end).map(sep_w).sum();
         let fixed: usize = widths[1..end].iter().sum();
         let avail = term_width.saturating_sub(overhead + fixed);
-        widths[0] = widths[0].min(avail.max(8));
+        widths[0] = widths[0].min(avail);
         widths.truncate(end);
-        let total = overhead + widths.iter().sum::<usize>();
 
         let columns = &self.columns[..end];
         let header_cells: Vec<Cell> = columns
@@ -320,8 +328,12 @@ impl Table {
             out.push('\n');
             match row {
                 Row::Group(title) => {
-                    let heading = Cell::styled(title, Align::Left, Style::Bold).truncate(total);
-                    out.push_str(&heading.render(total, color, true));
+                    // Group titles span the full terminal, independent of
+                    // the table's content width: a wide terminal must not
+                    // clip a long group path that fits the screen.
+                    let heading =
+                        Cell::styled(title, Align::Left, Style::Bold).truncate(term_width);
+                    out.push_str(&heading.render(term_width, color, true));
                 },
                 Row::Data(cells) => {
                     let mut cells = cells[..end].to_vec();
@@ -574,6 +586,72 @@ sorting
             })
             .0;
         assert_eq!(stripped, t.render(60, false));
+    }
+
+    #[test]
+    fn group_titles_truncate_to_the_terminal_width() {
+        // A group heading spans the terminal, not the table's content
+        // width: on a narrow terminal it clips to the screen; on a wide
+        // terminal a long path survives in full.
+        let mut t = Table::new(vec![
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
+        ]);
+        t.group("a/very/long/group/path/that/exceeds/the/terminal");
+        t.push(vec![
+            Cell::new("quick", Align::Left),
+            Cell::new("890 ns", Align::Right),
+        ]);
+        let out = t.render(30, false);
+        for line in out.lines() {
+            assert!(
+                visible_width(line) <= 30,
+                "line exceeds terminal width ({}): {line:?}",
+                visible_width(line)
+            );
+        }
+        assert!(
+            out.contains("a/very/long/group/path/that/e…"),
+            "heading must clip to the terminal: {out}"
+        );
+        let out = t.render(60, false);
+        assert!(
+            out.contains("a/very/long/group/path/that/exceeds/the/terminal"),
+            "wide terminal must keep the full heading: {out}"
+        );
+    }
+
+    #[test]
+    fn zwj_sequences_measure_and_truncate_as_one_unit() {
+        // unicode-width's str-level width merges a ZWJ emoji sequence
+        // into 2 columns; sizing, truncation, and padding must share that
+        // measure, so the sequence fits a column sized for it and cuts on
+        // the same boundary it was measured with.
+        let mut t = Table::new(vec![
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time", Align::Right, Sep::Rule, Squeeze::Keep),
+        ]);
+        t.push(vec![
+            Cell::new(
+                "\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} bench",
+                Align::Left,
+            ),
+            Cell::new("1 µs", Align::Right),
+        ]);
+        let out = t.render(20, false);
+        assert!(
+            out.contains("\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} bench"),
+            "2-wide sequence must fit the measured column: {out}"
+        );
+        let out = t.render(14, false);
+        assert!(out.contains('…'), "id must truncate: {out}");
+        for line in out.lines() {
+            assert!(
+                visible_width(line) <= 14,
+                "line exceeds terminal width ({}): {line:?}",
+                visible_width(line)
+            );
+        }
     }
 
     #[test]
