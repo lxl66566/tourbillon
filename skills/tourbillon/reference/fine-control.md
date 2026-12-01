@@ -1,0 +1,59 @@
+# tourbillon measurement machinery
+
+Fine control over how numbers are produced and how verdicts are settled: the sampling pipeline, run-start calibration, precision guidance, the noise threshold, confirmation draws, and layout sampling. The parent [SKILL.md](../SKILL.md) is the quick reference. Companion documents: [usage.md](usage.md) for the CLI, [writing-benches.md](writing-benches.md) for the API, [output.md](output.md) for reading results.
+
+## The measurement pipeline
+
+Each bench goes through:
+
+1. **Probe.** A doubling search finds an iteration count whose batch takes about `--slice` (default 5 ms, floor 100 µs). The probe's first round is a priming call whose timing is discarded, so a one-time init in the first body call (a `LazyLock` corpus read) cannot collapse the search to `iters = 1`; genuinely slow functions still settle there. The probe rounds double as the only warm-up.
+2. **Sampling.** Batches of 4 samples, each timing `iters` executions. Per-iteration values feed a Welford accumulator.
+3. **Stopping.** After each batch: stop when the CI half-width drops below `--precision` of the mean; stop and report `imprecise` when `--max-time` (default 10 s) or 100k samples is hit; report `too_fast` when all samples sit within one measured timer tick.
+
+The CI is a t-interval at `--confidence` (default 95%) over Tukey-trimmed samples (1.5×IQR fences). Raw untrimmed samples are always persisted; the estimate records how many were trimmed.
+
+On Unix, each bench's sampling is wrapped in a `getrusage` pair (two syscalls per bench): the kernel-mode fraction of the sampled wall time is reported as `kernel_share_pct`, and a share at or above 5% annotates the row `kernel N%` — the wall clock then counted page faults and syscalls, not the body. Solo runs and in-process A/B pairs measure it; `--compare` replay rows do not (the bodies run in worker processes whose rusage the parent cannot see). Non-Unix reports no share.
+
+## Run-start calibration
+
+The clock's real granularity is measured once per run (~1 ms, minimum positive delta between successive `Instant` reads) and recorded as `timer_resolution_ns` in the JSON run document's `config` object. It feeds the probe's timing clamp (`max(2 × resolution, 1 µs)`), the Tukey IQR floor, and the `too_fast` detection, and — only when `--slice` was left at its default — raises the slice target to `resolution × 1000` so one sample spans a thousand ticks on a coarse (VM) clock. An explicit `--slice` always stands as parsed. The resolution is machine state, not a knob: it never enters `config_hash`, so re-measuring the same machine's clock keeps cached results valid.
+
+The same run-start pass runs an environment census on Linux: a non-`performance` cpufreq governor, an active scaling range (`scaling_min_freq != scaling_max_freq`), or enabled turbo (`intel_pstate/no_turbo == 0`) each emit a warning to stderr, once per run, persisted in `meta.json` and the run document's `environment_warnings` array. Missing sysfs paths (VMs without cpufreq, non-Intel machines) are skipped silently; other platforms are a no-op.
+
+## Measurement knobs
+
+- `--slice <dur>` — probe target per batch (default 5 ms, min 100 µs).
+- `--precision <pct>` — stop when the CI half-width drops below this % of the mean (default 2).
+- `--confidence <pct>` — CI level (default 95).
+- `--noise-threshold <pct>` — practical-significance band for verdicts (default 1).
+- `--max-time <dur>` — hard wall-time cap per bench (default 10 s).
+
+Durations accept `s`, `ms`, `us`/`µs`, `ns`, `m`, or a plain number (seconds): `1.5s`, `100us`, `2m`. Percentages accept `2` or `2%`. Degenerate values (NaN, inf, zero, ≥100%, unknown units) are rejected with a usage error, exit 2.
+
+All five are hashed into the cache key (see [usage.md](usage.md)): changing any of them re-measures. `--layout-copies` and `--confirm-draws`, below, are analysis-only knobs — they settle verdicts without invalidating cached solo results.
+
+## Precision guidance
+
+Sampling time scales quadratically with precision — halving the target costs roughly 4x the samples.
+
+- ±2% is for everyday development data. Do not treat it as publish-grade.
+- Pre-release and publish-grade benchmarking requires manually tightening precision: `cargo bench -- --precision 1` (or `0.5`), budgeting the quadratic time cost.
+- Detecting ≈1% changes is the compare flow's job, not solo's: `--compare latest` interleaves the cached baseline executable with the candidate, canceling machine drift, and reaches 1% in ~1 s per bench. The same property holds inside one binary for two different implementations via `ab_pair`.
+
+Coverage caveat: the stopping rules peek at the CI after every batch of 4, so the reported interval is conditional on the stopping rule. Batch granularity bounds the peeking but does not remove it — nanobench's simulation of the same problem reports 92.9% actual coverage for stopping on one growing sample, versus 96.0% for two-stage pilot+discard, at a nominal 95%. Publish-grade numbers therefore pair `--precision 1` with the comparison confirmation draw (a second, stopping-independent measurement); pilot-then-discard is a documented candidate, not shipped.
+
+## Noise threshold
+
+`--noise-threshold` (default 1%) is independent of sampling precision: it is the band inside which a difference counts as `unchanged`. Set it to `0` to make any CI-excluded-from-zero difference significant, at the cost of flagging noise.
+
+## Verdict confirmation draws
+
+An `improved`/`regressed` verdict (pair or `--compare`) is settled against one confirmation draw: the same interleaved measurement again in fresh worker processes. The placement of the two bodies in the address space is fixed for the life of a process and interleaving cannot cancel it, so a change verdict is kept only when the second draw reproduces both the verdict and its magnitude (`|pct1 - pct2| <= 0.5 * max(|pct1|, |pct2|)`); otherwise it is downgraded to `inconclusive`. A failed draw keeps the single-draw verdict under a stderr warning, marked `(confirm failed)` in the table; the JSON `confirmation` record carries the status (`confirmed` / `unconfirmed` / `failed` / `skipped`) and the second draw's numbers.
+
+The confirmation costs one more draw plus two worker spawns per layout copy and is skipped when the first draw's wall time plus the spawn floor exceeds a quarter of `--max-time`. `--confirm-draws K` (default 1, `0` disables, max 16) runs K draws instead of one: every draw must reproduce the verdict and its magnitude, a false verdict with per-draw survival probability `p` survives K draws with probability `p^K`, and the budget rule scales with the count — the sequence runs only when K times the projected draw cost fits the quarter-`--max-time` slice. When more than one draw ran, the JSON record lists every draw in its `draws` array; single-draw records keep their exact old shape.
+
+## Layout sampling: copies and environment pads
+
+A component fixed at link time (loop alignment, instruction-cache sets, predictor aliasing) reproduces in every fresh-process draw. In-process A/B pairs therefore duplicate each arm at K addresses by default: each arm body is compiled into K physically distinct code copies, pair `i` measures copy `i % K` of both arms, and the sweep shares the draw's `--max-time` cap (a duplicated draw stops with about K fewer pairs per copy). A change verdict must agree across the measured copies — same sign, magnitudes within the confirmation tolerance of the largest — or it is downgraded to `inconclusive (placement)`. Control the count with `--layout-copies <n>` (default 4, `0` disables, max 8) or per pair via `.layout_copies(K)` on the pair spec; the confirmation redraw composes by spawning one worker pair per copy. On the example suite this kills a fake regression: the `sum_styles` pair, whose two semantically identical arms read `+90%` at a single fixed address pair, reads `unchanged` at about `+0.1%` in every duplicated run.
+
+Spawned comparison workers carry a random-length environment pad (`__TOURBILLON_LAYOUT_PAD`, up to one page of filler), drawn once per measurement draw and equal for both workers of the draw: environment size shifts the initial stack and everything below it (Mytkowicz), so the pad samples the intra-page placement component that ASLR's page-granular shifts never touch, while the equal pad keeps the pair fair. The in-process first draw of an A/B pair keeps the parent's placement.

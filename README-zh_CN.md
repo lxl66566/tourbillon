@@ -2,23 +2,21 @@
 
 [English](./README.md) | 简体中文
 
-带二进制级持久化缓存和交替 A/B 对比的 Rust benchmark 工具。
+带持久化缓存和交替 A/B 对比的 Rust benchmark 工具。
 
-## 特性
+## 特色
 
+- **交替执行 A/B 对比。** 两种形态：`cargo bench -- --compare latest` 对比同一 bench 的两个构建；`tourbillon::ab_pair` 在同一进程内对比同一负载的两种实现。测量交替执行，抵消机器波动，用更少的执行次数达到目标精度。（思路借鉴自 [tango](https://github.com/bazhenov/tango)）
+- **减少布局偏差。** 代码在内存中的布局会影响执行时间（Memory Layout Lottery）。检测到性能变化时，tourbillon 自动在新进程中复测；进程内 A/B 则会把每段代码编译成多个不同地址的副本轮流测量。复现不出的结论降级为 `inconclusive`，不作为确定结果报告。
+- **自适应停止采样。** 先探测并确定每批的迭代次数，再按批采样，直到 95% 置信区间达到目标精度（默认 ±2%）。波动较大的测试持续采样至 `--max-time` 上限（默认 10 秒），仍不收敛则如实标注 `imprecise`。
 - **二进制指纹缓存，避免复测。** 测试结果按编译后的二进制文件 hash 和测量参数持久化保存。代码没改时，再跑 `cargo bench` 直接从缓存读取，不再重测。bench 中途打断也能断点续测；不需要手动管理 baseline。
-- **交替执行 A/B 对比。** bench 按对交替运行：既可用 `cargo bench -- --compare latest` 对比新旧两个 build，也可用 `tourbillon::ab_pair` 在同一进程内对比同一负载的两个实现。波动同时落到两边，相互抵消。（思路借鉴自 [tango](https://github.com/bazhenov/tango)）
-- **自适应停止采样。** 先用短探针确定每次批处理的迭代次数，再按批采样，直到 95% 置信区间达到目标精度（默认 ±2%）。波动较大的测试会持续采样至 `--max-time` 上限（默认 10 秒）；仍然不收敛会如实标为 `imprecise`。
 - **接入简单，输出克制。** 可用 `#[tourbillon::bench]` 注册测试，支持直接测源码里的 private 函数。输出只有终端表格或单个 JSON 文件，不生成 HTML、图表或 CSV。
 
 ## 快速开始
 
-在 `Cargo.toml` 中添加依赖，并关闭 bench 目标的默认测试框架：
+用 `cargo add tourbillon --dev` 添加依赖，并关闭 bench 目标的默认测试框架：
 
 ```toml
-[dev-dependencies]
-tourbillon = "0.2"
-
 [[bench]]
 name = "example"
 harness = false
@@ -131,9 +129,9 @@ fn main() {
 
 第一个闭包是 candidate，第二个是 baseline；报告会输出独立的 A/B 表格，带交替执行的比率和 verdict，pair 回归时同样以退出码 1 阻断 `cargo bench`。与 setup 形式同理，按输入是否可变来选：只读负载用 `ab_pair`，原地修改输入的负载用 `ab_pair_mut`。
 
-`improved`/`regressed` verdict（pair 或 `--compare` 产生的均可）会在新进程里再测一次来确认：两段代码在地址空间中的位置在进程存活期间固定不变，交替执行能抵消机器漂移，却抵消不了这个位置效应。只有第二次测量同时复现方向和幅度时才保留原 verdict；否则降级为 `inconclusive (unconfirmed)`，与采样时间上限导致的 `inconclusive (cap)` 在表格和 JSON 中都有区分：提高预算对上限有效，对未复现的测量无效。确认失败（进程启动、协议、worker 崩溃）时保留单次测量的 verdict，并输出一条 stderr 警告。这次确认的代价是多一次测量，外加每个 layout 副本两次进程创建；第一次测量耗时加上固定的启动开销超过 `--max-time` 的四分之一时跳过。两次测量的数值都会记录在 JSON 报告的 `confirmation` 字段里。`--confirm-draws K`（默认 1，`0` 关闭，最大 16）把一次确认抽成 K 次：单次存活概率为 `p` 的假 verdict 在 K 次下的存活率是 `p^K`，严格的门禁可以为此多付费；预算规则随次数同步放大，超过一次时 JSON 记录会列出每一次测量。新生成的比对 worker 还会携带一段随机长度的环境变量填充，同一轮测量的两个 worker 长度相同，保证公平：环境大小会移动初始栈及其下方所有数据，从而采样到按整页移动的 ASLR 触及不到的页内布局分量。
+`regressed` 或 `improved` 的 verdict 不会只凭一次测量下结论。两段代码在内存里的落点在进程启动时一次定死，每次运行都不一样，而落点带来的快慢差轻松就有几个百分点，偶尔大得多。所以 change verdict 会在新进程里再测一遍，第二次也测到方向相同、大小相近的变化才保留；两次对不上就降级为 `inconclusive (unconfirmed)`——那个变化只是落点运气，加大预算救不回来。重测没能跑起来（比如 worker 崩溃）时保留第一次的结论，标注 `(confirm failed)`；慢的 bench 跳过重测，保留单次结论。`--confirm-draws K`（默认 1，`0` 关闭）让更严格的门禁多测几遍。
 
-新进程只能重抽按整页移动的镜像基址，重抽不了两段代码在镜像内部的相对地址，所以链接期固定下来的布局分量（循环对齐、指令缓存组、分支预测器冲突）会在每一轮测量中原样复现。进程内 A/B pair 默认把每条臂复制到 K 个地址来采样这个分量（`--layout-copies`，默认 4，`0` 关闭，单个 pair 可用 `.layout_copies(K)` 覆盖）：每条臂的代码被编译成 K 份物理上不同的副本，第 `i` 对测量两条臂的第 `i % K` 份，change verdict 要求所有测到的副本方向一致、幅度在确认容差之内，否则降级为 `inconclusive (placement)`。扫描共享同一轮的 `--max-time` 上限，轻量 pair 几乎零成本；JSON 报告携带 `layout_copies`、各副本的 `copy_pcts` 及 `copy_pct_spread`，幅度超过容差时表格会显示副本区间。在示例套件上这消除了一次假回归：`sum_styles` 的两条语义相同的臂在单一固定地址对上读出 `+90%`，而开启复制后每次都读出约 `+0.1%` 的 `unchanged`。
+还有一部分落点效应在链接时就定死了，换多少个新进程都躲不开。进程内的 A/B pair 因此把每条臂编译成多个位于不同地址的副本（`--layout-copies`，默认 4，`0` 关闭，单个 pair 可用 `.layout_copies(K)` 覆盖），轮流测量。结果随副本翻转的 verdict 会降级为 `inconclusive (placement)`，副本之间对不上时表格会打印各副本的取值范围。示例套件里的 `sum_styles` 假回归就是这样退役的：两条语义相同的循环在单一固定地址对上读 +90%，开启副本后每次都是约 +0.1% 的 `unchanged`。
 
 ### 吞吐量输出
 
@@ -141,12 +139,12 @@ fn main() {
 
 四个单位，每个 bench 只能选一个（互斥）：
 
-| 选项 | 枚举 | 进制 |
-| --- | --- | --- |
-| `bytes` | `Throughput::Bytes` | IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`…） |
-| `bytes_decimal` | `Throughput::BytesDecimal` | SI 1000（`B/s`、`KB/s`、`MB/s`、`GB/s`…） |
-| `bits` | `Throughput::Bits` | SI 1000（`b/s`、`Kb/s`、`Mb/s`、`Gb/s`…） |
-| `elements` | `Throughput::Elements` | SI 1000（`elem/s`、`Kelem/s`、`Melem/s`…） |
+| 选项            | 枚举                       | 进制                                          |
+| --------------- | -------------------------- | --------------------------------------------- |
+| `bytes`         | `Throughput::Bytes`        | IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`…） |
+| `bytes_decimal` | `Throughput::BytesDecimal` | SI 1000（`B/s`、`KB/s`、`MB/s`、`GB/s`…）     |
+| `bits`          | `Throughput::Bits`         | SI 1000（`b/s`、`Kb/s`、`Mb/s`、`Gb/s`…）     |
+| `elements`      | `Throughput::Elements`     | SI 1000（`elem/s`、`Kelem/s`、`Melem/s`…）    |
 
 `bytes` 采用内存容量惯用的 IEC 记法（`bytes = 1024` 显示为 `1 KiB/s`）；磁盘与网络速率应使用 `bytes_decimal` 或 `bits`。
 
@@ -173,7 +171,7 @@ let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
     .throughput(tourbillon::Throughput::Elements(65_536));
 ```
 
-速率继承时间估计的不确定度：均值的 CI 单调映射为速率 CI，写入 JSON `throughput` 对象的 `per_sec_lo`/`per_sec_hi`；在表格里，只有当区间宽度有信息量时才显示括号（如 `625 MiB/s [618.8..631.3]`），较窄时只显示点值，`too_fast` 条目显示破折号。
+速率同样带着时间估计的误差：区间较宽时表格里显示成括号（如 `625 MiB/s [618.8..631.3]`），JSON 里是 `per_sec_lo`/`per_sec_hi`；区间很窄时只显示点值，`too_fast` 条目显示破折号。
 
 克隆共享输入的条目（`bench_with_setup_mut`、`ab_pair_mut` 两个实现）的速率包含克隆开销：克隆按设计在计时循环内执行，报告的是工作加克隆的速率。`clone N%` 注记和 `clone_share_pct` JSON 字段会给出占比，无需 profiler 就能看出被克隆主导的速率。
 
@@ -198,7 +196,7 @@ fn internal_helper() {
 
 运行 `cargo bench --features bench`。
 
-## 常用工作流
+## 常用命令
 
 ```sh
 # 代码未改动：所有测试直接从缓存读取
@@ -236,21 +234,17 @@ cargo bench -- --compare latest --json report.json --quiet
 - divan：宏注册手感与 tourbillon 相似，但没有历史数据持久化、JSON 输出和内置 A/B 对比功能。
 - tango：开创了 Rust 下交替回放二进制做 A/B 对比的做法，tourbillon 的 `--compare` 正是借鉴于此。不同的是，tourbillon 还会按二进制指纹自动缓存单次结果和历史可执行文件，改完代码直接 `--compare latest` 即可，不用手工管理旧二进制。
 
-## 测量诚实性
-
-- 每次运行开始时会测量时钟的真实粒度（约 1 ms 开销），并记入 JSON 运行文档的 `timer_resolution_ns` 字段。测量结果用于探测阶段的计时下限、离群值裁剪的下限和 `too_fast` 判定；在时钟较粗的机器（虚拟机常见）上会自动抬高默认 `--slice`，让单个样本跨越上千个时钟刻度。用户显式传入的 `--slice` 始终原样生效。
-- 在 Linux 上，每次运行开始会读取 sysfs，当 CPU 频率管理会干扰计时报出警告：非 `performance` 的 cpufreq governor、生效中的频率范围、或开启的 turbo。警告输出到 stderr，并随 `meta.json` 和 JSON 运行文档的 `environment_warnings` 字段持久化。缺失的 sysfs 路径（虚拟机、非 Intel 机器）静默跳过；其他平台为空操作。
-- 在 Unix 上，每个测试前后各做一次 `getrusage` 调用（共两次），测量采样墙上时间中内核态所占的比例。达到或超过 5% 时，表格行会标注 `kernel N%`，精确比例写入 JSON 文档的 `kernel_share_pct` 字段并随结果缓存：被缺页和系统调用占据的墙上时间测的不是函数体本身。非 Unix 平台不提供该比例。
-- 每个结果的 JSON estimate 除了均值与 CI，还携带样本极值：原始 `min_ns`/`max_ns`（最小值是受污染最少的单个墙上时钟读数）与 Tukey 围栏内的 `fenced_lo_ns`/`fenced_hi_ns`（pytest-benchmark 的 `ld15iqr`/`hd15iqr`：离群值围栏内最低/最高的样本）。表格只保留 time/CI，极值仅在 JSON 中输出。
-
 ## 注意事项与限制
 
 - 计时约定：函数体内的所有操作都会被计时。请用 `std::hint::black_box` 包住输入和输出，并保证测试逻辑是确定性的，否则 A/B 配对对比不成立。
 - 精度与对比：默认的 `--precision 2`（±2%）适合日常开发，跑得快。需要更稳的单次数据时可传 `--precision 1` 或 `0.5`。想检测 1% 级别的细微差异，直接用 `--compare` 比一味调高单次精度靠谱得多。
-- 顺序停止下的 CI 覆盖率：采样在 CI 一旦足够窄时立即停止（每批 4 个样本检查一次），因此报告的区间以停止规则为条件。批粒度限制了偷看效应但无法消除（nanobench 对同类问题的模拟：单样本顺序停止在名义 95% 下实际覆盖 92.9%，两阶段先导加丢弃覆盖 96.0%）。发布级数据请用 `--precision 1`，对比结论依赖确认抽样；先导加丢弃模式已记录为备选方案，暂未实现。
+- 顺序停止下的 CI 覆盖率：采样一看到 CI 够窄就停，报告的区间因此略微偏乐观。按批检查限制了这种偏差；发布级数据请用 `--precision 1`，对比结论靠确认重测兜底。
 - 本地缓存范围：历史记录保存在本机用户缓存目录，按工作区路径和二进制指纹索引。不支持跨机器对比，升级 `tourbillon` 也会使旧缓存失效。默认保留最近 8 个可执行文件；旧二进制一旦被清理，`--compare` 会回退为读取历史采样数据，并标记为低置信度。
 
 ## 文档
 
-- 完整 CLI 参数、统计细节与使用技巧：[skills/tourbillon/reference/usage.md](skills/tourbillon/reference/usage.md)
+- CLI 用法、完整参数与技巧：[skills/tourbillon/reference/usage.md](skills/tourbillon/reference/usage.md)
+- 编写基准与 A/B 对比：[skills/tourbillon/reference/writing-benches.md](skills/tourbillon/reference/writing-benches.md)
+- 解读输出（表格、判定与 JSON）：[skills/tourbillon/reference/output.md](skills/tourbillon/reference/output.md)
+- 测量机制与精度调优：[skills/tourbillon/reference/fine-control.md](skills/tourbillon/reference/fine-control.md)
 - 示例：[tourbillon/benches/example.rs](tourbillon/benches/example.rs)

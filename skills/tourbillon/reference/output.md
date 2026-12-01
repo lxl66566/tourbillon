@@ -1,0 +1,91 @@
+# Reading tourbillon output
+
+How results render for humans and machines: the table, its notes and verdicts, the JSON document schema, and exit codes. The parent [SKILL.md](../SKILL.md) is the quick reference. Companion documents: [usage.md](usage.md) for the CLI, [writing-benches.md](writing-benches.md) for the API, [fine-control.md](fine-control.md) for measurement machinery.
+
+## Human table
+
+The solo table (suppressed by `--quiet`, or by `--json -`):
+
+```
+benchmark      │ time/iter  95% CI         │ samples
+───────────────┼───────────────────────────┼────────
+takes_n/10_000 │  1.416 µs  [1.408..1.425] │       4
+sort
+└─ insertion   │    611 ns  [610..612]     │       4
+```
+
+Compare runs insert `Δ vs <fp>` and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (declaration syntax: [writing-benches.md](writing-benches.md)). The throughput cell prints the point rate, or a CI bracket when the rate's relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); `too_fast` entries print a dash, and entries without a declaration leave the column empty.
+
+### Note column
+
+The note column appears only when at least one bench has one, and carries:
+
+- `imprecise` — the `--max-time` or sample cap was hit before the precision target.
+- `too fast` — all samples sit within one measured timer tick.
+- `cached` — loaded from the fingerprint history instead of measured.
+- `†cross-session` — loaded-fallback comparison; a footer explains the low-confidence caveat.
+- `clone N%` — the shared-input clone's share of the per-iteration estimate (cloning shared-input entries only), at or above 5%; a significant share styles yellow.
+- `kernel N%` — kernel-mode share of the sampled wall time (Unix), at or above 5%.
+
+### A/B pair section
+
+The human report appends a second table section after the solo or comparison table:
+
+```
+sort/n20000/baseline  │  1.166 ms  [1.163..1.169] │       4 │ cached
+sort/n20000/candidate │  172.2 µs  [170.5..174.0] │       4 │ cached
+
+A/B pairs — interleaved candidate vs baseline
+benchmark   │ time/iter  95% CI         │ Δ vs baseline    │ verdict  │ pairs
+────────────┼───────────────────────────┼──────────────────┼──────────┼──────
+sort/n20000 │  174.1 µs  [170.0..178.1] │ -85.13% [±0.60%] │ improved │     4
+```
+
+`time/iter` is the candidate arm's interleaved mean; `Δ vs baseline` is the drift-free ratio. Each verdict annotation and the A/B copy range print one dim explanation line under the table when they appear, so the shorthand is never left unexplained.
+
+### Colors
+
+Green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color never` disables, `auto` follows the terminal.
+
+### Narrow terminals
+
+The table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80 column compare table with notes, the note column drops instead of the id column collapsing.
+
+## Verdicts
+
+- `improved` / `regressed`: CI outside the noise band in that direction.
+- `unchanged`: CI inside the noise band.
+- `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation, or a duplicated pair's per-copy effects disagreed. The stop reason separates the three in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)` vs `inconclusive (placement)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed` | `placement`): a larger budget helps the cap, never a layout reason.
+
+The confirmation machinery behind `unconfirmed` and `placement` is covered in [fine-control.md](fine-control.md).
+
+## JSON document
+
+Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries:
+
+- Run metadata: fingerprint, `config` (including the measured `timer_resolution_ns`), baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management.
+- Per-bench results with raw samples and provenance (`measured`/`cached`), each estimate's spread fields (`median_ns`, `mad_ns`, the raw extremes `min_ns`/`max_ns`, the Tukey-fenced extremes `fenced_lo_ns`/`fenced_hi_ns` — pytest-benchmark's `ld15iqr`/`hd15iqr`; the table keeps only time/CI, the extremes are JSON-only).
+- An optional `throughput` object per result: `unit` (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, and the rate CI `per_sec_lo`/`per_sec_hi`.
+- An optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries).
+- An optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%).
+- Full comparison records, including the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw.
+- An `ab` array for A/B pair records (absent when the run has no pairs):
+
+```json
+{"ab": [{"id": "sort/n20000", "candidate": "sort/n20000/candidate", "baseline": "sort/n20000/baseline",
+          "cand_iters": 29, "base_iters": 4, "cand_mean_ns": 173389.2, "cand_ci": [170743.6, 176034.9],
+          "diff_mean_ns": -989236.5, "pct": -85.09, "ci": [-995100.0, -983300.0],
+          "confidence_level": 0.95, "verdict": "improved", "pairs": 4,
+          "layout_copies": 4, "copy_pcts": [-85.2, -85.0, -85.1, -85.3], "copy_pct_spread": 0.3,
+          "cand_samples": [5052296, 5049301, 4956062, 5055492], "base_samples": [4653155, 4668303, 4646302, 4634059]}]}
+```
+
+`cand_iters`/`base_iters` show the independent per-arm iteration counts of asymmetric arms. Duplicated pairs carry `layout_copies`, `copy_pcts` (one percent effect per measured copy), and `copy_pct_spread`; the three fields are absent when the pair runs unduplicated, and the table appends the copy range to the delta cell when the spread exceeds the magnitude tolerance.
+
+Field names are stable per schema version, so scripts can key on them.
+
+## Exit codes
+
+- 0: normal run (unchanged verdicts included).
+- 1: any `regressed` verdict — union of `--compare` verdicts and A/B pair regressions — so both flows work as CI gates.
+- 2: usage or IO error.

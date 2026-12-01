@@ -402,6 +402,98 @@ impl CompareRow {
 /// one-sided benches. Loaded cross-session comparisons carry a
 /// `†cross-session` note and a footer explaining the low-confidence caveat.
 /// `Auto` colors resolve against stdout.
+/// Verdict-cell annotations that need a plain-language footnote under the
+/// table (same shape as the cross-session footer): the parenthetical stop
+/// reasons, the unreproduced marker, and the copy-spread range are
+/// insider shorthand without one explanation line each. Returns
+/// `(annotation, explanation)` pairs, at most one per kind, in a stable
+/// order; `has_copy_spread` covers the A/B copy range, which lives in
+/// the delta cell instead of the verdict cell.
+fn verdict_footnotes<'a>(
+    rows: impl Iterator<
+        Item = (
+            Verdict,
+            Option<InconclusiveReason>,
+            Option<&'a Confirmation>,
+        ),
+    >,
+    has_copy_spread: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let (mut cap, mut unconfirmed, mut placement, mut failed) = (false, false, false, false);
+    for (verdict, reason, confirmation) in rows {
+        if verdict == Verdict::Inconclusive
+            && let Some(reason) = reason
+        {
+            match reason {
+                InconclusiveReason::Cap => cap = true,
+                InconclusiveReason::Unconfirmed => unconfirmed = true,
+                InconclusiveReason::Placement => placement = true,
+            }
+        }
+        if matches!(confirmation, Some(Confirmation::Failed { .. })) {
+            failed = true;
+        }
+    }
+    let mut notes = Vec::new();
+    if cap {
+        notes.push((
+            "inconclusive (cap)",
+            "sampling hit the --max-time cap before the CI settled; a larger --max-time or a \
+             looser --precision may settle it",
+        ));
+    }
+    if unconfirmed {
+        notes.push((
+            "inconclusive (unconfirmed)",
+            "the fresh-process re-measurement disagreed, so the change was layout luck, not real; \
+             a larger budget will not help",
+        ));
+    }
+    if placement {
+        notes.push((
+            "inconclusive (placement)",
+            "the pair's duplicated code copies disagreed, so the difference was code-layout luck, \
+             not a real effect",
+        ));
+    }
+    if failed {
+        notes.push((
+            "(confirm failed)",
+            "the confirmation re-measurement could not run (worker crash); the verdict was never \
+             reproduced",
+        ));
+    }
+    if has_copy_spread {
+        notes.push((
+            "copies range",
+            "per-copy deltas across the duplicated arm copies; a wide range means the pair is \
+             layout-sensitive",
+        ));
+    }
+    notes
+}
+
+/// Footer block under a table: one blank line, then one dim explanation
+/// line per footnote.
+fn write_footnotes(out: &mut dyn Write, notes: &[(&str, &str)], color: bool) -> io::Result<()> {
+    if notes.is_empty() {
+        return Ok(());
+    }
+    writeln!(out)?;
+    for (annotation, explanation) in notes {
+        writeln!(
+            out,
+            "{}",
+            paint(
+                &format!("{annotation}: {explanation}"),
+                Some(Style::Dim),
+                color
+            )
+        )?;
+    }
+    Ok(())
+}
+
 pub fn report_compare(
     out: &mut dyn Write,
     rows: &[CompareRow],
@@ -412,21 +504,28 @@ pub fn report_compare(
     let color = resolve_color(color, io::stdout().is_terminal());
     let (table, cross_session) = compare_table(rows, baseline_label);
     writeln!(out, "{}", table.render(width, color))?;
+    let mut footnotes = verdict_footnotes(
+        rows.iter().filter_map(|row| match row {
+            CompareRow::Compared { comparison, .. } => Some((
+                comparison.verdict,
+                comparison.inconclusive_reason,
+                comparison.confirmation.as_ref(),
+            )),
+            CompareRow::Added { .. } | CompareRow::Removed(_) => None,
+        }),
+        false,
+    );
     if cross_session {
-        writeln!(out)?;
-        writeln!(
-            out,
-            "{}{}",
-            paint("†", Some(Style::Yellow), color),
-            paint(
-                " cross-session comparison: the baseline binary is not cached, stored samples are \
-                 compared against a fresh run, so machine drift is not cancelled (low confidence).",
-                Some(Style::Dim),
-                color,
-            )
-        )?;
+        footnotes.insert(
+            0,
+            (
+                "†cross-session",
+                "the baseline binary is not cached, stored samples are compared against a fresh \
+                 run, so machine drift is not cancelled (low confidence)",
+            ),
+        );
     }
-    Ok(())
+    write_footnotes(out, &footnotes, color)
 }
 
 /// Comparison table builder; also reports whether any row is a loaded
@@ -646,7 +745,24 @@ pub fn report_ab(
             color,
         )
     )?;
-    writeln!(out, "{}", ab_table(rows).render(width, color))
+    writeln!(out, "{}", ab_table(rows).render(width, color))?;
+    let has_copy_spread = rows.iter().any(|(_, outcome)| {
+        outcome
+            .copy_pcts
+            .as_deref()
+            .is_some_and(|pcts| !crate::engine::copies_agree(pcts))
+    });
+    let footnotes = verdict_footnotes(
+        rows.iter().map(|(_, outcome)| {
+            (
+                outcome.verdict,
+                outcome.inconclusive_reason,
+                outcome.confirmation.as_ref(),
+            )
+        }),
+        has_copy_spread,
+    );
+    write_footnotes(out, &footnotes, color)
 }
 
 /// A/B pair table builder (private width/color seam for tests).
@@ -1118,6 +1234,82 @@ hash
 sort
 └─ pdq_vs_insertion │    410 µs  [405..416] │ -89.50% [±0.40%] │ improved  │    24";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn report_footnotes_explain_verdict_annotations() {
+        // report_ab appends one dim explanation line per annotation
+        // present; clean tables carry no footer block.
+        let mut downgraded = ab_table_rows(2.0, Verdict::Inconclusive);
+        downgraded.1.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        downgraded.1.layout_copies = Some(4);
+        downgraded.1.copy_pcts = Some(vec![10.0, 12.0, -89.5, 8.0]);
+        let mut failed = ab_table_rows(1.2, Verdict::Regressed);
+        failed.1.confirmation = Some(Confirmation::Failed {
+            reason: "worker crashed".to_owned(),
+            draws: Vec::new(),
+        });
+        let mut out = Vec::new();
+        report_ab(&mut out, &[downgraded, failed], ColorMode::Never).expect("render");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(
+            text.contains("inconclusive (unconfirmed): the fresh-process re-measurement disagreed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(confirm failed): the confirmation re-measurement could not run"),
+            "{text}"
+        );
+        assert!(
+            text.contains("copies range: per-copy deltas across the duplicated arm copies"),
+            "{text}"
+        );
+
+        let clean = ab_table_rows(1.2, Verdict::Regressed);
+        let mut out = Vec::new();
+        report_ab(&mut out, &[clean], ColorMode::Never).expect("render");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(
+            !text.contains(':') || !text.lines().any(|l| l.starts_with("inconclusive (")),
+            "no footer block: {text}"
+        );
+    }
+
+    #[test]
+    fn compare_report_footnotes_cover_cap_and_cross_session() {
+        // report_compare prints the cap explanation and keeps the
+        // cross-session footer in the same dim block.
+        let mut cap = comparison(0.0, Verdict::Inconclusive, CompareMode::ReplayInterleave);
+        cap.inconclusive_reason = Some(InconclusiveReason::Cap);
+        let rows = vec![CompareRow::Compared {
+            meta: meta("sort/cap", &["sort"]),
+            outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+            comparison: cap,
+        }];
+        let mut out = Vec::new();
+        report_compare(&mut out, &rows, "abc123", ColorMode::Never).expect("render");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(
+            text.contains("inconclusive (cap): sampling hit the --max-time cap"),
+            "{text}"
+        );
+
+        let mut cross = comparison(-40.0, Verdict::Improved, CompareMode::LoadedCrossSession);
+        let rows = vec![CompareRow::Compared {
+            meta: meta("sort/cross", &["sort"]),
+            outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+            comparison: {
+                cross.inconclusive_reason = None;
+                cross
+            },
+        }];
+        let mut out = Vec::new();
+        report_compare(&mut out, &rows, "abc123", ColorMode::Never).expect("render");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(
+            text.contains("†cross-session: the baseline binary is not cached"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -1,1 +1,2 @@
 - 代码行为变化时，需要更新 skills
+- skills 禁止引用 skills/ 外的其他文档

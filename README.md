@@ -6,19 +6,17 @@ A Rust benchmark harness with persistent binary-level caching and interleaved A/
 
 ## Features
 
+- **Interleaved A/B comparison.** Two forms: `cargo bench -- --compare latest` compares two builds of the same bench; `tourbillon::ab_pair` compares two implementations of one workload in the same process. Measurement runs interleaved, cancelling machine fluctuations and reaching the target precision with fewer executions. (Approach borrowed from [tango](https://github.com/bazhenov/tango).)
+- **Reduced layout bias.** Where code lands in memory affects execution time (the memory layout lottery). When a change is detected, tourbillon automatically re-measures it in fresh processes; in-process A/B pairs compile each arm into several copies at distinct addresses and measure them in rotation. A verdict that fails to reproduce is downgraded to `inconclusive`, not reported as a settled result.
+- **Adaptive stopping.** A probe determines the per-batch iteration count, then sampling runs in batches until the 95% confidence interval reaches your target precision (default ±2%). Noisy benchmarks keep sampling up to `--max-time` (default 10s); a benchmark that still does not converge is honestly marked `imprecise`.
 - **Binary-fingerprint caching, no re-measuring.** Results are stored under a hash of the compiled bench binary and your measurement flags. When code does not change, `cargo bench` loads stored results instead of re-measuring. Interrupted runs resume from the last completed benchmark. No manual baseline management.
-- **Interleaved A/B comparison.** Benches run in alternating pairs — two builds of the same bench via `cargo bench -- --compare latest`, or two implementations of one workload via `tourbillon::ab_pair` in the same process. Fluctuations hit both sides equally and cancel out. (Approach borrowed from [tango](https://github.com/bazhenov/tango).)
-- **Adaptive stopping.** A quick probe picks the iteration count, then sampling runs until the 95% confidence interval reaches your target precision (default ±2%). Noisy benchmarks keep sampling up to `--max-time` (default 10s). If variance stays too high, tourbillon marks the result `imprecise`.
 - **Easy to adopt, restrained output.** Register benchmarks with `#[tourbillon::bench]`, including private functions in `src/`. Output is one terminal table or one JSON file. No HTML reports, plots, or CSVs.
 
 ## Quick start
 
-Add `tourbillon` to `Cargo.toml` and disable the default test harness for your bench target:
+Add `tourbillon` as a dev-dependency (`cargo add tourbillon --dev`) and disable the default test harness for your bench target:
 
 ```toml
-[dev-dependencies]
-tourbillon = "0.2"
-
 [[bench]]
 name = "example"
 harness = false
@@ -133,9 +131,9 @@ fn main() {
 
 The first routine is the candidate, the second the baseline; the report carries a dedicated A/B table with the interleaved ratio and verdict, and pairs gate `cargo bench` with exit 1 on regression. As with the setup forms, pick the pair form by input mutability: `ab_pair` for read-only bodies, `ab_pair_mut` for bodies that modify their input.
 
-An `improved`/`regressed` verdict — from a pair or from `--compare` — is settled against a second measurement in fresh processes: where the two bodies land in the address space is fixed for the life of a process, and interleaving cancels machine drift but not that placement. The verdict is kept only when the second draw reproduces both its direction and its magnitude; otherwise it is downgraded to `inconclusive (unconfirmed)`, told apart from the sampling cap's `inconclusive (cap)` — a larger budget helps the cap, never an unconfirmed draw. A failed confirmation draw keeps the single-draw verdict under a stderr warning. The confirmation costs one more draw plus two worker spawns per layout copy and is skipped when the first draw plus the spawn floor exceeds a quarter of `--max-time`. Both draws' numbers land in the JSON report's `confirmation` record. `--confirm-draws K` (default 1, `0` disables, max 16) runs K draws instead of one: a false verdict with per-draw survival probability `p` survives K draws with probability `p^K`, so strict gates buy extra draws; the budget rule scales with the count, and the JSON record lists every draw when more than one ran. Spawned comparison workers also carry a random-length environment pad, equal for both workers of a draw: environment size shifts the initial stack and everything below it, sampling the intra-page placement component that ASLR's page-granular shifts never touch.
+A `regressed` or `improved` verdict does not rest on one measurement. Where the two routines land in memory is decided once per process, differs from run to run, and easily shifts the result by a few percent — sometimes far more. So a change verdict is measured a second time in fresh processes and kept only when the second run sees the same change at a similar size. When the two runs disagree, the verdict becomes `inconclusive (unconfirmed)`: the change was placement luck, and a bigger time budget will not bring it back. If the re-measurement cannot run at all (a worker crash, say), the first verdict stands, marked `(confirm failed)`; expensive benches skip the re-measurement and keep their single-draw verdict. `--confirm-draws K` (default 1, `0` disables) re-measures K times for stricter gates.
 
-A fresh process redraws only the page-granular image base, never the intra-image address relationship of the two bodies, so a component fixed at link time (loop alignment, instruction-cache sets, predictor aliasing) reproduces in every draw. In-process A/B pairs therefore duplicate each arm at K addresses by default (`--layout-copies`, default 4, `0` disables, per-pair override via `.layout_copies(K)`): each arm body is compiled into K physically distinct code copies, pair `i` measures copy `i % K` of both arms, and a change verdict must agree across the measured copies — same direction, magnitudes within the confirmation tolerance — or it is downgraded to `inconclusive (placement)`. The sweep shares the draw's `--max-time` cap, so it costs about nothing on light pairs; the JSON report carries `layout_copies`, the per-copy `copy_pcts`, and their `copy_pct_spread`, and the table shows the copy range when the spread exceeds the tolerance. On the example suite this kills a fake regression: the `sum_styles` pair, whose two semantically identical arms read `+90%` at a single fixed address pair, reads `unchanged` at about `+0.1%` in every duplicated run.
+A second part of this placement lottery is baked into the binary at link time and survives every fresh process. In-process A/B pairs therefore measure each arm through several compiled copies at different addresses (`--layout-copies`, default 4, `0` disables, per-pair override via `.layout_copies(K)`). A verdict that flips depending on which copy you ask is downgraded to `inconclusive (placement)`, and the table prints the per-copy range when the copies disagree. On the example suite this retires a fake regression: the `sum_styles` pair, two semantically identical loops, reads `+90%` at a single fixed address pair but `unchanged` (about `+0.1%`) in every duplicated run.
 
 ### Throughput
 
@@ -143,12 +141,12 @@ Declare a per-iteration work volume and the report derives a rate from the measu
 
 Four units, one option per bench (mutually exclusive):
 
-| option | unit | scaling |
-| --- | --- | --- |
-| `bytes` | `Throughput::Bytes` | IEC 1024 (`B/s`, `KiB/s`, `MiB/s`, `GiB/s`...) |
-| `bytes_decimal` | `Throughput::BytesDecimal` | SI 1000 (`B/s`, `KB/s`, `MB/s`, `GB/s`...) |
-| `bits` | `Throughput::Bits` | SI 1000 (`b/s`, `Kb/s`, `Mb/s`, `Gb/s`...) |
-| `elements` | `Throughput::Elements` | SI 1000 (`elem/s`, `Kelem/s`, `Melem/s`...) |
+| option          | unit                       | scaling                                        |
+| --------------- | -------------------------- | ---------------------------------------------- |
+| `bytes`         | `Throughput::Bytes`        | IEC 1024 (`B/s`, `KiB/s`, `MiB/s`, `GiB/s`...) |
+| `bytes_decimal` | `Throughput::BytesDecimal` | SI 1000 (`B/s`, `KB/s`, `MB/s`, `GB/s`...)     |
+| `bits`          | `Throughput::Bits`         | SI 1000 (`b/s`, `Kb/s`, `Mb/s`, `Gb/s`...)     |
+| `elements`      | `Throughput::Elements`     | SI 1000 (`elem/s`, `Kelem/s`, `Melem/s`...)    |
 
 `bytes` follows the IEC convention of memory sizes (`bytes = 1024` reads `1 KiB/s`); disk and network rates belong in `bytes_decimal` or `bits`.
 
@@ -177,7 +175,7 @@ let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
     .throughput(tourbillon::Throughput::Elements(65_536));
 ```
 
-The rate carries the time estimate's uncertainty: the CI on the mean maps monotonically to a rate CI, reported as `per_sec_lo`/`per_sec_hi` in the JSON `throughput` object, and in the table as a bracket when it is wide enough to matter (`625 MiB/s [618.8..631.3]`); tighter rates print the point value alone, and a `too_fast` entry prints a dash.
+The rate inherits the time estimate's uncertainty: wide CIs show as a bracket in the table (`625 MiB/s [618.8..631.3]`) and as `per_sec_lo`/`per_sec_hi` in JSON; tight ones print the point value alone, and a `too_fast` entry prints a dash.
 
 On cloning shared-input entries (`bench_with_setup_mut`, the `ab_pair_mut` arms) the rate includes the clone: the clone runs inside the timing loop by design, so the reported rate is over work+clone. The `clone N%` note and the `clone_share_pct` JSON field carry the share, so a clone-dominated rate is visible without profiling.
 
@@ -202,7 +200,7 @@ fn internal_helper() {
 
 Run with `cargo bench --features bench`.
 
-## Common workflows
+## Common commands
 
 ```sh
 # Re-run on unchanged code: loads every row from cache
@@ -240,21 +238,17 @@ cargo bench -- --compare latest --json report.json --quiet
 - **divan**: Similar attribute ergonomics, but has no persistent result cache, JSON output, or built-in A/B comparison.
 - **tango**: Pioneered the interleaved binary-replay A/B method in Rust that tourbillon's `--compare` mode uses. Unlike tango, tourbillon caches solo results and past executables automatically by binary fingerprint, so `--compare latest` works without managing baseline binaries by hand.
 
-## Measurement honesty
-
-- The clock's real granularity is measured once per run (~1 ms) and recorded as `timer_resolution_ns` in the JSON run document. It feeds the probe's timing clamp, the outlier-trim floor, and the `too_fast` detection; on a coarse clock (VM tick territory) the default `--slice` is raised so one sample spans a thousand ticks. An explicit `--slice` is always respected as parsed.
-- On Linux, a once-per-run sysfs census warns when CPU frequency management would distort timings: a non-`performance` cpufreq governor, an active scaling range, or enabled turbo. Warnings go to stderr and persist in `meta.json` and the JSON run document (`environment_warnings`). Missing sysfs paths (VMs, non-Intel machines) are skipped silently; other platforms are a no-op.
-- On Unix, two `getrusage` syscalls per bench measure how much of its sampled wall time the process spent in kernel mode. At or above 5% the row is annotated `kernel N%` and the exact share is reported as `kernel_share_pct` in the JSON document and cached with the result: a wall clock dominated by page faults and syscalls is not measuring the bench body. Non-Unix platforms report no share.
-- Every result's JSON estimate carries the sample extremes alongside the mean and CI: the raw `min_ns`/`max_ns` (the minimum is the least-contaminated single wall-clock number) and the Tukey-fenced `fenced_lo_ns`/`fenced_hi_ns` (pytest-benchmark's `ld15iqr`/`hd15iqr`: the lowest/highest sample inside the outlier fences). The table keeps to time/CI; the extremes are JSON-only.
-
 ## Notes and limitations
 
 - **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing.
 - **Precision vs. comparison**: The default `--precision 2` (±2%) targets fast daily runs. Pass `--precision 1` (or `0.5`) when you need tighter solo estimates. To detect small (~1%) changes, use `--compare` instead of raising solo precision.
-- **CI coverage under sequential stopping**: Sampling stops the moment the CI looks tight, checked after every batch of 4 samples, so the reported interval is conditional on the stopping rule. Batch granularity bounds the peeking but does not remove it (nanobench's simulation of the same problem: 92.9% actual coverage for stopping on one growing sample, 96.0% for two-stage pilot+discard, at a nominal 95%). For publish-grade numbers, use `--precision 1` and, for comparisons, the confirmation draw; a pilot-then-discard mode is a documented candidate, not shipped.
+- **CI coverage under sequential stopping**: sampling stops as soon as the CI looks tight, which biases the interval slightly toward looking precise. Batch granularity bounds this; for publish-grade numbers use `--precision 1`, and for comparisons rely on the confirmation re-measurement.
 - **Local cache**: History lives in your machine's user cache directory, keyed by workspace path and binary fingerprint. Cross-machine comparisons are rejected, and upgrading `tourbillon` invalidates older caches. By default the newest 8 executables are kept (`--gc`); if a baseline executable has been pruned, `--compare` falls back to stored samples and marks the result as low-confidence.
 
 ## Documentation
 
-- Full CLI flags, statistics details, and recipes: [skills/tourbillon/reference/usage.md](skills/tourbillon/reference/usage.md)
+- CLI usage, full flag reference, and recipes: [skills/tourbillon/reference/usage.md](skills/tourbillon/reference/usage.md)
+- Writing benches and A/B pairs: [skills/tourbillon/reference/writing-benches.md](skills/tourbillon/reference/writing-benches.md)
+- Reading output (table, verdicts, JSON schema): [skills/tourbillon/reference/output.md](skills/tourbillon/reference/output.md)
+- Measurement machinery and precision tuning: [skills/tourbillon/reference/fine-control.md](skills/tourbillon/reference/fine-control.md)
 - Example suite: [tourbillon/benches/example.rs](tourbillon/benches/example.rs)
