@@ -660,6 +660,13 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
     }
 
     let (benches, pairs) = plan(builder);
+    if let Some(id) = duplicate_id(&benches) {
+        eprintln!(
+            "error: duplicate canonical bench id `{id}` registered by two entries; their results \
+             files and baseline lookups would overwrite each other — rename one entry"
+        );
+        return 2;
+    }
     if benches.is_empty() {
         println!(
             "no benches registered — if your benches are in src/, run with --features bench (see \
@@ -1311,6 +1318,24 @@ fn attach_clone_share(probe: Option<StartBody>, outcome: &mut BenchOutcome, cfg:
     let mut clone = probe();
     let cost = engine::measure_clone_cost(&mut *clone, cfg);
     outcome.clone_share = Some(cost / outcome.estimate.mean);
+}
+
+/// First canonical bench id registered by more than one planned entry:
+/// duplicate ids would silently overwrite each other's results files
+/// and resume from the wrong stored row, and baseline pairing by id
+/// would reach the wrong body. `args`/`types` duplicates are rejected
+/// at macro expansion; this check covers everything else (renamed
+/// attribute benches, programmatic specs, pair arms colliding with
+/// handwritten ids). Pair ids themselves are not results-file keys, so
+/// only bench ids (pair arms included) are checked.
+fn duplicate_id(benches: &[PlannedBench]) -> Option<&str> {
+    let mut seen = std::collections::HashSet::with_capacity(benches.len());
+    for bench in benches {
+        if !seen.insert(bench.meta.id.as_str()) {
+            return Some(bench.meta.id.as_str());
+        }
+    }
+    None
 }
 
 /// Filter semantics (DESIGN section 9): substring match on the canonical
@@ -2046,6 +2071,40 @@ mod tests {
         );
         let (_, pairs) = plan(Some(builder));
         assert_eq!(pairs[0].layout_copies, Some(4));
+    }
+
+    #[test]
+    fn duplicate_ids_are_detected_across_plan_sources() {
+        // Duplicate canonical ids would silently overwrite each other's
+        // results files and resume from the wrong stored row, so the
+        // plan names the first collision instead of running.
+        let builder = RegistryBuilder::new()
+            .bench(bench_fn("dup", || {}))
+            .bench(bench_fn("dup", || {}));
+        let (benches, _) = plan(Some(builder));
+        assert_eq!(benches.len(), 2);
+        assert_eq!(duplicate_id(&benches), Some("dup"));
+        // A pair arm colliding with a handwritten id is caught too.
+        let builder = RegistryBuilder::new()
+            .bench(bench_fn("coll/candidate", || {}))
+            .ab_pair(ab_pair(
+                "coll",
+                || 0u64,
+                |n: &u64| {
+                    std::hint::black_box(n);
+                },
+                |n: &u64| {
+                    std::hint::black_box(n);
+                },
+            ));
+        let (benches, _) = plan(Some(builder));
+        assert_eq!(duplicate_id(&benches), Some("coll/candidate"));
+        // Distinct ids pass.
+        let builder = RegistryBuilder::new()
+            .bench(bench_fn("a", || {}))
+            .bench(bench_fn("b", || {}));
+        let (benches, _) = plan(Some(builder));
+        assert_eq!(duplicate_id(&benches), None);
     }
 
     #[test]

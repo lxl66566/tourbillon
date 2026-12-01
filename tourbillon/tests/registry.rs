@@ -82,6 +82,18 @@ mod shapes {
 
     #[tourbillon::bench(elements = 4)]
     fn overrides_unit() {}
+
+    #[tourbillon::bench_group]
+    mod r#type {
+        #[tourbillon::bench]
+        fn inner() {}
+    }
+}
+
+#[tourbillon::bench_group]
+mod r#match {
+    #[tourbillon::bench]
+    fn leaf() {}
 }
 
 #[tourbillon::bench_group(name = "outer", bits = 1)]
@@ -132,10 +144,12 @@ fn registers_every_attribute_entry() {
         "shapes/overrides_unit",
         "outer/from_outer",
         "outer/inner/from_inner",
+        "match/leaf",
+        "shapes/type/inner",
     ] {
         assert!(ids.contains(&expected), "missing `{expected}` in {ids:?}");
     }
-    assert_eq!(ids.len(), 23);
+    assert_eq!(ids.len(), 25);
 }
 
 #[test]
@@ -218,6 +232,14 @@ fn groups_compose_from_nested_bench_group() {
     assert_eq!(find("sort/insertion").group, vec!["sort".to_owned()]);
     let leaf = find("sort/nested/leaf");
     assert_eq!(leaf.group, vec!["sort".to_owned(), "nested".to_owned()]);
+    // Raw-identifier modules group like any other: the display name
+    // strips the `r#` prefix while the registered module path keeps
+    // it, matching what `module_path!()` prints inside the module.
+    assert_eq!(find("match/leaf").group, vec!["match".to_owned()]);
+    assert_eq!(
+        find("shapes/type/inner").group,
+        vec!["shapes".to_owned(), "type".to_owned()]
+    );
 }
 
 #[test]

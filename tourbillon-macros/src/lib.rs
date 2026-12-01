@@ -10,6 +10,8 @@
 //! prefix matching, so nested groups accumulate without rewriting nested
 //! attributes.
 
+use std::collections::HashSet;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{ToTokens, format_ident, quote};
@@ -250,6 +252,12 @@ impl GroupOptions {
                 ));
             };
             if nv.path.is_ident("name") {
+                if options.name.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        meta,
+                        "`name` is specified more than once",
+                    ));
+                }
                 options.name = Some(expect_str_lit(&nv.value, "name")?);
             } else if nv.path.is_ident("tags") {
                 for elem in array_elems(&nv.value, "tags")? {
@@ -312,6 +320,71 @@ fn type_name(ty: &Type) -> String {
     ty.to_token_stream().to_string().replace(' ', "")
 }
 
+/// An `args` value rendered as an id suffix: tokens joined without
+/// whitespace, descending into groups, so `1 + 1` renders `1+1` and
+/// `Point { x: 1 }` renders `Point{x:1}` instead of the spaced-out
+/// token-stream display. A string literal is one token rendered as
+/// written, so its inner spaces survive.
+fn arg_id_suffix(expr: &Expr) -> String {
+    fn compact(tokens: TokenStream2) -> String {
+        tokens
+            .into_iter()
+            .map(|tt| match tt {
+                TokenTree::Group(group) => {
+                    let (open, close) = match group.delimiter() {
+                        proc_macro2::Delimiter::Parenthesis => ("(", ")"),
+                        proc_macro2::Delimiter::Bracket => ("[", "]"),
+                        proc_macro2::Delimiter::Brace => ("{", "}"),
+                        proc_macro2::Delimiter::None => ("", ""),
+                    };
+                    format!("{open}{}{close}", compact(group.stream()))
+                },
+                other => other.to_string(),
+            })
+            .collect()
+    }
+    compact(expr.to_token_stream())
+}
+
+/// Reject duplicate `args` values that would share one bench id: the
+/// entries would overwrite each other's results under a name that
+/// looks unique to the user.
+fn reject_duplicate_args(exprs: &[Expr], base_name: &str) -> syn::Result<()> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(exprs.len());
+    for expr in exprs {
+        let suffix = arg_id_suffix(expr);
+        if !seen.insert(suffix.clone()) {
+            return Err(syn::Error::new_spanned(
+                expr,
+                format!(
+                    "duplicate `args` value: two entries would share the bench id \
+                     `{base_name}/{suffix}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject duplicate `types` instantiations that would share one bench
+/// id, for the same reason as [`reject_duplicate_args`].
+fn reject_duplicate_types(types: &[Type], base_name: &str) -> syn::Result<()> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(types.len());
+    for ty in types {
+        let suffix = type_name(ty);
+        if !seen.insert(suffix.clone()) {
+            return Err(syn::Error::new_spanned(
+                ty,
+                format!(
+                    "duplicate `types` entry: two entries would share the bench id \
+                     `{base_name}/{suffix}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `&[#("a"),*]` or `&[]` for a raw entry's tag list.
 fn tags_expr(tags: &[LitStr]) -> TokenStream2 {
     if tags.is_empty() { quote!(&[]) } else { quote!(&[#(#tags),*]) }
@@ -340,6 +413,29 @@ fn mentions_ident(tokens: &TokenStream2, ident: &str) -> bool {
         }
     }
     false
+}
+
+/// Identifiers a parameter pattern binds: a simple `n` binds `n`,
+/// destructuring patterns bind their fields.
+fn pattern_idents(pat: &syn::Pat) -> Vec<String> {
+    fn collect(pat: &syn::Pat, out: &mut Vec<String>) {
+        use syn::Pat;
+        match pat {
+            Pat::Ident(pi) => out.push(pi.ident.to_string()),
+            Pat::Struct(p) => p.fields.iter().for_each(|f| collect(&f.pat, out)),
+            Pat::TupleStruct(p) => p.elems.iter().for_each(|e| collect(e, out)),
+            Pat::Tuple(p) => p.elems.iter().for_each(|e| collect(e, out)),
+            Pat::Slice(p) => p.elems.iter().for_each(|e| collect(e, out)),
+            Pat::Reference(p) => collect(&p.pat, out),
+            Pat::Paren(p) => collect(&p.pat, out),
+            Pat::Type(p) => collect(&p.pat, out),
+            Pat::Or(p) => p.cases.iter().for_each(|c| collect(c, out)),
+            _ => {},
+        }
+    }
+    let mut out = Vec::new();
+    collect(pat, &mut out);
+    out
 }
 
 /// `tokens` with every bare `ident` replaced by `replacement`, descending
@@ -446,6 +542,24 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
             syn::Pat::Ident(pat_ident) => Some(pat_ident.ident.clone()),
             _ => None,
         };
+        // A throughput expression referencing a field of a destructuring
+        // pattern has no binding the thunk can create, and the raw
+        // expression would fail later with an unlocated "cannot find
+        // value" error; reject it at the pattern with the rule.
+        if let (None, Some(option)) = (&param_ident, tp_option) {
+            let bound = pattern_idents(&pat_type.pat);
+            if bound
+                .iter()
+                .any(|ident| mentions_ident(&option.expr().to_token_stream(), ident))
+            {
+                return Err(syn::Error::new_spanned(
+                    &*pat_type.pat,
+                    "a throughput expression may reference an `args` parameter only through a \
+                     simple identifier; this destructuring pattern binds no single name",
+                ));
+            }
+        }
+        reject_duplicate_args(exprs, &base_name)?;
         exprs
             .iter()
             .enumerate()
@@ -454,7 +568,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                 // The arg value static is hoisted next to the entry so the
                 // throughput thunk reads the same lazily built value.
                 let arg_static = format_ident!("__tourbillon_arg_{i}");
-                let id = format!("{}/{}", base_name, expr.to_token_stream());
+                let id = format!("{}/{}", base_name, arg_id_suffix(expr));
                 let code = quote! {
                     static #arg_static: ::std::sync::LazyLock<#ty> =
                         ::std::sync::LazyLock::new(|| #expr);
@@ -502,6 +616,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
             ));
         };
         let type_param = tp.ident.to_string();
+        reject_duplicate_types(types, &base_name)?;
         types
             .iter()
             .enumerate()
@@ -611,12 +726,17 @@ fn expand_bench_group(attr: TokenStream2, item: TokenStream2) -> syn::Result<Tok
             "bench_group requires an inline module body",
         ));
     }
-    let mod_name = ident_name(&module.ident);
+    // The module-path component keeps the raw-identifier prefix:
+    // `module_path!()` inside `mod r#match` prints `...::r#match`, so
+    // the registered group path must carry the same text for the
+    // registry's prefix matching to compose the group. The default
+    // display name strips the prefix.
+    let mod_ident = module.ident.to_string();
     let group_name = options
         .name
         .as_ref()
-        .map_or_else(|| mod_name.clone(), LitStr::value);
-    let mod_name = LitStr::new(&mod_name, Span::call_site());
+        .map_or_else(|| ident_name(&module.ident), LitStr::value);
+    let mod_name = LitStr::new(&mod_ident, Span::call_site());
     let group_name = LitStr::new(&group_name, Span::call_site());
     let tags = tags_expr(&options.tags);
     // Group-level throughput: one thunk evaluated at registry composition,
@@ -674,6 +794,15 @@ fn expand_main(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStrea
             "#[tourbillon::main] expects a plain `fn main()`",
         ));
     }
+    // The generated entry point runs the harness main, so a written body
+    // would be silently dropped; an empty stub is the only shape whose
+    // intent matches what runs.
+    if !func.block.stmts.is_empty() {
+        return Err(syn::Error::new_spanned(
+            func.block,
+            "#[tourbillon::main] ignores the fn body; write an empty `fn main() {}` stub",
+        ));
+    }
     let attrs = &func.attrs;
     Ok(quote! {
         #(#attrs)*
@@ -682,3 +811,136 @@ fn expand_main(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStrea
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::quote;
+
+    /// Run `expand_bench` over quoted attribute and item streams; the
+    /// error text is the user-facing diagnostic.
+    fn expand_bench_str(attr: TokenStream2, item: TokenStream2) -> Result<String, String> {
+        expand_bench(attr, item)
+            .map(|tokens| tokens.to_string())
+            .map_err(|err| err.to_string())
+    }
+
+    /// `expand_main`'s counterpart for the entry-point stub.
+    fn expand_main_str(item: TokenStream2) -> Result<String, String> {
+        expand_main(TokenStream2::new(), item)
+            .map(|tokens| tokens.to_string())
+            .map_err(|err| err.to_string())
+    }
+
+    /// `expand_bench_group`'s counterpart for group modules.
+    fn expand_bench_group_str(
+        attr: TokenStream2,
+        item: TokenStream2,
+    ) -> Result<String, String> {
+        expand_bench_group(attr, item)
+            .map(|tokens| tokens.to_string())
+            .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn duplicate_args_values_are_rejected() {
+        let err = expand_bench_str(
+            quote!(args = [1, 1]),
+            quote!(fn f(n: u64) {
+                std::hint::black_box(n);
+            }),
+        )
+        .expect_err("duplicate args values must fail expansion");
+        assert!(err.contains("duplicate `args` value"), "{err}");
+        assert!(err.contains("f/1"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_types_entries_are_rejected() {
+        let err = expand_bench_str(
+            quote!(types = [u32, u32]),
+            quote!(fn f<T: Default>() {
+                std::hint::black_box(T::default());
+            }),
+        )
+        .expect_err("duplicate types entries must fail expansion");
+        assert!(err.contains("duplicate `types` entry"), "{err}");
+        assert!(err.contains("f/u32"), "{err}");
+    }
+
+    #[test]
+    fn main_with_a_written_body_is_rejected() {
+        let err = expand_main_str(quote!(fn main() {
+            do_something();
+        }))
+        .expect_err("a written main body must fail expansion");
+        assert!(err.contains("ignores the fn body"), "{err}");
+        expand_main_str(quote!(fn main() {})).expect("an empty stub expands");
+    }
+
+    #[test]
+    fn duplicate_group_names_are_rejected() {
+        let err = expand_bench_group_str(
+            quote!(name = "a", name = "b"),
+            quote!(mod m {}),
+        )
+        .expect_err("a repeated `name` option must fail expansion");
+        assert!(err.contains("more than once"), "{err}");
+    }
+
+    #[test]
+    fn throughput_referencing_a_destructured_param_is_rejected() {
+        let err = expand_bench_str(
+            quote!(args = [Point { x: 1 }], bytes = 8 * x),
+            quote!(fn f(Point { x }: Point) {
+                std::hint::black_box(&x);
+            }),
+        )
+        .expect_err("a throughput on a destructured `args` parameter must fail");
+        assert!(err.contains("simple identifier"), "{err}");
+        // A throughput that references nothing the pattern binds still
+        // expands.
+        expand_bench_str(
+            quote!(args = [Point { x: 1 }], bytes = 8),
+            quote!(fn f(Point { x }: Point) {
+                std::hint::black_box(&x);
+            }),
+        )
+        .expect("unreferenced throughput on a destructured pattern expands");
+    }
+
+    #[test]
+    fn raw_ident_group_modules_compose_their_path() {
+        // A group on `mod r#match` registers the module path with its
+        // raw prefix, matching what `module_path!()` prints for benches
+        // inside the module, and defaults the display name to the
+        // stripped identifier.
+        let tokens = expand_bench_group_str(
+            quote!(),
+            quote!(mod r#match {
+                #[tourbillon::bench]
+                fn leaf() {}
+            }),
+        )
+        .expect("raw ident group modules expand");
+        assert!(tokens.contains("\"r#match\""), "{tokens}");
+        assert!(tokens.contains("\"match\""), "{tokens}");
+    }
+
+    #[test]
+    fn arg_id_suffixes_are_compact() {
+        // Tokens join without whitespace and groups keep their
+        // delimiters: `Point { x: 1 }` becomes one `Point{x:1}` suffix,
+        // not the spaced-out token-stream display.
+        let tokens = expand_bench_str(
+            quote!(args = [Point { x: 1 }, 1 + 1]),
+            quote!(fn f(p: Point) {
+                std::hint::black_box(&p);
+            }),
+        )
+        .expect("distinct args values expand");
+        assert!(tokens.contains("f/Point{x:1}"), "{tokens}");
+        assert!(tokens.contains("f/1+1"), "{tokens}");
+    }
+}
+
