@@ -208,6 +208,10 @@ cargo bench -- --compare latest --json report.json --quiet
 - divan：宏注册手感与 tourbillon 相似，但没有历史数据持久化、JSON 输出和内置 A/B 对比功能。
 - tango：开创了 Rust 下交替回放二进制做 A/B 对比的做法，tourbillon 的 `--compare` 正是借鉴于此。不同的是，tourbillon 还会按二进制指纹自动缓存单次结果和历史可执行文件，改完代码直接 `--compare latest` 即可，不用手工管理旧二进制。
 
+## 测量诚实性
+
+- 每次运行开始时会测量时钟的真实粒度（约 1 ms 开销），并记入 JSON 运行文档的 `timer_resolution_ns` 字段。测量结果用于探测阶段的计时下限、离群值裁剪的下限和 `too_fast` 判定；在时钟较粗的机器（虚拟机常见）上会自动抬高默认 `--slice`，让单个样本跨越上千个时钟刻度。用户显式传入的 `--slice` 始终原样生效。
+
 ## 注意事项与限制
 
 - 计时约定：函数体内的所有操作都会被计时。请用 `std::hint::black_box` 包住输入和输出，并保证测试逻辑是确定性的，否则 A/B 配对对比不成立。

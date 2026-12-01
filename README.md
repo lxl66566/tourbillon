@@ -210,6 +210,10 @@ cargo bench -- --compare latest --json report.json --quiet
 - **divan**: Similar attribute ergonomics, but has no persistent result cache, JSON output, or built-in A/B comparison.
 - **tango**: Pioneered the interleaved binary-replay A/B method in Rust that tourbillon's `--compare` mode uses. Unlike tango, tourbillon caches solo results and past executables automatically by binary fingerprint, so `--compare latest` works without managing baseline binaries by hand.
 
+## Measurement honesty
+
+- The clock's real granularity is measured once per run (~1 ms) and recorded as `timer_resolution_ns` in the JSON run document. It feeds the probe's timing clamp, the outlier-trim floor, and the `too_fast` detection; on a coarse clock (VM tick territory) the default `--slice` is raised so one sample spans a thousand ticks. An explicit `--slice` is always respected as parsed.
+
 ## Notes and limitations
 
 - **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing.

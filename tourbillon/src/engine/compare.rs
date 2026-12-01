@@ -12,7 +12,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{probe, stats};
+use super::{clock, probe, stats};
 use crate::{
     error::Error,
     types::{
@@ -273,11 +273,14 @@ impl Worker {
     }
 
     /// Ask the worker to probe for a `slice_ns` slice; returns its chosen
-    /// iteration count.
-    fn probe(&mut self, slice_ns: u64) -> Result<u64, Error> {
+    /// iteration count. `resolution_ns` is the parent's measured clock
+    /// granularity (engine `clock` module): the worker runs on the same
+    /// machine, and its probe clamps timings by it instead of a constant.
+    fn probe(&mut self, slice_ns: u64, resolution_ns: u64) -> Result<u64, Error> {
         self.send(&json!({
             "type": Msg::Probe.to_wire(),
             "slice_ns": slice_ns,
+            "resolution_ns": resolution_ns,
         }))?;
         let reply = self.recv()?;
         self.expect(&reply, Msg::ProbeResult)?;
@@ -447,7 +450,18 @@ pub fn worker_serve(
                         format!("probe command missing u64 slice_ns: {cmd}"),
                     ));
                 };
-                let iters = probe::probe(&mut measure, slice_ns);
+                // Optional since protocol version 2: a parent that does
+                // not measure its clock leaves the probe clamp at the
+                // fine-clock floor.
+                let resolution_ns = cmd
+                    .get("resolution_ns")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let iters = probe::probe(
+                    &mut measure,
+                    slice_ns,
+                    clock::probe_min_timing_ns(resolution_ns),
+                );
                 write_reply(
                     &mut writer,
                     &json!({
@@ -627,9 +641,6 @@ const BATCH_PAIRS: usize = 4;
 /// diffs.
 const TRIM_MIN_PAIRS: usize = 16;
 
-/// One timer tick in ns: the Tukey IQR floor for paired diffs.
-const TIMER_TICK_NS: f64 = 1.0;
-
 /// Interleaved paired comparison over two live worker children (DESIGN
 /// sections 5.2-5.3, replay-interleave mode).
 ///
@@ -647,8 +658,8 @@ pub fn compare_live(
 ) -> Result<ComparisonOutcome, Error> {
     a_child.set_label("candidate");
     b_child.set_label("baseline");
-    let a_iters = a_child.probe(cfg.slice_ns)?;
-    let b_iters = b_child.probe(cfg.slice_ns)?;
+    let a_iters = a_child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?;
+    let b_iters = b_child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?;
     // Fixed iteration count shared by both sides for every sample, so
     // paired diffs are comparable (tango's design).
     let iters = a_iters.min(b_iters).max(1);
@@ -696,8 +707,9 @@ pub fn compare_live(
 /// pair and arm ids.
 #[must_use]
 pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOutcome {
-    let cand_iters = probe::probe(&mut |iters| time_n(iters, a), cfg.slice_ns);
-    let base_iters = probe::probe(&mut |iters| time_n(iters, b), cfg.slice_ns);
+    let min_timing = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
+    let cand_iters = probe::probe(&mut |iters| time_n(iters, a), cfg.slice_ns, min_timing);
+    let base_iters = probe::probe(&mut |iters| time_n(iters, b), cfg.slice_ns, min_timing);
     let mut pairs = AlternatingPairs {
         cand: LocalBody { f: a },
         base: LocalBody { f: b },
@@ -891,7 +903,7 @@ fn pair_loop(
             break 'stop Verdict::Inconclusive;
         }
     };
-    let (diff_mean, ci) = diff_estimate(&d, cfg.confidence);
+    let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, cfg.timer_resolution_ns as f64);
     Ok(PairStats {
         verdict,
         inconclusive_reason: cap_hit.then_some(InconclusiveReason::Cap),
@@ -912,7 +924,7 @@ fn assess(
     base_acc: &stats::Welford,
     cfg: &MeasureConfig,
 ) -> (Option<Verdict>, (f64, f64), f64) {
-    let (_, ci) = diff_estimate(d, cfg.confidence);
+    let (_, ci) = diff_estimate(d, cfg.confidence, cfg.timer_resolution_ns as f64);
     let abs_base = base_acc.mean().abs();
     let threshold = cfg.noise_threshold * abs_base;
     (verdict_from_ci(ci, threshold), ci, abs_base)
@@ -921,12 +933,13 @@ fn assess(
 /// Point estimate and t-CI for the paired diffs. Up to `TRIM_MIN_PAIRS`
 /// raw diffs feed the interval; above that the diffs are symmetrically
 /// Tukey-trimmed, and both the reported mean and the CI use the trimmed
-/// set.
-fn diff_estimate(d: &[f64], confidence: f64) -> (f64, (f64, f64)) {
+/// set. `iqr_floor_ns` is one measured timer tick, so sub-resolution
+/// noise on near-constant diffs cannot collapse the fences.
+fn diff_estimate(d: &[f64], confidence: f64, iqr_floor_ns: f64) -> (f64, (f64, f64)) {
     let mut sorted = d.to_vec();
     sorted.sort_by(f64::total_cmp);
     let (lo, hi) = if sorted.len() > TRIM_MIN_PAIRS {
-        stats::tukey_trim(&sorted, TIMER_TICK_NS)
+        stats::tukey_trim(&sorted, iqr_floor_ns)
     } else {
         (0, sorted.len())
     };
@@ -1234,6 +1247,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns,
             noise_threshold: 0.01,
+            timer_resolution_ns: 0,
         }
     }
 
@@ -1393,6 +1407,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns: 5_000_000,
             noise_threshold: 0.25,
+            timer_resolution_ns: 0,
         };
         let mut cand = spin(60);
         let mut base = spin(150);

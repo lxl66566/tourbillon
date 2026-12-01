@@ -91,7 +91,16 @@ iters
 
 The probe's first round is a priming call whose timing is discarded: the first body call may carry one-time lazy initialization (a `LazyLock` corpus read), and a single such call above the slice would collapse the search to `iters = 1` before the steady state is ever seen, leaving the run sampling cold single calls. The doubling search therefore judges the slice from the second call onward. Priming is part of the probe's warm-up role: probe timings never enter the reported estimate, so a one-time init amortizes away regardless of its size.
 
-The probe also warms instruction caches and the branch predictor for the measured function; there is no separate warm-up phase. Timer: `std::time::Instant` (monotonic; QPC / CLOCK_MONOTONIC / mach_absolute_time). No TSC. Every iteration's result passes through `std::hint::black_box` in the timing loop.
+The probe also warms instruction caches and the branch predictor for the measured function; there is no separate warm-up phase. Timer: `std::time::Instant` (monotonic; QPC / CLOCK_MONOTONIC / mach_absolute_time). No TSC. The clock's real granularity is measured once per run at startup (~1 ms budget: the minimum positive delta between successive `Instant` reads, up to 100 observations; divan's `measure_precision` and nanobench's `calcClockResolution` are the models, and a clock that never advances saturates to the finest value the floors can assume) and replaces every hardcoded timing fiction:
+
+- the probe's timing clamp becomes `max(2 × resolution, 1 µs)` — a finer clock never lowers the 1 µs trust line, a coarser one keeps sub-tick readings from driving the doubling search;
+- the Tukey IQR floor (4.2) becomes one measured tick (tango's guard against resolution degeneracy);
+- `too_fast` detection (4.2) becomes "all samples within one tick", exact on coarse clocks where sub-tick samples read as zero;
+- the default `--slice` gains a floor of `resolution × 1000` (nanobench's epoch sizing: clock quantization near 0.1% of a sample) — only when the user left the default; an explicit `--slice` is respected as parsed.
+
+The measured value is recorded as `timer_resolution_ns` in the run document's `config` object (7.2): machine state, not a knob — like every other host fact it stays out of `config_hash` (6.2), so re-measuring the same machine's clock never invalidates cached results. The comparison protocol carries it in the `probe` command (5.1), so worker probes clamp by the parent's measurement instead of a constant; a parent that omits the field leaves the worker at the fine-clock floor, and older cached workers ignore it.
+
+Every iteration's result passes through `std::hint::black_box` in the timing loop.
 
 `iters` is fixed for the whole run (comparability of samples; tango's design). For slow functions the probe naturally yields `iters = 1`.
 
@@ -103,9 +112,9 @@ Stopping rules, checked after each batch (batch_len = 4 pairs minimum, chosen so
 
 1. Precision reached: CI half-width / mean < target precision (default 2%, `--precision`).
 2. Hard cap: wall time > `--max-time` (default 10 s per benchmark) or samples > 100_000 → report as `imprecise` with whatever CI was achieved. Never silently pretend confidence.
-3. Degenerate: all samples within timer resolution → report `too_fast` (suggest `--slice` smaller, larger `iters` handled automatically by the probe).
+3. Degenerate: all samples within one measured timer tick → report `too_fast` (suggest `--slice` smaller, larger `iters` handled automatically by the probe).
 
-Confidence level default 95% (`--confidence`), used by all CIs. The CI is a t-interval over the trimmed sample set (Tukey 1.5×IQR fences, symmetric trim, floor of IQR ≥ one timer tick against resolution degeneracy — tango's guard). Outlier trimming is on by default; raw untrimmed samples are always persisted, and the estimate records how many samples were trimmed.
+Confidence level default 95% (`--confidence`), used by all CIs. The CI is a t-interval over the trimmed sample set (Tukey 1.5×IQR fences, symmetric trim, floor of IQR ≥ one measured timer tick against resolution degeneracy — tango's guard). Outlier trimming is on by default; raw untrimmed samples are always persisted, and the estimate records how many samples were trimmed.
 
 For sub-microsecond functions the per-iteration estimate uses the mean over samples (batch means are already per-iter normalized), and the reported estimate is the trimmed mean; median and MAD are reported alongside as robustness signals.
 
@@ -278,7 +287,7 @@ pub enum InconclusiveReason { Cap, Unconfirmed }   // why a verdict is Inconclus
 pub enum Confirmation { Confirmed { second_pct: f64, second_ci: (f64, f64) }, Unconfirmed { second_verdict: Verdict, second_pct: f64, second_ci: (f64, f64) }, Failed { reason: String }, Skipped }   // record of the layout confirmation draw (5.3); None when no confirmation was attempted
 pub enum CompareMode { ReplayInterleave, LoadedCrossSession }
 pub struct AbOutcome { pub id: String, pub candidate: String, pub baseline: String, pub cand_iters: u64, pub base_iters: u64, pub cand_mean: f64, pub cand_ci: (f64, f64), pub diff_mean: f64, pub pct: f64, pub ci: (f64, f64), pub confidence: f64, pub verdict: Verdict, pub inconclusive_reason: Option<InconclusiveReason>, pub confirmation: Option<Confirmation>, pub pairs: usize, pub cand_samples: Vec<u64>, pub base_samples: Vec<u64> }   // in-process pair result (section 5.5); label fields filled by the dispatch layer
-pub struct MeasureConfig { pub slice_ns: u64, pub precision: f64, pub confidence: f64, pub max_time_ns: u64, pub noise_threshold: f64 }   // measurement-affecting; hashed into config_hash
+pub struct MeasureConfig { pub slice_ns: u64, pub precision: f64, pub confidence: f64, pub max_time_ns: u64, pub noise_threshold: f64, pub timer_resolution_ns: u64 }   // knobs hashed into config_hash (6.2); timer_resolution_ns is measured machine state (4.1), excluded from the hash like every host fact
 pub struct BenchMeta { pub id: String, pub group: Vec<String>, pub index: usize }
 ```
 

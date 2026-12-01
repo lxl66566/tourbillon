@@ -195,8 +195,10 @@ pub struct AbOutcome {
     pub base_samples: Vec<u64>,
 }
 
-/// Measurement-affecting knobs; hashed into `config_hash` (DESIGN section 6.2).
-/// Analysis-only knobs (color, verbosity, output paths) are excluded.
+/// Measurement-affecting knobs plus the measured clock granularity.
+/// The knobs (slice, precision, confidence, max-time, noise threshold) are
+/// hashed into `config_hash` (DESIGN section 6.2); analysis-only knobs
+/// (color, verbosity, output paths) are excluded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasureConfig {
     /// Target slice duration for the iteration probe, in ns (default 5 ms).
@@ -209,6 +211,13 @@ pub struct MeasureConfig {
     pub max_time_ns: u64,
     /// Noise band for comparison verdicts, as a fraction (default 0.01).
     pub noise_threshold: f64,
+    /// Measured wall-clock granularity in ns (`engine::clock`, DESIGN
+    /// section 4.1): machine state, not a knob — it feeds the probe
+    /// clamp, the Tukey IQR floor, the `too_fast` detection, and (when
+    /// the user left the default) the slice target, but stays out of
+    /// `config_hash` like every other host fact, so cache hits survive
+    /// re-measuring the same machine's clock.
+    pub timer_resolution_ns: u64,
 }
 
 /// Per-iteration work volume used to derive throughput from the measured

@@ -6,8 +6,9 @@
 //! - top level: `schema_version` (1), `session_start` (unix seconds, `null` when unknown),
 //!   `fingerprint` (hex string or `null`), `compare_baseline` (label or `null`), `config`,
 //!   `results`.
-//! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold` (mirrors
-//!   `MeasureConfig`).
+//! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
+//!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
+//!   DESIGN 4.1).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `estimate` (`mean_ns`,
 //!   `median_ns`, `mad_ns`, `ci` as `[lo, hi]`, `confidence`, `trimmed`), `samples` (`iters`,
 //!   `count`), `note` (`"none"` | `"imprecise"` | `"too_fast"` | `"cached"`), `clone_share_pct`
@@ -99,6 +100,7 @@ pub fn run_document_with_ab(
             "confidence": info.config.confidence,
             "max_time_ns": info.config.max_time_ns,
             "noise_threshold": info.config.noise_threshold,
+            "timer_resolution_ns": info.config.timer_resolution_ns,
         },
         "results": entries.iter().map(result_value).collect::<Vec<_>>(),
     });
@@ -412,6 +414,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns: 10_000_000_000,
             noise_threshold: 0.01,
+            timer_resolution_ns: 25,
         }
     }
 
@@ -448,6 +451,7 @@ mod tests {
         assert_eq!(doc["compare_baseline"], "deadbe");
         assert_eq!(doc["config"]["slice_ns"], 5_000_000);
         assert_eq!(doc["config"]["noise_threshold"], 0.01);
+        assert_eq!(doc["config"]["timer_resolution_ns"], 25);
 
         let results = doc["results"].as_array().expect("test precondition");
         assert_eq!(results.len(), 2);

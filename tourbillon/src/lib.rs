@@ -707,7 +707,19 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         .filter(|bench| selected_by(cli, &bench.meta.id))
         .collect();
 
-    let cfg = cli.measure_config();
+    let cfg = {
+        // Run-start clock calibration (DESIGN section 4.1): the measured
+        // granularity feeds the probe clamp, the Tukey IQR floor, and
+        // the `too_fast` detection; the default slice follows the clock
+        // on a coarse machine, an explicit `--slice` stands as parsed.
+        let resolution_ns = engine::measure_resolution();
+        let mut cfg = cli.measure_config();
+        cfg.timer_resolution_ns = resolution_ns;
+        if cli.slice == cli::DEFAULT_SLICE {
+            cfg.slice_ns = cfg.slice_ns.max(engine::slice_floor_ns(resolution_ns));
+        }
+        cfg
+    };
     let chash = history::config_hash(&cfg);
     let session_start = SystemTime::now();
 

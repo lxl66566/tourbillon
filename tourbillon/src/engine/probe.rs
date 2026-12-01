@@ -4,10 +4,6 @@
 //! often enough to fill instruction caches and train the branch predictor
 //! before sampling starts. There is no separate warm-up phase.
 
-/// Minimum trusted timing, in ns. Sub-microsecond wall times are timer
-/// noise; the probe clamps every measurement up to this.
-const MIN_TIMING_NS: u64 = 1_000;
-
 /// Probe rounds before accepting the current estimate.
 const MAX_ROUNDS: usize = 5;
 
@@ -19,8 +15,11 @@ const ITERS_CAP: u64 = u32::MAX as u64;
 ///
 /// `measure(iters)` returns the wall time in ns of `iters` executions of
 /// the bench body. Production code passes an `Instant`-based timing
-/// closure; tests pass synthetic values.
-pub(super) fn probe(mut measure: impl FnMut(u64) -> u64, slice_ns: u64) -> u64 {
+/// closure; tests pass synthetic values. `min_timing_ns` is the timing
+/// floor the probe clamps every measurement up to:
+/// `clock::probe_min_timing_ns` over the measured clock resolution — two
+/// measured ticks, never below 1 µs.
+pub(super) fn probe(mut measure: impl FnMut(u64) -> u64, slice_ns: u64, min_timing_ns: u64) -> u64 {
     // Priming round, discarded: the first body call may carry one-time
     // lazy initialization (a `LazyLock` corpus read, a reused buffer's
     // first build). Sizing the slice from that call collapses the search
@@ -30,7 +29,7 @@ pub(super) fn probe(mut measure: impl FnMut(u64) -> u64, slice_ns: u64) -> u64 {
     let _ = measure(1);
     let mut iters = 1u64;
     for _ in 0..MAX_ROUNDS {
-        let t = measure(iters).max(MIN_TIMING_NS);
+        let t = measure(iters).max(min_timing_ns);
         let per_iter = t as f64 / iters as f64;
         // Float-to-int casts saturate, so a degenerate per-iter estimate
         // lands on a boundary instead of overflowing (criterion's L1).
@@ -54,7 +53,7 @@ mod tests {
         // Sub-microsecond reports are clamped to 1 µs, so the per-iter
         // estimate keeps shrinking and the probe saturates. The priming
         // round does not affect the outcome.
-        assert_eq!(probe(|_| 1, 5_000_000), ITERS_CAP);
+        assert_eq!(probe(|_| 1, 5_000_000, 1_000), ITERS_CAP);
     }
 
     #[test]
@@ -62,8 +61,8 @@ mod tests {
         // 10 ms per iteration against a 5 ms slice: one iteration per
         // sample, even though the priming call is discarded. A
         // saturating maximum behaves the same.
-        assert_eq!(probe(|iters| iters * 10_000_000, 5_000_000), 1);
-        assert_eq!(probe(|_| u64::MAX, 5_000_000), 1);
+        assert_eq!(probe(|iters| iters * 10_000_000, 5_000_000, 1_000), 1);
+        assert_eq!(probe(|_| u64::MAX, 5_000_000, 1_000), 1);
     }
 
     #[test]
@@ -83,6 +82,7 @@ mod tests {
                 }
             },
             5_000_000,
+            1_000,
         );
         assert_eq!(iters, 5_000);
     }
@@ -106,6 +106,7 @@ mod tests {
                 }
             },
             5_000_000,
+            1_000,
         );
         assert_eq!(iters, 1);
     }
@@ -115,14 +116,25 @@ mod tests {
         // A clock reporting a constant 400 ns: clamped to 1 µs the
         // per-iter estimate is 1000 ns, so a 1 µs slice asks for one
         // iteration. Without the clamp the probe would spiral upward.
-        assert_eq!(probe(|_| 400, 1_000), 1);
+        assert_eq!(probe(|_| 400, 1_000, 1_000), 1);
+    }
+
+    #[test]
+    fn clamp_comes_from_the_measured_resolution() {
+        // A 900 ns/iter body against a 2 ms slice: with the fine-clock
+        // clamp (1 µs) the probe sizes batches in the thousands; with
+        // a coarse-clock clamp (2 ms, two 1 ms ticks) every sub-clamp
+        // reading is quantization and the probe settles on one
+        // iteration per sample instead of trusting it.
+        assert_eq!(probe(|iters| iters * 900, 2_000_000, 1_000), 2_222);
+        assert_eq!(probe(|iters| iters * 900, 2_000_000, 2_000_000), 1);
     }
 
     #[test]
     fn ten_ns_per_iter_golden() {
         // True 10 ns/iter: the first round is clamped to 1 µs (a lie),
         // the second corrects, the third converges.
-        assert_eq!(probe(|iters| iters * 10, 1_000_000), 100_000);
+        assert_eq!(probe(|iters| iters * 10, 1_000_000, 1_000), 100_000);
     }
 
     #[test]
@@ -138,6 +150,7 @@ mod tests {
                 0
             },
             2_000,
+            1_000,
         );
         assert_eq!(iters, 32);
         assert_eq!(calls, MAX_ROUNDS + 1);
@@ -147,6 +160,6 @@ mod tests {
     fn saturates_without_overflow() {
         // The per-iter estimate collapses toward zero and `next` exceeds
         // u64; the saturating cast and the iteration cap must absorb it.
-        assert_eq!(probe(|_| 0, 1_000_000_000_000_000), ITERS_CAP);
+        assert_eq!(probe(|_| 0, 1_000_000_000_000_000, 1_000), ITERS_CAP);
     }
 }

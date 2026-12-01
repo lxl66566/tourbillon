@@ -29,7 +29,9 @@ Benchmark harness options:
   --rerun <substr>          Re-measure matching benches, resume the rest
   --gc <keep-n>             Prune history, keeping the newest n fingerprints
 
-  --slice <dur>             Probe target duration (default: 5ms, min: 100us)
+  --slice <dur>             Probe target duration (default: 5ms, min: 100us;
+                            the default is raised on a coarse clock so a
+                            sample spans 1000 timer ticks)
   --precision <pct>         Target relative CI half-width (default: 2%)
   --confidence <pct>        CI confidence level (default: 95%)
   --noise-threshold <pct>   Comparison noise band (default: 1%)
@@ -44,6 +46,11 @@ pub enum ColorMode {
     Always,
     Never,
 }
+
+/// Default `--slice`. A run whose user left the slice at this default
+/// may raise it to `clock::slice_floor_ns(measured_resolution)`; an
+/// explicit `--slice` is the user's call and stands as parsed.
+pub const DEFAULT_SLICE: Duration = Duration::from_millis(5);
 
 /// Parsed command line: filters, measurement knobs, output options.
 ///
@@ -105,7 +112,7 @@ impl Default for Cli {
             no_resume: false,
             rerun: None,
             gc: None,
-            slice: Duration::from_millis(5),
+            slice: DEFAULT_SLICE,
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
@@ -116,7 +123,10 @@ impl Default for Cli {
 
 impl Cli {
     /// Measurement-affecting knobs (DESIGN section 6.2): the inputs of the
-    /// history `config_hash`. Analysis-only knobs are excluded.
+    /// history `config_hash`. Analysis-only knobs are excluded. The clock
+    /// granularity is left at 0 here; the run start measures it and fills
+    /// `timer_resolution_ns` (and, on a coarse clock, the default slice)
+    /// before any sampling.
     #[must_use]
     pub fn measure_config(&self) -> MeasureConfig {
         MeasureConfig {
@@ -125,6 +135,7 @@ impl Cli {
             confidence: self.confidence,
             max_time_ns: crate::nanos_saturated(self.max_time),
             noise_threshold: self.noise_threshold,
+            timer_resolution_ns: 0,
         }
     }
 }
@@ -490,5 +501,6 @@ mod tests {
         assert_eq!(cfg.max_time_ns, 3_000_000_000);
         assert_eq!(cfg.confidence, 0.95);
         assert_eq!(cfg.noise_threshold, 0.01);
+        assert_eq!(cfg.timer_resolution_ns, 0);
     }
 }

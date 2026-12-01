@@ -140,6 +140,7 @@ mod tests {
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
+            timer_resolution_ns: 25,
         };
         assert_eq!(config_hash(&base), config_hash(&base));
         let looser = MeasureConfig {
@@ -167,6 +168,14 @@ mod tests {
             ..base
         };
         assert_ne!(config_hash(&base), config_hash(&capped));
+        // The measured clock granularity is machine state, not a knob:
+        // re-measuring the clock (a min-delta that jitters by a
+        // nanosecond between runs) must not invalidate cached results.
+        let resampled = MeasureConfig {
+            timer_resolution_ns: 26,
+            ..base
+        };
+        assert_eq!(config_hash(&base), config_hash(&resampled));
         // The hex form is persisted in results files, so the digest of a
         // fixed config is pinned byte-for-byte.
         assert_eq!(

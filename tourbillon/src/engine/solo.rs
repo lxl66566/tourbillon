@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use super::{probe, stats};
+use super::{clock, probe, stats};
 use crate::types::{BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, Note, SampleSet};
 
 /// Samples collected between stopping checks. Four is the smallest batch
@@ -24,10 +24,6 @@ const MAX_SAMPLES: usize = 100_000;
 /// saturation point, and one capped batch still resolves per-clone
 /// nanoseconds from a sample of at most `slice_ns` scale.
 const CLONE_COST_ITERS_CAP: u64 = 10_000_000;
-
-/// One timer tick in ns: the IQR floor for Tukey fences, so sub-resolution
-/// noise on constant samples cannot collapse the fences.
-const TIMER_TICK_NS: f64 = 1.0;
 
 /// Measure one benchmark solo: probe, then batched sampling under the
 /// sequential stopping rules (DESIGN sections 4.1-4.2).
@@ -47,7 +43,6 @@ pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> 
     };
     run(measure, cfg)
 }
-
 /// Per-call cost of one shared-input clone (DESIGN section 4.4): the
 /// same probe machinery as a solo run sizes a batch of clones against
 /// `slice_ns`, then one batch of `BATCH_LEN` samples feeds the per-clone
@@ -67,7 +62,12 @@ pub(super) fn clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
 /// Clone-cost loop over an injected `measure(iters) -> ns` seam; tests
 /// pass synthetic clocks.
 fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f64 {
-    let iters = probe::probe(&mut measure, cfg.slice_ns).min(CLONE_COST_ITERS_CAP);
+    let iters = probe::probe(
+        &mut measure,
+        cfg.slice_ns,
+        clock::probe_min_timing_ns(cfg.timer_resolution_ns),
+    )
+    .min(CLONE_COST_ITERS_CAP);
     let mut per_clone: Vec<f64> = (0..BATCH_LEN)
         .map(|_| measure(iters) as f64 / iters as f64)
         .collect();
@@ -78,7 +78,11 @@ fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f
 /// Sampling loop over an injected `measure(iters) -> ns` seam. Production
 /// code passes the `Instant` closure above; tests pass synthetic clocks.
 fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome {
-    let iters = probe::probe(&mut measure, cfg.slice_ns);
+    let iters = probe::probe(
+        &mut measure,
+        cfg.slice_ns,
+        clock::probe_min_timing_ns(cfg.timer_resolution_ns),
+    );
     let mut ns: Vec<u64> = Vec::new();
     let mut elapsed_ns = 0u64;
     let (estimate, note) = loop {
@@ -87,7 +91,7 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
             ns.push(t);
             elapsed_ns = elapsed_ns.saturating_add(t);
         }
-        let (est, kept) = estimate(&ns, iters, cfg.confidence);
+        let (est, kept) = estimate(&ns, iters, cfg.confidence, cfg.timer_resolution_ns as f64);
         let half = (est.ci.1 - est.ci.0) / 2.0;
         // Stopping rules, in DESIGN order: precision, hard cap, degenerate.
         if kept >= 2 && est.mean != 0.0 && half < cfg.precision * est.mean.abs() {
@@ -97,9 +101,11 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
         if elapsed_ns > cfg.max_time_ns || ns.len() > MAX_SAMPLES {
             break (est, Note::Imprecise);
         }
-        // All samples at 0 ns: every measurement fell below timer
-        // resolution. Real clocks cannot report this for a >= 1 µs slice.
-        if ns.iter().all(|&t| t == 0) {
+        // All samples within one measured timer tick: every
+        // measurement fell below clock granularity and the estimate is
+        // quantization, not the body (a finer clock catches more,
+        // a coarser one less, than the old exact-zero test).
+        if ns.iter().all(|&t| t <= cfg.timer_resolution_ns) {
             break (est, Note::TooFast);
         }
     };
@@ -115,11 +121,13 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
 
 /// Trimmed point estimate and t-interval over per-iteration times (DESIGN
 /// section 4.2). Returns the estimate and the kept (post-trim) sample
-/// count; raw untrimmed samples stay with the caller.
-fn estimate(ns: &[u64], iters: u64, confidence: f64) -> (Estimate, usize) {
+/// count; raw untrimmed samples stay with the caller. `iqr_floor_ns` is
+/// one measured timer tick, so sub-resolution noise on constant samples
+/// cannot collapse the Tukey fences.
+fn estimate(ns: &[u64], iters: u64, confidence: f64, iqr_floor_ns: f64) -> (Estimate, usize) {
     let mut per_iter: Vec<f64> = ns.iter().map(|&t| t as f64 / iters as f64).collect();
     per_iter.sort_by(f64::total_cmp);
-    let (lo, hi) = stats::tukey_trim(&per_iter, TIMER_TICK_NS);
+    let (lo, hi) = stats::tukey_trim(&per_iter, iqr_floor_ns);
     let kept = &per_iter[lo..hi];
     let mut acc = stats::Welford::new();
     acc.extend(kept);
@@ -155,6 +163,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns,
             noise_threshold: 0.01,
+            timer_resolution_ns: 0,
         }
     }
 
@@ -219,6 +228,19 @@ mod tests {
         assert_eq!(outcome.samples.ns, [0, 0, 0, 0]);
         assert_eq!(outcome.estimate.mean, 0.0);
         assert_eq!(outcome.estimate.ci, (0.0, 0.0));
+    }
+
+    #[test]
+    fn sub_resolution_samples_report_too_fast_on_a_coarse_clock() {
+        // A 500 ns-tick clock: samples quantize to 0 or one tick, so a
+        // body at 450 ns/iter reports within-resolution samples. The
+        // exact-zero test of a fine clock misses this; the measured
+        // resolution makes `too_fast` honest on coarse clocks.
+        let mut coarse = cfg(1_000, 0.02, u64::MAX);
+        coarse.timer_resolution_ns = 500;
+        let outcome = run(|iters| iters / 2 * 500, &coarse);
+        assert_eq!(outcome.note, Note::TooFast);
+        assert_eq!(outcome.samples.ns, [0, 0, 0, 0]);
     }
 
     #[test]

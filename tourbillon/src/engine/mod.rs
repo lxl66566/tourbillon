@@ -8,11 +8,13 @@
     clippy::cast_sign_loss
 )]
 
+pub use clock::{measure_resolution, slice_floor_ns};
 pub use compare::{
     ConfirmDraw, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, compare_arms, compare_live,
     compare_loaded, confirm_verdict, worker_serve,
 };
 
+mod clock;
 mod compare;
 mod probe;
 mod solo;
