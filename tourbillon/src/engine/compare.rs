@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 use super::{clock, probe, rusage, stats};
 use crate::{
     error::Error,
+    layout::ARM_COPY_KEY,
     types::{
-        AbOutcome, BenchFn, CompareMode, ComparisonOutcome, Confirmation, InconclusiveReason,
-        MeasureConfig, SampleSet, Verdict,
+        AbOutcome, BenchFn, CompareMode, ComparisonOutcome, ConfirmDraw, Confirmation,
+        InconclusiveReason, MeasureConfig, SampleSet, Verdict,
     },
 };
 
@@ -164,15 +165,19 @@ impl Worker {
     /// desynced index is rejected instead of silently pairing wrong
     /// bodies. `env` overrides the child's environment (see [`WorkerEnv`]);
     /// `pad_len` additionally applies the per-draw layout pad (see
-    /// [`LayoutPadRng`]) — both workers of a draw pass the same length.
+    /// [`LayoutPadRng`]) — both workers of a draw pass the same length;
+    /// `arm_copy` selects the layout copy of a duplicated A/B pair arm the
+    /// child serves (DESIGN section 5.3) — `None` serves the plain body,
+    /// and the two workers of an unduplicated draw pass the same `None`.
     pub fn spawn(
         exe: &Path,
         bench_index: usize,
         bench_id: &str,
         env: &[WorkerEnv],
         pad_len: Option<u16>,
+        arm_copy: Option<usize>,
     ) -> Result<Worker, Error> {
-        let mut command = worker_command(exe, bench_index, env, pad_len);
+        let mut command = worker_command(exe, bench_index, env, pad_len, arm_copy);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
@@ -312,15 +317,17 @@ impl Drop for Worker {
 }
 
 /// Build the worker command: `exe` in worker mode for the benchmark at
-/// `bench_index`, with the user's `--worker-env` overrides and the
-/// per-draw layout pad applied after them. The pad sets [`LAYOUT_PAD_KEY`]
-/// to `pad_len` filler bytes; it never routes through the public
-/// [`WorkerEnv`] API.
+/// `bench_index`, with the user's `--worker-env` overrides, the per-draw
+/// layout pad, and the layout-copy selection applied after them. The
+/// pad sets [`LAYOUT_PAD_KEY`] to `pad_len` filler bytes; the copy
+/// selection sets [`ARM_COPY_KEY`] to the copy index; neither routes
+/// through the public [`WorkerEnv`] API.
 fn worker_command(
     exe: &Path,
     bench_index: usize,
     env: &[WorkerEnv],
     pad_len: Option<u16>,
+    arm_copy: Option<usize>,
 ) -> Command {
     let mut command = Command::new(exe);
     command
@@ -340,6 +347,9 @@ fn worker_command(
     }
     if let Some(len) = pad_len {
         command.env(LAYOUT_PAD_KEY, "X".repeat(usize::from(len)));
+    }
+    if let Some(copy) = arm_copy {
+        command.env(ARM_COPY_KEY, copy.to_string());
     }
     command
 }
@@ -543,14 +553,16 @@ fn serve_error(writer: &mut impl Write, msg: String) -> Error {
 
 /// One side of a live pair stream.
 pub(super) trait SampleClient {
-    /// Time one sample of `iters` executions, in ns.
-    fn sample(&mut self, iters: u64) -> Result<u64, Error>;
+    /// Time one sample of `iters` executions, in ns. `copy` names the
+    /// layout copy a copy-cycling draw requests (DESIGN section 5.3);
+    /// single-copy clients ignore it.
+    fn sample(&mut self, iters: u64, copy: usize) -> Result<u64, Error>;
     /// Ask the side to exit its serve loop.
     fn finish(&mut self) -> Result<(), Error>;
 }
 
 impl SampleClient for Worker {
-    fn sample(&mut self, iters: u64) -> Result<u64, Error> {
+    fn sample(&mut self, iters: u64, _copy: usize) -> Result<u64, Error> {
         self.run(iters)
     }
 
@@ -559,20 +571,39 @@ impl SampleClient for Worker {
     }
 }
 
-/// An in-process arm of a cross-implementation pair (DESIGN section
-/// 5.5): a plain callable timed in this process, the local counterpart
-/// of a [`Worker`]. Sampling cannot fail, so the type only adapts the
-/// infallible timing loop to the [`SampleClient`] seam.
-struct LocalBody<'a> {
-    f: BenchFn<'a>,
+/// All in-process bodies of one arm: one per layout copy for a
+/// duplicated pair (DESIGN section 5.3), a single body otherwise.
+struct LocalBodies<'a> {
+    bodies: Vec<BenchFn<'a>>,
 }
 
-impl SampleClient for LocalBody<'_> {
-    fn sample(&mut self, iters: u64) -> Result<u64, Error> {
-        Ok(time_n(iters, self.f))
+impl SampleClient for LocalBodies<'_> {
+    fn sample(&mut self, iters: u64, copy: usize) -> Result<u64, Error> {
+        Ok(time_n(iters, self.bodies[copy]))
     }
 
     fn finish(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// All workers of one arm of a duplicated confirmation redraw: one
+/// worker process per layout copy, each serving its fixed copy (the
+/// spawn site selected it); a sample request routes to the worker of
+/// the requested copy.
+struct WorkerCopies {
+    workers: Vec<Worker>,
+}
+
+impl SampleClient for WorkerCopies {
+    fn sample(&mut self, iters: u64, copy: usize) -> Result<u64, Error> {
+        self.workers[copy].run(iters)
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        for worker in &mut self.workers {
+            let _ = worker.done();
+        }
         Ok(())
     }
 }
@@ -587,12 +618,16 @@ fn time_n(iters: u64, f: BenchFn<'_>) -> u64 {
     start.elapsed().as_nanos() as u64
 }
 
-/// One collected pair: both sides' sample times for `iters` executions.
+/// One collected pair: both sides' sample times for `iters` executions,
+/// at the pair's layout copy (DESIGN section 5.3; copy 0 for an
+/// unduplicated pair).
 pub(super) struct Pair {
     /// Candidate-side sample, ns.
     pub cand_ns: u64,
     /// Baseline-side sample, ns.
     pub base_ns: u64,
+    /// Layout copy the pair measured.
+    pub copy: usize,
 }
 
 /// Pair stream consumed by the stopping loop: each item is one finished
@@ -608,27 +643,37 @@ pub(super) trait PairSource {
 /// asymmetry cancels over the run (DESIGN section 5.2). The two sides may
 /// run at different iteration counts: each side's `sample` call passes
 /// its own count, so asymmetric arms pair without forcing a shared one.
+/// A duplicated draw (`copies >= 2`) sweeps the layout placement: pair
+/// `i` measures copy `i % copies` of both arms, so the pair loop stays
+/// interleaved and drift-cancelled while the address relationship of
+/// the two arms sweeps the placement draw (DESIGN section 5.3).
 pub(super) struct AlternatingPairs<A, B> {
     cand: A,
     base: B,
     cand_iters: u64,
     base_iters: u64,
     pair_index: usize,
+    copies: usize,
 }
 
 impl<A: SampleClient, B: SampleClient> PairSource for AlternatingPairs<A, B> {
     fn next_pair(&mut self) -> Result<Option<Pair>, Error> {
+        let copy = self.pair_index % self.copies.max(1);
         let (cand_ns, base_ns) = if self.pair_index % 2 == 0 {
-            let c = self.cand.sample(self.cand_iters)?;
-            let b = self.base.sample(self.base_iters)?;
+            let c = self.cand.sample(self.cand_iters, copy)?;
+            let b = self.base.sample(self.base_iters, copy)?;
             (c, b)
         } else {
-            let b = self.base.sample(self.base_iters)?;
-            let c = self.cand.sample(self.cand_iters)?;
+            let b = self.base.sample(self.base_iters, copy)?;
+            let c = self.cand.sample(self.cand_iters, copy)?;
             (c, b)
         };
         self.pair_index += 1;
-        Ok(Some(Pair { cand_ns, base_ns }))
+        Ok(Some(Pair {
+            cand_ns,
+            base_ns,
+            copy,
+        }))
     }
 }
 
@@ -669,8 +714,9 @@ pub fn compare_live(
         cand_iters: iters,
         base_iters: iters,
         pair_index: 0,
+        copies: 1,
     };
-    let outcome = pair_loop(&mut pairs, iters, iters, cfg);
+    let outcome = pair_loop(&mut pairs, iters, iters, 1, cfg);
     // Graceful shutdown; the outcome stands even if a side already died,
     // and Drop still kills both children.
     let _ = pairs.cand.finish();
@@ -693,6 +739,62 @@ pub fn compare_live(
     })
 }
 
+/// Confirmation-redraw counterpart of [`compare_arms_copies`] over
+/// spawned workers (DESIGN sections 5.3 and 5.5): each side holds one
+/// worker process per layout copy — a fresh address-space draw per
+/// spawn, each serving its fixed copy — and pair `i` measures copy
+/// `i % copies` of both arms, so the redraw cycles the same sweep as
+/// the duplicated first draw. Every worker probes its own body; a side
+/// runs its copies at the smallest count any of its workers probed to,
+/// so asymmetric arms keep independent iteration counts. Returns the
+/// pair-shaped outcome so the redraw feeds the same [`ConfirmDraw`]
+/// machinery; label fields are left empty.
+pub fn compare_live_copies(
+    mut cand_children: Vec<Worker>,
+    mut base_children: Vec<Worker>,
+    cfg: &MeasureConfig,
+) -> Result<AbOutcome, Error> {
+    let copies = cand_children.len();
+    debug_assert_eq!(
+        copies,
+        base_children.len(),
+        "both arms carry one worker per copy"
+    );
+    let min_timing = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
+    let probe_side = |children: &mut Vec<Worker>, label: &str| -> Result<u64, Error> {
+        let mut iters = u64::MAX;
+        for (copy, child) in children.iter_mut().enumerate() {
+            child.set_label(&format!("{label}/copy{copy}"));
+            iters = iters.min(child.probe(cfg.slice_ns, min_timing)?);
+        }
+        Ok(iters.max(1))
+    };
+    let cand_iters = probe_side(&mut cand_children, "candidate")?;
+    let base_iters = probe_side(&mut base_children, "baseline")?;
+    let mut pairs = AlternatingPairs {
+        cand: WorkerCopies {
+            workers: cand_children,
+        },
+        base: WorkerCopies {
+            workers: base_children,
+        },
+        cand_iters,
+        base_iters,
+        pair_index: 0,
+        copies,
+    };
+    let stats = pair_loop(&mut pairs, cand_iters, base_iters, copies, cfg)?;
+    // Graceful shutdown; the outcome stands even if a side already died,
+    // and Drop still kills every child.
+    let _ = pairs.cand.finish();
+    let _ = pairs.base.finish();
+    // Worker rusage is unobservable from the parent, so the worker path
+    // reports no kernel share (DESIGN section 4.5).
+    Ok(pair_outcome(
+        stats, copies, cand_iters, base_iters, cfg, None,
+    ))
+}
+
 /// Interleaved paired measurement of two in-process callables (DESIGN
 /// section 5.5): the cross-implementation A/B primitive. Both arms probe
 /// their own bodies independently, so asymmetric arms run at their own
@@ -707,46 +809,87 @@ pub fn compare_live(
 /// pair and arm ids.
 #[must_use]
 pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOutcome {
+    compare_arms_copies(vec![a], vec![b], cfg)
+}
+
+/// Interleaved paired measurement of two in-process arms, each
+/// optionally duplicated at `copies` layout addresses (DESIGN sections
+/// 5.3 and 5.5): `cand` and `base` carry one body per copy (equal
+/// lengths), and pair `i` measures copy `i % copies` of both arms, so
+/// the draw sweeps the placement fixed at link time while the loop
+/// stays interleaved and drift-cancelled. The arms probe their first
+/// copy independently (the warm-up covers the copy scale); a change
+/// verdict additionally requires agreement across the measured copies.
+/// Label fields are left empty; the dispatch layer fills them.
+#[must_use]
+pub fn compare_arms_copies(
+    mut cand: Vec<BenchFn<'_>>,
+    mut base: Vec<BenchFn<'_>>,
+    cfg: &MeasureConfig,
+) -> AbOutcome {
+    let copies = cand.len().min(base.len());
+    debug_assert_eq!(
+        cand.len(),
+        base.len(),
+        "both arms carry the same copy count"
+    );
     let min_timing = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
-    let cand_iters = probe::probe(&mut |iters| time_n(iters, a), cfg.slice_ns, min_timing);
-    let base_iters = probe::probe(&mut |iters| time_n(iters, b), cfg.slice_ns, min_timing);
+    let cand_iters = probe::probe(
+        &mut |iters| time_n(iters, &mut *cand[0]),
+        cfg.slice_ns,
+        min_timing,
+    );
+    let base_iters = probe::probe(
+        &mut |iters| time_n(iters, &mut *base[0]),
+        cfg.slice_ns,
+        min_timing,
+    );
     // Kernel-time window: the interleaved sampling, after the arm probes
     // (warm-up, DESIGN section 4.5).
     let usage_before = rusage::Snapshot::take();
     let mut pairs = AlternatingPairs {
-        cand: LocalBody { f: a },
-        base: LocalBody { f: b },
+        cand: LocalBodies { bodies: cand },
+        base: LocalBodies { bodies: base },
         cand_iters,
         base_iters,
         pair_index: 0,
+        copies,
     };
     // In-process pair sampling has no failure mode: the source error path
     // belongs to worker children. An internal invariant may assert.
-    let stats =
-        pair_loop(&mut pairs, cand_iters, base_iters, cfg).expect("in-process pairs cannot fail");
+    let stats = pair_loop(&mut pairs, cand_iters, base_iters, copies, cfg)
+        .expect("in-process pairs cannot fail");
+    pair_outcome(
+        stats,
+        copies,
+        cand_iters,
+        base_iters,
+        cfg,
+        Some(usage_before),
+    )
+}
+
+/// Wrap one pair loop's statistics into an [`AbOutcome`], settling a
+/// change verdict against its per-copy effects (DESIGN section 5.3):
+/// a change verdict requires agreement across the copy dimension, and
+/// disagreement downgrades it to `Inconclusive` with the stop reason
+/// `Placement`.
+fn pair_outcome(
+    stats: PairStats,
+    copies: usize,
+    cand_iters: u64,
+    base_iters: u64,
+    cfg: &MeasureConfig,
+    usage_before: Option<rusage::Snapshot>,
+) -> AbOutcome {
     let sampled_wall_ns = stats
         .cand_ns
         .iter()
         .chain(&stats.base_ns)
         .fold(0u64, |acc, ns| acc.saturating_add(*ns));
-    let mut cand_acc = stats::Welford::new();
-    cand_acc.extend(
-        &stats
-            .cand_ns
-            .iter()
-            .map(|&ns| ns as f64 / cand_iters as f64)
-            .collect::<Vec<f64>>(),
-    );
-    let cand_mean = cand_acc.mean();
-    let cand_ci = match stats::t_interval(
-        cand_mean,
-        cand_acc.variance(),
-        cand_acc.count(),
-        cfg.confidence,
-    ) {
-        Ok(ci) => ci,
-        Err(_) => (cand_mean, cand_mean),
-    };
+    let (cand_mean, cand_ci) = cand_estimate(&stats.cand_ns, cand_iters, cfg.confidence);
+    let (verdict, placement) = settle_copies(stats.verdict, &stats.copy_pcts);
+    let duplicated = copies >= 2;
     AbOutcome {
         id: String::new(),
         candidate: String::new(),
@@ -759,14 +902,36 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
         pct: percent(stats.diff_mean, stats.base_mean),
         ci: stats.ci,
         confidence: cfg.confidence,
-        verdict: stats.verdict,
-        inconclusive_reason: stats.inconclusive_reason,
+        verdict,
+        inconclusive_reason: stats.inconclusive_reason.or(placement),
         confirmation: None,
+        layout_copies: duplicated.then_some(copies),
+        copy_pcts: duplicated.then(|| stats.copy_pcts.clone()),
         pairs: stats.pairs,
         cand_samples: stats.cand_ns,
         base_samples: stats.base_ns,
-        kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), sampled_wall_ns),
+        kernel_share: usage_before.and_then(|before| {
+            rusage::kernel_share(before, rusage::Snapshot::take(), sampled_wall_ns)
+        }),
     }
+}
+
+/// Candidate per-iteration mean and t-interval over the raw pair
+/// samples, normalized by the candidate's iteration count.
+fn cand_estimate(cand_ns: &[u64], cand_iters: u64, confidence: f64) -> (f64, (f64, f64)) {
+    let mut cand_acc = stats::Welford::new();
+    cand_acc.extend(
+        &cand_ns
+            .iter()
+            .map(|&ns| ns as f64 / cand_iters.max(1) as f64)
+            .collect::<Vec<f64>>(),
+    );
+    let mean = cand_acc.mean();
+    let ci = match stats::t_interval(mean, cand_acc.variance(), cand_acc.count(), confidence) {
+        Ok(ci) => ci,
+        Err(_) => (mean, mean),
+    };
+    (mean, ci)
 }
 
 /// Cross-session fallback comparison (DESIGN section 5, loaded mode):
@@ -831,6 +996,9 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
 /// both interleaved measurement paths, before the caller wraps them into
 /// a `ComparisonOutcome` (worker pairs) or an `AbOutcome` (in-process
 /// pairs). `cand_ns`/`base_ns` are the raw wall times per pair.
+/// `copy_pcts` carries one percent effect per measured layout copy of a
+/// duplicated draw (DESIGN section 5.3), in copy order; empty when the
+/// draw ran unduplicated.
 #[derive(Debug)]
 pub(super) struct PairStats {
     pub verdict: Verdict,
@@ -847,6 +1015,7 @@ pub(super) struct PairStats {
     pub pairs: usize,
     pub cand_ns: Vec<u64>,
     pub base_ns: Vec<u64>,
+    pub copy_pcts: Vec<f64>,
 }
 
 /// Sequential pair loop over an injected source (DESIGN sections
@@ -854,8 +1023,9 @@ pub(super) struct PairStats {
 /// against the t-CI on the per-iteration diffs. Each side's sample is
 /// normalized by its own iteration count (`cand_iters`/`base_iters`,
 /// equal in the worker path, independent for cross-implementation
-/// pairs), so asymmetric arms pair per-iteration. Stopping rules, in
-/// DESIGN order:
+/// pairs), so asymmetric arms pair per-iteration. A duplicated draw
+/// (`copies >= 2`) additionally groups the diffs per pair copy for the
+/// copy-agreement verdict rule. Stopping rules, in DESIGN order:
 ///
 /// 1. Precision reached (CI half-width under the target relative to the baseline mean) or early
 ///    verdict (CI entirely outside the noise band): stop with the verdict implied by the CI
@@ -872,6 +1042,7 @@ fn pair_loop(
     src: &mut dyn PairSource,
     cand_iters: u64,
     base_iters: u64,
+    copies: usize,
     cfg: &MeasureConfig,
 ) -> Result<PairStats, Error> {
     let (div_cand, div_base) = (cand_iters.max(1) as f64, base_iters.max(1) as f64);
@@ -880,6 +1051,15 @@ fn pair_loop(
     let mut b_ns: Vec<u64> = Vec::new();
     let mut cand_acc = stats::Welford::new();
     let mut base_acc = stats::Welford::new();
+    // Per-copy accumulators of a duplicated draw (DESIGN section 5.3):
+    // one diff and baseline mean per copy feeds the copy-agreement
+    // check; copies with no collected pair report no percent.
+    let mut copy_diff = (0..copies)
+        .map(|_| stats::Welford::new())
+        .collect::<Vec<_>>();
+    let mut copy_base = (0..copies)
+        .map(|_| stats::Welford::new())
+        .collect::<Vec<_>>();
     let mut elapsed_ns = 0u64;
     let mut cap_hit = false;
     let verdict = 'stop: loop {
@@ -890,11 +1070,19 @@ fn pair_loop(
                     .0
                     .unwrap_or(Verdict::Inconclusive);
             };
-            d.push(pair.cand_ns as f64 / div_cand - pair.base_ns as f64 / div_base);
+            let diff = pair.cand_ns as f64 / div_cand - pair.base_ns as f64 / div_base;
+            d.push(diff);
             a_ns.push(pair.cand_ns);
             b_ns.push(pair.base_ns);
             cand_acc.push(pair.cand_ns as f64 / div_cand);
             base_acc.push(pair.base_ns as f64 / div_base);
+            if let Some((diff_acc, base_acc)) = copy_diff
+                .get_mut(pair.copy)
+                .zip(copy_base.get_mut(pair.copy))
+            {
+                diff_acc.push(diff);
+                base_acc.push(pair.base_ns as f64 / div_base);
+            }
             elapsed_ns = elapsed_ns
                 .saturating_add(pair.cand_ns)
                 .saturating_add(pair.base_ns);
@@ -913,6 +1101,12 @@ fn pair_loop(
         }
     };
     let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, cfg.timer_resolution_ns as f64);
+    let copy_pcts = copy_diff
+        .iter()
+        .zip(&copy_base)
+        .filter(|(diff, _)| diff.count() > 0)
+        .map(|(diff, base)| percent(diff.mean(), base.mean()))
+        .collect();
     Ok(PairStats {
         verdict,
         inconclusive_reason: cap_hit.then_some(InconclusiveReason::Cap),
@@ -922,6 +1116,7 @@ fn pair_loop(
         pairs: d.len(),
         cand_ns: a_ns,
         base_ns: b_ns,
+        copy_pcts,
     })
 }
 
@@ -986,6 +1181,59 @@ fn percent(diff_mean: f64, base_mean: f64) -> f64 {
     if base_mean == 0.0 { 0.0 } else { diff_mean / base_mean * 100.0 }
 }
 
+/// Magnitude agreement of two percent effects (DESIGN section 5.3):
+/// `|a - b| <= CONFIRM_MAGNITUDE_TOL * max(|a|, |b|)`, the shared
+/// predicate of the confirmation draw between processes and the
+/// copy-agreement rule within one duplicated draw. A zero baseline
+/// mean degenerates both percents to zero, and zero against zero
+/// agrees, leaving the sign check to decide.
+fn magnitudes_agree(a: f64, b: f64) -> bool {
+    (a - b).abs() <= CONFIRM_MAGNITUDE_TOL * a.abs().max(b.abs())
+}
+
+/// Whether the per-copy percent effects of a duplicated draw agree
+/// (DESIGN section 5.3): same sign (zero agrees with any sign), and
+/// magnitudes within the confirmation tolerance of the largest — the
+/// same predicate the confirmation draw applies between two processes.
+/// An empty or single-entry list agrees.
+#[must_use]
+pub fn copies_agree(pcts: &[f64]) -> bool {
+    let Some(&largest) = pcts.iter().max_by(|a, b| a.abs().total_cmp(&b.abs())) else {
+        return true;
+    };
+    pcts.iter().all(|&p| {
+        (p == 0.0 || largest == 0.0 || p.signum() == largest.signum())
+            && magnitudes_agree(p, largest)
+    })
+}
+
+/// Smallest and largest per-copy percent effect; `(0.0, 0.0)` for
+/// fewer than two entries.
+#[must_use]
+pub fn copies_range(pcts: &[f64]) -> (f64, f64) {
+    let Some(&first) = pcts.first() else {
+        return (0.0, 0.0);
+    };
+    pcts.iter()
+        .fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+}
+
+/// Settle a duplicated draw's change verdict against its per-copy
+/// effects (DESIGN section 5.3): placement bias perturbs the per-copy
+/// percents the way a fresh process perturbs the whole draw, so a change
+/// verdict requires agreement across the copy dimension — disagreement
+/// downgrades it to `Inconclusive` with the stop reason `Placement`.
+/// `Unchanged` and `Inconclusive` verdicts stand, and an unduplicated
+/// draw (no copies measured) is untouched.
+#[must_use]
+pub fn settle_copies(verdict: Verdict, copy_pcts: &[f64]) -> (Verdict, Option<InconclusiveReason>) {
+    if matches!(verdict, Verdict::Improved | Verdict::Regressed) && !copies_agree(copy_pcts) {
+        (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
+    } else {
+        (verdict, None)
+    }
+}
+
 /// Fraction of `max_time_ns` a first draw may cost to earn a
 /// confirmation draw.
 const CONFIRM_BUDGET_DIVISOR: u64 = 4;
@@ -1006,38 +1254,7 @@ const SPAWN_FLOOR_NS: u64 = 30_000_000;
 /// zero agrees under this rule, leaving verdict equality to decide.
 const CONFIRM_MAGNITUDE_TOL: f64 = 0.5;
 
-/// One confirmation draw's reply: the second measurement's verdict and
-/// the fields the magnitude check compares.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ConfirmDraw {
-    pub verdict: Verdict,
-    /// Percent effect of the second draw.
-    pub pct: f64,
-    /// t-interval on the second draw's diff, `(lo, hi)`.
-    pub ci: (f64, f64),
-}
-
-impl From<&ComparisonOutcome> for ConfirmDraw {
-    fn from(outcome: &ComparisonOutcome) -> Self {
-        Self {
-            verdict: outcome.verdict,
-            pct: outcome.pct,
-            ci: outcome.ci,
-        }
-    }
-}
-
-impl From<&AbOutcome> for ConfirmDraw {
-    fn from(outcome: &AbOutcome) -> Self {
-        Self {
-            verdict: outcome.verdict,
-            pct: outcome.pct,
-            ci: outcome.ci,
-        }
-    }
-}
-
-/// Settle a change verdict against an independent code-layout draw.
+/// Settle a change verdict against independent code-layout draws.
 ///
 /// The per-process placement of the two bodies is a fixed effect: identical
 /// machine code at two addresses has measured from about one percent to a
@@ -1046,52 +1263,71 @@ impl From<&AbOutcome> for ConfirmDraw {
 /// is therefore confirmed when `redraw`, the same measurement in a fresh
 /// process (a new address-space placement), reproduces both its verdict
 /// and its magnitude; any other reply downgrades it to `Inconclusive`.
-/// `Unchanged` and `Inconclusive` stand as measured.
+/// `Unchanged` and `Inconclusive` stand as measured. `draws` redraws run
+/// under that rule (`--confirm-draws`, default 1): a false verdict whose
+/// per-draw survival probability is `p` survives `K` draws with
+/// probability `p^K`, so strict gates pay for extra draws. `draws == 0`
+/// disables the confirmation.
 ///
 /// The returned record tells what happened ([`Confirmation`]); the caller
 /// derives the settled verdict from it. `None` means no confirmation was
-/// attempted. The confirmation costs one more draw plus two process
-/// spawns, so it runs only while the first draw's wall time (probes
-/// included; the redraw repeats the probe) plus [`SPAWN_FLOOR_NS`] stays
-/// within `max_time_ns / CONFIRM_BUDGET_DIVISOR`: light bodies always
-/// confirm, and an expensive draw keeps its single-draw verdict instead
-/// of doubling a long measurement.
+/// attempted. Each redraw costs about the first draw plus two process
+/// spawns per copy — a duplicated pair redraws through one worker pair
+/// per copy — so the whole sequence runs only while `draws` times that
+/// projected cost stays within `max_time_ns / CONFIRM_BUDGET_DIVISOR`:
+/// light bodies always confirm, and an expensive draw keeps its
+/// single-draw verdict instead of multiplying a long measurement. The
+/// rule is all-or-nothing: the requested draw count runs in full or the
+/// confirmation is `Skipped`, so the recorded draw count never quietly
+/// falls short of the survival math.
 pub fn confirm_verdict(
     first: Verdict,
     first_pct: f64,
     first_cost_ns: u64,
+    copies: usize,
+    draws: usize,
     cfg: &MeasureConfig,
-    redraw: impl FnOnce() -> Result<ConfirmDraw, Error>,
+    mut redraw: impl FnMut() -> Result<ConfirmDraw, Error>,
 ) -> Option<Confirmation> {
-    if !matches!(first, Verdict::Improved | Verdict::Regressed) {
+    if !matches!(first, Verdict::Improved | Verdict::Regressed) || draws == 0 {
         return None;
     }
-    if first_cost_ns.saturating_add(SPAWN_FLOOR_NS) > cfg.max_time_ns / CONFIRM_BUDGET_DIVISOR {
+    let spawn_floor_ns = SPAWN_FLOOR_NS.saturating_mul(copies.max(1) as u64);
+    let per_draw_ns = first_cost_ns.saturating_add(spawn_floor_ns);
+    if per_draw_ns.saturating_mul(draws as u64) > cfg.max_time_ns / CONFIRM_BUDGET_DIVISOR {
         return Some(Confirmation::Skipped);
     }
-    match redraw() {
-        // The failure is environmental (spawn, protocol, worker crash):
-        // it decides nothing about the verdict, which stands.
-        Err(err) => Some(Confirmation::Failed {
-            reason: err.to_string(),
-        }),
-        Ok(second) => {
-            let magnitudes_agree = (second.pct - first_pct).abs()
-                <= CONFIRM_MAGNITUDE_TOL * first_pct.abs().max(second.pct.abs());
-            Some(if second.verdict == first && magnitudes_agree {
-                Confirmation::Confirmed {
-                    second_pct: second.pct,
-                    second_ci: second.ci,
+    let mut completed: Vec<ConfirmDraw> = Vec::with_capacity(draws);
+    for _ in 0..draws {
+        match redraw() {
+            // The failure is environmental (spawn, protocol, worker
+            // crash): it decides nothing about the verdict, which stands.
+            Err(err) => {
+                return Some(Confirmation::Failed {
+                    reason: err.to_string(),
+                    draws: completed,
+                });
+            },
+            Ok(draw) => {
+                let agrees = draw.verdict == first && magnitudes_agree(draw.pct, first_pct);
+                completed.push(draw);
+                if !agrees {
+                    return Some(Confirmation::Unconfirmed {
+                        second_verdict: draw.verdict,
+                        second_pct: draw.pct,
+                        second_ci: draw.ci,
+                        draws: completed,
+                    });
                 }
-            } else {
-                Confirmation::Unconfirmed {
-                    second_verdict: second.verdict,
-                    second_pct: second.pct,
-                    second_ci: second.ci,
-                }
-            })
-        },
+            },
+        }
     }
+    let last = completed[completed.len() - 1];
+    Some(Confirmation::Confirmed {
+        second_pct: last.pct,
+        second_ci: last.ci,
+        draws: completed,
+    })
 }
 
 #[cfg(test)]
@@ -1267,10 +1503,31 @@ mod tests {
         );
     }
 
-    /// Precomputed (candidate, baseline) pair stream.
+    /// Precomputed (candidate, baseline) pair stream. `copies` cycles the
+    /// reported copy like the live source does (pair `i` is copy
+    /// `i % copies`).
     struct MockSource {
         pairs: Vec<(u64, u64)>,
         pos: usize,
+        copies: usize,
+    }
+
+    impl MockSource {
+        fn new(pairs: Vec<(u64, u64)>) -> Self {
+            Self {
+                pairs,
+                pos: 0,
+                copies: 1,
+            }
+        }
+
+        fn cycling(pairs: Vec<(u64, u64)>, copies: usize) -> Self {
+            Self {
+                pairs,
+                pos: 0,
+                copies,
+            }
+        }
     }
 
     impl PairSource for MockSource {
@@ -1279,21 +1536,27 @@ mod tests {
                 return Ok(None);
             }
             let (cand_ns, base_ns) = self.pairs[self.pos];
+            let copy = self.pos % self.copies.max(1);
             self.pos += 1;
-            Ok(Some(Pair { cand_ns, base_ns }))
+            Ok(Some(Pair {
+                cand_ns,
+                base_ns,
+                copy,
+            }))
         }
     }
 
-    /// SampleClient recording the global request order across both sides.
+    /// SampleClient recording the global request order and the requested
+    /// copy across both sides.
     struct RecordingClient {
         name: &'static str,
         ns: u64,
-        log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+        log: std::rc::Rc<std::cell::RefCell<Vec<(&'static str, usize)>>>,
     }
 
     impl SampleClient for RecordingClient {
-        fn sample(&mut self, _iters: u64) -> Result<u64, Error> {
-            self.log.borrow_mut().push(self.name);
+        fn sample(&mut self, _iters: u64, copy: usize) -> Result<u64, Error> {
+            self.log.borrow_mut().push((self.name, copy));
             Ok(self.ns)
         }
 
@@ -1307,11 +1570,8 @@ mod tests {
         // Constant -200 ns per-iter diff, noise band 10 ns: the CI is a
         // point below the band, so the early-verdict rule stops after one
         // batch.
-        let mut src = MockSource {
-            pairs: vec![(800, 1000); 1000],
-            pos: 0,
-        };
-        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
+        let mut src = MockSource::new(vec![(800, 1000); 1000]);
+        let out = pair_loop(&mut src, 1, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.pairs, 4);
         assert_eq!(out.verdict, Verdict::Improved);
         // Raw paired samples, in pair order.
@@ -1328,11 +1588,8 @@ mod tests {
         // Tiny jitter around a zero diff: the CI lands inside the noise
         // band immediately and meets the precision target, so one batch
         // is enough.
-        let mut src = MockSource {
-            pairs: vec![(1001, 1000), (999, 1000), (1002, 1000), (998, 1000)],
-            pos: 0,
-        };
-        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
+        let mut src = MockSource::new(vec![(1001, 1000), (999, 1000), (1002, 1000), (998, 1000)]);
+        let out = pair_loop(&mut src, 1, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Unchanged);
         assert_eq!(out.pairs, 4);
         assert_close(out.diff_mean, 0.0, 1e-12);
@@ -1346,8 +1603,8 @@ mod tests {
         // under the precision target.
         let mut pairs = vec![(970, 1000), (1030, 1000), (970, 1000), (1030, 1000)];
         pairs.extend(std::iter::repeat_n((1000, 1000), 96));
-        let mut src = MockSource { pairs, pos: 0 };
-        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
+        let mut src = MockSource::new(pairs);
+        let out = pair_loop(&mut src, 1, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Unchanged);
         assert_eq!(out.pairs, 16);
         assert_close(out.diff_mean, 0.0, 1e-12);
@@ -1358,11 +1615,8 @@ mod tests {
         // Alternating +-1000 ns diffs keep the CI ambiguous; 8000 ns of
         // accumulated sample time exceeds the 7999 ns cap after the
         // first batch.
-        let mut src = MockSource {
-            pairs: vec![(0, 1000), (2000, 1000), (0, 1000), (2000, 1000)],
-            pos: 0,
-        };
-        let out = pair_loop(&mut src, 1, 1, &cfg(7_999)).unwrap();
+        let mut src = MockSource::new(vec![(0, 1000), (2000, 1000), (0, 1000), (2000, 1000)]);
+        let out = pair_loop(&mut src, 1, 1, 1, &cfg(7_999)).unwrap();
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert_eq!(out.pairs, 4);
         assert_close(out.diff_mean, 0.0, 1e-12);
@@ -1373,11 +1627,8 @@ mod tests {
         // The candidate runs 10 iterations per sample, the baseline 20:
         // equal per-iteration work (1000 ns) must pair to a zero diff
         // despite the different raw sample scales.
-        let mut src = MockSource {
-            pairs: vec![(10_000, 20_000); 1000],
-            pos: 0,
-        };
-        let out = pair_loop(&mut src, 10, 20, &cfg(u64::MAX)).unwrap();
+        let mut src = MockSource::new(vec![(10_000, 20_000); 1000]);
+        let out = pair_loop(&mut src, 10, 20, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Unchanged);
         assert_close(out.diff_mean, 0.0, 1e-12);
         assert_close(percent(out.diff_mean, out.base_mean), 0.0, 1e-12);
@@ -1386,11 +1637,8 @@ mod tests {
 
         // A genuinely slower candidate (1200 vs 1000 ns/iter) regresses
         // even across the asymmetric iteration counts.
-        let mut src = MockSource {
-            pairs: vec![(12_000, 20_000); 1000],
-            pos: 0,
-        };
-        let out = pair_loop(&mut src, 10, 20, &cfg(u64::MAX)).unwrap();
+        let mut src = MockSource::new(vec![(12_000, 20_000); 1000]);
+        let out = pair_loop(&mut src, 10, 20, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Regressed);
         assert_close(out.diff_mean, 200.0, 1e-12);
         assert_close(percent(out.diff_mean, out.base_mean), 20.0, 1e-12);
@@ -1454,20 +1702,265 @@ mod tests {
     fn exhausted_stream_verdicts_from_last_ci() {
         // The stream ends mid-batch with the CI still straddling the band
         // edge; the verdict falls back to Inconclusive on the last CI.
-        let mut src = MockSource {
-            pairs: vec![
-                (970, 1000),
-                (1030, 1000),
-                (970, 1000),
-                (1030, 1000),
-                (1000, 1000),
-                (1000, 1000),
-            ],
-            pos: 0,
-        };
-        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
+        let mut src = MockSource::new(vec![
+            (970, 1000),
+            (1030, 1000),
+            (970, 1000),
+            (1030, 1000),
+            (1000, 1000),
+            (1000, 1000),
+        ]);
+        let out = pair_loop(&mut src, 1, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.pairs, 6);
         assert_eq!(out.verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn copy_cycling_sweeps_the_placement_draw_per_pair() {
+        use std::{cell::RefCell, rc::Rc};
+
+        // A duplicated draw routes pair i to copy i % copies of both arms,
+        // keeping the request order alternating per pair (DESIGN 5.3).
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let pairs = AlternatingPairs {
+            cand: RecordingClient {
+                name: "A",
+                ns: 1000,
+                log: Rc::clone(&log),
+            },
+            base: RecordingClient {
+                name: "B",
+                ns: 1000,
+                log: Rc::clone(&log),
+            },
+            cand_iters: 1,
+            base_iters: 1,
+            pair_index: 0,
+            copies: 4,
+        };
+        let mut pairs = pairs;
+        for _ in 0..8 {
+            pairs.next_pair().unwrap().unwrap();
+        }
+        assert_eq!(*log.borrow(), [
+            ("A", 0),
+            ("B", 0),
+            ("B", 1),
+            ("A", 1),
+            ("A", 2),
+            ("B", 2),
+            ("B", 3),
+            ("A", 3),
+            ("A", 0),
+            ("B", 0),
+            ("B", 1),
+            ("A", 1),
+            ("A", 2),
+            ("B", 2),
+            ("B", 3),
+            ("A", 3),
+        ]);
+    }
+
+    #[test]
+    fn pair_loop_groups_per_copy_pcts() {
+        // Eight pairs over four copies: copies 0 and 1 read +10%, copies
+        // 2 and 3 read -10%, one pair per copy per sweep.
+        let mut src = MockSource::cycling(
+            vec![
+                (1100, 1000),
+                (900, 1000),
+                (1100, 1000),
+                (900, 1000),
+                (1100, 1000),
+                (900, 1000),
+                (1100, 1000),
+                (900, 1000),
+            ],
+            4,
+        );
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.pairs, 8);
+        assert_eq!(out.copy_pcts.len(), 4, "one entry per measured copy");
+        assert_close(out.copy_pcts[0], 10.0, 1e-12);
+        assert_close(out.copy_pcts[1], -10.0, 1e-12);
+        assert_close(out.copy_pcts[2], 10.0, 1e-12);
+        assert_close(out.copy_pcts[3], -10.0, 1e-12);
+        // Unmeasured copies report no entry: five copies, one batch of
+        // four pairs covers copies 0..4 only.
+        let mut src = MockSource::cycling(vec![(1000, 1000); 4], 5);
+        let out = pair_loop(&mut src, 1, 1, 5, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.copy_pcts.len(), 4, "copy 4 stays unmeasured");
+    }
+
+    #[test]
+    fn duplicated_draw_shares_the_wall_time_cap() {
+        // The copy sweep shares the draw's cap: the same accumulated
+        // sample time that fires the cap for an unduplicated draw fires
+        // it for a duplicated one, with one batch of four pairs leaving
+        // one pair per copy.
+        let mut src =
+            MockSource::cycling(vec![(0, 1000), (2000, 1000), (0, 1000), (2000, 1000)], 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(7_999)).unwrap();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Cap));
+        assert_eq!(out.pairs, 4, "the cap fires after one batch, copies or not");
+        assert_eq!(out.copy_pcts.len(), 4);
+        assert_close(out.copy_pcts[0], -100.0, 1e-12);
+        assert_close(out.copy_pcts[1], 100.0, 1e-12);
+    }
+
+    #[test]
+    fn copies_agree_requires_sign_and_magnitude() {
+        // Agreement: same sign, magnitudes within the tolerance of the
+        // largest (0.5x here).
+        assert!(copies_agree(&[]), "no copies measured");
+        assert!(copies_agree(&[10.0]), "a single copy agrees with itself");
+        assert!(copies_agree(&[10.0, 12.0, 8.0]));
+        assert!(copies_agree(&[-10.0, -12.0, -8.0]), "negative signs agree");
+        // Sign disagreement.
+        assert!(!copies_agree(&[10.0, -10.0]));
+        assert!(!copies_agree(&[10.0, 12.0, -0.1]));
+        // Magnitude disagreement against the largest copy; zero is a
+        // magnitude like any other (only zero against zero agrees, the
+        // degenerate zero-baseline case).
+        assert!(!copies_agree(&[10.0, 40.0]));
+        assert!(!copies_agree(&[10.0, 12.0, 60.0]));
+        assert!(!copies_agree(&[0.0, 10.0]));
+        assert!(!copies_agree(&[0.0, -10.0]));
+        // Zero agrees on sign with anything, and zero against zero agrees.
+        assert!(copies_agree(&[0.0, 0.0]));
+    }
+
+    #[test]
+    fn copies_range_spans_min_to_max() {
+        assert_eq!(copies_range(&[]), (0.0, 0.0));
+        assert_eq!(copies_range(&[7.0]), (7.0, 7.0));
+        assert_eq!(copies_range(&[10.0, -40.0, 12.0]), (-40.0, 12.0));
+    }
+
+    #[test]
+    fn settle_copies_downgrades_disagreeing_change_verdicts() {
+        // Placement disagreement downgrades a change verdict and names
+        // the reason.
+        assert_eq!(
+            settle_copies(Verdict::Regressed, &[10.0, 40.0]),
+            (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
+        );
+        assert_eq!(
+            settle_copies(Verdict::Improved, &[-10.0, 10.0]),
+            (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
+        );
+        // Agreement keeps the change verdict, and non-change verdicts
+        // stand without a reason.
+        assert_eq!(
+            settle_copies(Verdict::Regressed, &[10.0, 12.0]),
+            (Verdict::Regressed, None)
+        );
+        assert_eq!(
+            settle_copies(Verdict::Unchanged, &[10.0, -40.0]),
+            (Verdict::Unchanged, None)
+        );
+        assert_eq!(
+            settle_copies(Verdict::Inconclusive, &[10.0, 40.0]),
+            (Verdict::Inconclusive, None)
+        );
+        // An unduplicated draw carries no copy evidence and is untouched.
+        assert_eq!(
+            settle_copies(Verdict::Regressed, &[]),
+            (Verdict::Regressed, None)
+        );
+    }
+
+    #[test]
+    fn confirm_verdict_spawn_floor_scales_with_copies() {
+        // A duplicated redraw spawns one worker pair per copy, so the
+        // budget gate adds the spawn floor per copy: the same first-draw
+        // cost attempts for one copy and skips for four.
+        let skipped = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            29_999_999,
+            4,
+            1,
+            &cfg(240_000_000),
+            || panic!("no confirmation draw"),
+        );
+        assert_eq!(skipped, Some(Confirmation::Skipped));
+        let attempted = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            29_999_999,
+            1,
+            1,
+            &cfg(240_000_000),
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.0,
+                    ci: (0.0, 2.0),
+                })
+            },
+        );
+        assert!(
+            matches!(attempted, Some(Confirmation::Confirmed { .. })),
+            "{attempted:?}"
+        );
+    }
+
+    #[test]
+    fn compare_arms_copies_reports_per_copy_agreement() {
+        // Four copies of two genuinely different arms: every copy reads
+        // the same ~60% improvement, so the change verdict stands and
+        // the outcome carries the copy sweep.
+        let spin = |micros: u64| {
+            move || {
+                let deadline = Instant::now() + Duration::from_micros(micros);
+                while Instant::now() < deadline {}
+                std::hint::black_box(0u64);
+            }
+        };
+        let arms_cfg = MeasureConfig {
+            slice_ns: 1_000_000,
+            precision: 0.02,
+            confidence: 0.95,
+            max_time_ns: 5_000_000,
+            noise_threshold: 0.25,
+            timer_resolution_ns: 0,
+        };
+        let mut cand_bodies: Vec<Box<dyn FnMut()>> = (0..4)
+            .map(|_| {
+                let spin = spin(60);
+                Box::new(spin) as Box<dyn FnMut()>
+            })
+            .collect();
+        let mut base_bodies: Vec<Box<dyn FnMut()>> = (0..4)
+            .map(|_| {
+                let spin = spin(150);
+                Box::new(spin) as Box<dyn FnMut()>
+            })
+            .collect();
+        let cand = cand_bodies
+            .iter_mut()
+            .map(|b| &mut **b as BenchFn)
+            .collect::<Vec<_>>();
+        let base = base_bodies
+            .iter_mut()
+            .map(|b| &mut **b as BenchFn)
+            .collect::<Vec<_>>();
+        let out = compare_arms_copies(cand, base, &arms_cfg);
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.layout_copies, Some(4));
+        let pcts = out.copy_pcts.expect("duplicated draw carries copy pcts");
+        assert_eq!(pcts.len(), 4);
+        assert!(pcts.iter().all(|&pct| pct < -50.0), "{pcts:?}");
+        // An unduplicated draw keeps today's shape: no copy fields.
+        let mut cand = spin(60);
+        let mut base = spin(150);
+        let plain = compare_arms(&mut cand, &mut base, &arms_cfg);
+        assert_eq!(plain.layout_copies, None);
+        assert_eq!(plain.copy_pcts, None);
+        assert_eq!(plain.verdict, Verdict::Improved);
     }
 
     #[test]
@@ -1489,18 +1982,28 @@ mod tests {
             cand_iters: 1,
             base_iters: 1,
             pair_index: 0,
+            copies: 1,
         };
         let mut pairs = pairs;
         for _ in 0..4 {
             pairs.next_pair().unwrap().unwrap();
         }
-        assert_eq!(*log.borrow(), ["A", "B", "B", "A", "A", "B", "B", "A"]);
+        assert_eq!(*log.borrow(), [
+            ("A", 0),
+            ("B", 0),
+            ("B", 0),
+            ("A", 0),
+            ("A", 0),
+            ("B", 0),
+            ("B", 0),
+            ("A", 0)
+        ]);
     }
 
     #[test]
     fn confirm_verdict_keeps_non_change_verdicts_without_redraw() {
         for verdict in [Verdict::Unchanged, Verdict::Inconclusive] {
-            let record = confirm_verdict(verdict, 1.0, 0, &cfg(10_000), || {
+            let record = confirm_verdict(verdict, 1.0, 0, 1, 1, &cfg(10_000), || {
                 panic!("no confirmation draw for {verdict:?}")
             });
             assert_eq!(record, None);
@@ -1516,6 +2019,8 @@ mod tests {
             Verdict::Regressed,
             1.0,
             30_000_001,
+            1,
+            1,
             &cfg(240_000_000),
             || panic!("no confirmation draw"),
         );
@@ -1524,6 +2029,8 @@ mod tests {
             Verdict::Regressed,
             1.0,
             29_999_999,
+            1,
+            1,
             &cfg(240_000_000),
             || {
                 Ok(ConfirmDraw {
@@ -1552,6 +2059,7 @@ mod tests {
                 Some(Confirmation::Confirmed {
                     second_pct: 1.6,
                     second_ci: (1.6 - 0.2, 1.6 + 0.2),
+                    draws: vec![draw(Verdict::Regressed, 1.6)],
                 }),
             ),
             (
@@ -1560,6 +2068,7 @@ mod tests {
                     second_verdict: Verdict::Improved,
                     second_pct: -1.6,
                     second_ci: (-1.6 - 0.2, -1.6 + 0.2),
+                    draws: vec![draw(Verdict::Improved, -1.6)],
                 }),
             ),
             (
@@ -1568,11 +2077,14 @@ mod tests {
                     second_verdict: Verdict::Unchanged,
                     second_pct: 0.0,
                     second_ci: (-0.2, 0.2),
+                    draws: vec![draw(Verdict::Unchanged, 0.0)],
                 }),
             ),
         ] {
             let record =
-                confirm_verdict(Verdict::Regressed, 1.6, 0, &cfg(240_000_000), || Ok(second));
+                confirm_verdict(Verdict::Regressed, 1.6, 0, 1, 1, &cfg(240_000_000), || {
+                    Ok(second)
+                });
             assert_eq!(record, expected, "second draw {second:?}");
         }
     }
@@ -1580,13 +2092,21 @@ mod tests {
     #[test]
     fn confirm_verdict_requires_magnitude_agreement() {
         let confirm = |first_pct, second_pct| {
-            confirm_verdict(Verdict::Regressed, first_pct, 0, &cfg(240_000_000), || {
-                Ok(ConfirmDraw {
-                    verdict: Verdict::Regressed,
-                    pct: second_pct,
-                    ci: (second_pct - 0.2, second_pct + 0.2),
-                })
-            })
+            confirm_verdict(
+                Verdict::Regressed,
+                first_pct,
+                0,
+                1,
+                1,
+                &cfg(240_000_000),
+                || {
+                    Ok(ConfirmDraw {
+                        verdict: Verdict::Regressed,
+                        pct: second_pct,
+                        ci: (second_pct - 0.2, second_pct + 0.2),
+                    })
+                },
+            )
         };
         // Same verdict, magnitudes within the tolerance: confirmed.
         for (first_pct, second_pct) in [(1.6, 1.1), (2.0, 3.9), (-3.0, -4.4)] {
@@ -1610,7 +2130,7 @@ mod tests {
         }
         // Both percents degenerate to zero (a zero baseline mean):
         // verdict equality alone decides.
-        let record = confirm_verdict(Verdict::Improved, 0.0, 0, &cfg(240_000_000), || {
+        let record = confirm_verdict(Verdict::Improved, 0.0, 0, 1, 1, &cfg(240_000_000), || {
             Ok(ConfirmDraw {
                 verdict: Verdict::Improved,
                 pct: 0.0,
@@ -1621,20 +2141,122 @@ mod tests {
             record,
             Some(Confirmation::Confirmed {
                 second_pct: 0.0,
-                second_ci: (0.0, 0.0)
+                second_ci: (0.0, 0.0),
+                draws: vec![ConfirmDraw {
+                    verdict: Verdict::Improved,
+                    pct: 0.0,
+                    ci: (0.0, 0.0),
+                }],
             })
         );
     }
 
     #[test]
     fn confirm_verdict_records_a_failed_draw() {
-        let record = confirm_verdict(Verdict::Improved, 1.0, 0, &cfg(240_000_000), || {
+        let record = confirm_verdict(Verdict::Improved, 1.0, 0, 1, 1, &cfg(240_000_000), || {
             Err(Error::Worker("crashed".to_owned()))
         });
-        let Some(Confirmation::Failed { reason }) = &record else {
+        let Some(Confirmation::Failed { reason, .. }) = &record else {
             panic!("expected a failed record, got {record:?}");
         };
         assert!(reason.contains("crashed"), "{reason}");
+    }
+
+    #[test]
+    fn confirm_verdict_runs_every_requested_draw() {
+        // Three draws all reproduce the verdict and the magnitude: the
+        // record carries all three, `second_*` describing the last.
+        let drawn = std::cell::RefCell::new(0);
+        let record = confirm_verdict(
+            Verdict::Regressed,
+            1.6,
+            0,
+            1,
+            3,
+            &cfg(1_200_000_000),
+            || {
+                let i = *drawn.borrow();
+                *drawn.borrow_mut() += 1;
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.6 + f64::from(i) * 0.1,
+                    ci: (1.4, 1.8),
+                })
+            },
+        );
+        let Some(Confirmation::Confirmed {
+            second_pct, draws, ..
+        }) = record
+        else {
+            panic!("expected a confirmed record");
+        };
+        assert_eq!(draws.len(), 3);
+        assert_eq!(*drawn.borrow(), 3, "every requested draw ran");
+        assert_eq!(second_pct, 1.8, "`second_*` describe the last draw");
+    }
+
+    #[test]
+    fn confirm_verdict_downgrades_on_any_draw_disagreement() {
+        // The second of three draws flips sign: the verdict is
+        // downgraded, `second_*` describe the first dissenter, and the
+        // draws list carries the sweep up to and including it.
+        let drawn = std::cell::RefCell::new(0);
+        let record = confirm_verdict(
+            Verdict::Regressed,
+            1.6,
+            0,
+            1,
+            3,
+            &cfg(1_200_000_000),
+            || {
+                let i = *drawn.borrow();
+                *drawn.borrow_mut() += 1;
+                let pct = if i == 1 { -1.6 } else { 1.6 };
+                Ok(ConfirmDraw {
+                    verdict: if i == 1 { Verdict::Improved } else { Verdict::Regressed },
+                    pct,
+                    ci: (pct - 0.2, pct + 0.2),
+                })
+            },
+        );
+        let Some(Confirmation::Unconfirmed {
+            second_verdict,
+            second_pct,
+            draws,
+            ..
+        }) = record
+        else {
+            panic!("expected an unconfirmed record");
+        };
+        assert_eq!(second_verdict, Verdict::Improved);
+        assert_eq!(second_pct, -1.6);
+        assert_eq!(draws.len(), 2, "the sweep stops at the first dissenter");
+    }
+
+    #[test]
+    fn confirm_verdict_budget_covers_the_whole_sequence() {
+        // The gate multiplies the projected per-draw cost by the draw
+        // count: a draw affordable once skips when three would not fit,
+        // all-or-nothing so the recorded draw count never quietly falls
+        // short of the requested count.
+        let skipped = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            29_999_999,
+            1,
+            3,
+            &cfg(240_000_000),
+            || panic!("no confirmation draw"),
+        );
+        assert_eq!(skipped, Some(Confirmation::Skipped));
+    }
+
+    #[test]
+    fn confirm_verdict_zero_draws_disable_the_confirmation() {
+        let record = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 0, &cfg(240_000_000), || {
+            panic!("no confirmation draw")
+        });
+        assert_eq!(record, None);
     }
 
     #[test]
@@ -1663,7 +2285,7 @@ mod tests {
         }];
         // The spawn sites pass one length per draw to both workers, so
         // the same call here stands for either side of the pair.
-        let command = worker_command(Path::new("exe"), 7, &env, Some(2048));
+        let command = worker_command(Path::new("exe"), 7, &env, Some(2048), Some(3));
         let envs: HashMap<&OsStr, &OsStr> = command
             .get_envs()
             .map(|(key, value)| (key, value.expect("pad and overrides set values")))
@@ -1674,7 +2296,7 @@ mod tests {
             .expect("pad set");
         assert_eq!(pad, &OsString::from("X".repeat(2048)).as_os_str());
         // Without a pad the key stays unset.
-        let command = worker_command(Path::new("exe"), 7, &[], None);
+        let command = worker_command(Path::new("exe"), 7, &[], None, None);
         assert!(
             command
                 .get_envs()

@@ -123,8 +123,8 @@ pub enum Verdict {
 }
 
 /// Why a comparison stopped at [`Verdict::Inconclusive`] (DESIGN section
-/// 5.3). The two call for different actions: a larger budget can help
-/// the cap, never an unconfirmed draw.
+/// 5.3). The three call for different actions: a larger budget can help
+/// the cap, never an unconfirmed or placement-disagreement draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InconclusiveReason {
     /// The sampling cap fired before the CI left the noise band.
@@ -132,6 +132,40 @@ pub enum InconclusiveReason {
     /// A change verdict was downgraded: the confirmation draw did not
     /// reproduce it.
     Unconfirmed,
+    /// A change verdict was downgraded: the per-copy layout effects of
+    /// a duplicated A/B pair disagreed (DESIGN section 5.3).
+    Placement,
+}
+
+/// One confirmation draw's reply: the re-measurement's verdict and the
+/// fields the magnitude check compares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfirmDraw {
+    pub verdict: Verdict,
+    /// Percent effect of the draw.
+    pub pct: f64,
+    /// t-interval on the draw's diff, `(lo, hi)`.
+    pub ci: (f64, f64),
+}
+
+impl From<&ComparisonOutcome> for ConfirmDraw {
+    fn from(outcome: &ComparisonOutcome) -> Self {
+        Self {
+            verdict: outcome.verdict,
+            pct: outcome.pct,
+            ci: outcome.ci,
+        }
+    }
+}
+
+impl From<&AbOutcome> for ConfirmDraw {
+    fn from(outcome: &AbOutcome) -> Self {
+        Self {
+            verdict: outcome.verdict,
+            pct: outcome.pct,
+            ci: outcome.ci,
+        }
+    }
 }
 
 /// Record of the layout confirmation draw on a comparison or A/B pair
@@ -139,24 +173,33 @@ pub enum InconclusiveReason {
 /// was re-measured in fresh processes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Confirmation {
-    /// The second draw reproduced the verdict and its magnitude; the
-    /// first-draw verdict stands.
+    /// Every redraw reproduced the verdict and its magnitude; the
+    /// first-draw verdict stands. `second_pct`/`second_ci` describe the
+    /// last draw; `draws` lists every redraw in order.
     Confirmed {
         second_pct: f64,
         second_ci: (f64, f64),
+        draws: Vec<ConfirmDraw>,
     },
-    /// The second draw disagreed; the verdict was downgraded to
-    /// `Inconclusive` with reason [`InconclusiveReason::Unconfirmed`].
+    /// A redraw disagreed; the verdict was downgraded to `Inconclusive`
+    /// with reason [`InconclusiveReason::Unconfirmed`].
+    /// `second_*` describe the first disagreeing draw; `draws` lists
+    /// the redraws up to and including it.
     Unconfirmed {
         second_verdict: Verdict,
         second_pct: f64,
         second_ci: (f64, f64),
+        draws: Vec<ConfirmDraw>,
     },
-    /// The confirmation draw failed (spawn, protocol, worker crash);
-    /// the failure is environmental, so the single-draw verdict stands,
-    /// under a stderr warning.
-    Failed { reason: String },
-    /// The first draw cost too much for a confirmation; the
+    /// A redraw failed (spawn, protocol, worker crash); the failure is
+    /// environmental, so the single-draw verdict stands, under a
+    /// stderr warning. `draws` lists the redraws that completed before
+    /// the failure.
+    Failed {
+        reason: String,
+        draws: Vec<ConfirmDraw>,
+    },
+    /// The draws would cost more than the confirmation budget; the
     /// single-draw verdict stands.
     Skipped,
 }
@@ -205,6 +248,14 @@ pub struct AbOutcome {
     /// Record of the layout confirmation draw; same meaning as on
     /// [`ComparisonOutcome`].
     pub confirmation: Option<Confirmation>,
+    /// Number of layout copies the pair ran each arm at (DESIGN section
+    /// 5.3): `Some(copies)` for a duplicated draw, `None` when the pair
+    /// ran unduplicated.
+    pub layout_copies: Option<usize>,
+    /// Per-copy percent effects of a duplicated draw, one entry per
+    /// measured copy, in copy order (a copy with no collected pair has
+    /// no entry); `None` when the pair ran unduplicated.
+    pub copy_pcts: Option<Vec<f64>>,
     /// Number of collected pairs.
     pub pairs: usize,
     /// Raw candidate-side wall time per pair, in ns, in pair order.

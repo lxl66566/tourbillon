@@ -10,9 +10,12 @@
 
 pub use clock::{measure_resolution, slice_floor_ns};
 pub use compare::{
-    ConfirmDraw, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, compare_arms, compare_live,
-    compare_loaded, confirm_verdict, worker_serve,
+    LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, compare_arms, compare_arms_copies, compare_live,
+    compare_live_copies, compare_loaded, confirm_verdict, copies_agree, copies_range,
+    settle_copies, worker_serve,
 };
+
+pub use crate::types::ConfirmDraw;
 
 mod clock;
 mod compare;

@@ -24,18 +24,22 @@
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
 //!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`, plus two
 //!   optional layout-confirmation fields (DESIGN 5.3): `inconclusive_reason` (`"cap"` |
-//!   `"unconfirmed"`, present when an `inconclusive` verdict records its stop reason) and
-//!   `confirmation` (present when a change verdict was confirmed or its confirmation was skipped:
-//!   `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed", second_verdict,
-//!   second_pct, second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}`).
+//!   `"unconfirmed"` | `"placement"`, present when an `inconclusive` verdict records its stop
+//!   reason) and `confirmation` (present when a change verdict was confirmed or its confirmation
+//!   was skipped: `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed",
+//!   second_verdict, second_pct, second_ci}` | `{status: "failed", reason}` | `{status:
+//!   "skipped"}`).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
-//!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, `pairs`,
-//!   `throughput` (optional; same object as the results' `throughput`, rate derived from the
-//!   candidate arm), `kernel_share_pct` (optional; percent of the pair's sampled wall time spent in
-//!   kernel mode, DESIGN 4.5), `cand_samples`, `base_samples` (raw per-pair wall times; pairs
-//!   persist nowhere else, so the run document carries the raw data).
+//!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, plus the
+//!   copy sweep of a duplicated pair (DESIGN 5.3): `layout_copies` (the copy count), `copy_pcts`
+//!   (one percent effect per measured copy), `copy_pct_spread` (largest minus smallest), all three
+//!   absent on unduplicated pairs. Also carries `pairs`, `throughput` (optional; same object as the
+//!   results' `throughput`, rate derived from the candidate arm), `kernel_share_pct` (optional;
+//!   percent of the pair's sampled wall time spent in kernel mode, DESIGN 4.5), `cand_samples`,
+//!   `base_samples` (raw per-pair wall times; pairs persist nowhere else, so the run document
+//!   carries the raw data).
 
 use std::{
     io::{self, Write},
@@ -46,7 +50,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::types::{
-    AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation,
+    AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, ConfirmDraw, Confirmation,
     InconclusiveReason, MeasureConfig, Note, Throughput, Verdict,
 };
 
@@ -208,34 +212,72 @@ fn inconclusive_reason_value(reason: InconclusiveReason) -> &'static str {
     match reason {
         InconclusiveReason::Cap => "cap",
         InconclusiveReason::Unconfirmed => "unconfirmed",
+        InconclusiveReason::Placement => "placement",
     }
 }
 
 /// Layout-confirmation record (DESIGN section 5.3).
+/// One draw entry of the confirmation record: `{verdict, pct, ci}`.
+/// Emitted only for multi-draw confirmations (`--confirm-draws` > 1),
+/// so single-draw records keep their exact old shape.
+fn draw_value(draw: &ConfirmDraw) -> Value {
+    json!({
+        "verdict": verdict_value(draw.verdict),
+        "pct": draw.pct,
+        "ci": [draw.ci.0, draw.ci.1],
+    })
+}
+
 fn confirmation_value(confirmation: &Confirmation) -> Value {
+    let draws_json = |draws: &[ConfirmDraw]| {
+        (!draws.is_empty()).then(|| {
+            let list: Vec<Value> = draws.iter().map(draw_value).collect();
+            ("draws", json!(list))
+        })
+    };
     match confirmation {
         Confirmation::Confirmed {
             second_pct,
             second_ci,
-        } => json!({
-            "status": "confirmed",
-            "second_pct": second_pct,
-            "second_ci": [second_ci.0, second_ci.1],
-        }),
+            draws,
+        } => {
+            let mut v = json!({
+                "status": "confirmed",
+                "second_pct": second_pct,
+                "second_ci": [second_ci.0, second_ci.1],
+            });
+            if let Some((key, list)) = draws_json(draws) {
+                v[key] = list;
+            }
+            v
+        },
         Confirmation::Unconfirmed {
             second_verdict,
             second_pct,
             second_ci,
-        } => json!({
-            "status": "unconfirmed",
-            "second_verdict": verdict_value(*second_verdict),
-            "second_pct": second_pct,
-            "second_ci": [second_ci.0, second_ci.1],
-        }),
-        Confirmation::Failed { reason } => json!({
-            "status": "failed",
-            "reason": reason,
-        }),
+            draws,
+        } => {
+            let mut v = json!({
+                "status": "unconfirmed",
+                "second_verdict": verdict_value(*second_verdict),
+                "second_pct": second_pct,
+                "second_ci": [second_ci.0, second_ci.1],
+            });
+            if let Some((key, list)) = draws_json(draws) {
+                v[key] = list;
+            }
+            v
+        },
+        Confirmation::Failed { reason, draws } => {
+            let mut v = json!({
+                "status": "failed",
+                "reason": reason,
+            });
+            if let Some((key, list)) = draws_json(draws) {
+                v[key] = list;
+            }
+            v
+        },
         Confirmation::Skipped => json!({ "status": "skipped" }),
     }
 }
@@ -337,6 +379,16 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         // Percent of the pair's sampled wall time spent in kernel mode
         // (DESIGN section 4.5).
         value["kernel_share_pct"] = json!(share * 100.0);
+    }
+    // Copy sweep of a duplicated pair (DESIGN 5.3): the count, one
+    // percent effect per measured copy, and their spread. Absent on
+    // unduplicated pairs, so their records keep the exact old shape.
+    if let Some(copies) = outcome.layout_copies {
+        value["layout_copies"] = json!(copies);
+        let pcts = outcome.copy_pcts.as_deref().unwrap_or(&[]);
+        value["copy_pcts"] = json!(pcts);
+        let (lo, hi) = crate::engine::copies_range(pcts);
+        value["copy_pct_spread"] = json!(hi - lo);
     }
     if let Some(tp) = throughput {
         value["throughput"] = throughput_value(
@@ -552,6 +604,8 @@ mod tests {
             verdict: Verdict::Improved,
             inconclusive_reason: None,
             confirmation: None,
+            layout_copies: None,
+            copy_pcts: None,
             pairs: 24,
             cand_samples: vec![49_000; 24],
             base_samples: vec![460_000; 24],
@@ -616,12 +670,85 @@ mod tests {
     }
 
     #[test]
+    fn ab_records_carry_the_copy_sweep_when_duplicated() {
+        // A duplicated pair reports the copy count, one percent per
+        // measured copy, and their spread; an unduplicated pair keeps
+        // the exact old record shape.
+        let ab = |layout_copies, copy_pcts, verdict| AbOutcome {
+            id: "pair".to_owned(),
+            candidate: "pair/candidate".to_owned(),
+            baseline: "pair/baseline".to_owned(),
+            cand_iters: 8,
+            base_iters: 8,
+            cand_mean: 100.0,
+            cand_ci: (90.0, 110.0),
+            diff_mean: 50.0,
+            pct: 100.0,
+            ci: (40.0, 60.0),
+            confidence: 0.95,
+            verdict,
+            inconclusive_reason: if verdict == Verdict::Inconclusive {
+                Some(InconclusiveReason::Placement)
+            } else {
+                None
+            },
+            confirmation: None,
+            layout_copies,
+            copy_pcts,
+            pairs: 4,
+            cand_samples: vec![800; 4],
+            base_samples: vec![400; 4],
+            kernel_share: None,
+        };
+        let meta = BenchMeta {
+            id: "pair".to_owned(),
+            group: vec![],
+            index: 0,
+            throughput: None,
+        };
+        let info = RunInfo {
+            session_start: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            fingerprint: Some("deadbeef".to_owned()),
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: vec![],
+        };
+        let rows = [(
+            meta.clone(),
+            ab(
+                Some(4),
+                Some(vec![10.0, 12.0, -89.5, 8.0]),
+                Verdict::Inconclusive,
+            ),
+        )];
+        let doc = run_document_with_ab(&info, &[], &rows);
+        let record = &doc["ab"][0];
+        assert_eq!(record["layout_copies"], 4);
+        assert_eq!(
+            record["copy_pcts"],
+            serde_json::json!([10.0, 12.0, -89.5, 8.0])
+        );
+        assert_eq!(record["copy_pct_spread"], 101.5);
+        assert_eq!(record["inconclusive_reason"], "placement");
+
+        // Unduplicated: none of the copy fields.
+        let rows = [(meta, ab(None, None, Verdict::Regressed))];
+        let doc = run_document_with_ab(&info, &[], &rows);
+        let record = &doc["ab"][0];
+        assert!(record.get("layout_copies").is_none(), "{record}");
+        assert!(record.get("copy_pcts").is_none(), "{record}");
+        assert!(record.get("copy_pct_spread").is_none(), "{record}");
+        assert!(record.get("inconclusive_reason").is_none(), "{record}");
+    }
+
+    #[test]
     fn confirmation_and_reason_fields_are_optional() {
         // Confirmed: both fields present with the second draw's numbers.
         let mut confirmed = comparison(CompareMode::ReplayInterleave);
         confirmed.confirmation = Some(Confirmation::Confirmed {
             second_pct: 1.20,
             second_ci: (1.0, 1.4),
+            draws: Vec::new(),
         });
         let entries = [ReportEntry {
             id: "sort/quick",
@@ -658,6 +785,7 @@ mod tests {
             second_verdict: Verdict::Unchanged,
             second_pct: 0.1,
             second_ci: (0.0, 0.2),
+            draws: Vec::new(),
         });
         let doc = run_document(&info, &[ReportEntry {
             id: "sort/quick",
@@ -672,6 +800,48 @@ mod tests {
         assert_eq!(confirmation["status"], "unconfirmed");
         assert_eq!(confirmation["second_verdict"], "unchanged");
         assert_eq!(confirmation["second_pct"], 0.1);
+
+        // A multi-draw confirmation lists every draw; a single-draw
+        // record keeps the exact old shape with no `draws` array.
+        let mut multi = comparison(CompareMode::ReplayInterleave);
+        multi.confirmation = Some(Confirmation::Confirmed {
+            second_pct: 1.2,
+            second_ci: (1.0, 1.4),
+            draws: vec![
+                ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.1,
+                    ci: (0.9, 1.3),
+                },
+                ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.2,
+                    ci: (1.0, 1.4),
+                },
+            ],
+        });
+        let doc = run_document(&info, &[ReportEntry {
+            id: "sort/quick",
+            outcome: &outcome(Note::None),
+            comparison: Some(&multi),
+            throughput: None,
+        }]);
+        let confirmation = &doc["results"][0]["comparison"]["confirmation"];
+        assert_eq!(confirmation["draws"].as_array().map(Vec::len), Some(2));
+        assert_eq!(confirmation["draws"][0]["verdict"], "regressed");
+        assert_eq!(confirmation["draws"][1]["pct"], 1.2);
+        let doc = run_document(&info, &[ReportEntry {
+            id: "sort/quick",
+            outcome: &outcome(Note::None),
+            comparison: Some(&confirmed),
+            throughput: None,
+        }]);
+        assert!(
+            doc["results"][0]["comparison"]["confirmation"]
+                .get("draws")
+                .is_none(),
+            "a single-draw record keeps the exact old shape"
+        );
 
         // A/B records carry the same fields; absent without a
         // confirmation.
@@ -690,6 +860,8 @@ mod tests {
             verdict: Verdict::Regressed,
             inconclusive_reason: None,
             confirmation: Some(Confirmation::Skipped),
+            layout_copies: None,
+            copy_pcts: None,
             pairs: 4,
             cand_samples: vec![800; 4],
             base_samples: vec![400; 4],
@@ -796,6 +968,8 @@ mod tests {
             verdict: Verdict::Improved,
             inconclusive_reason: None,
             confirmation: None,
+            layout_copies: None,
+            copy_pcts: None,
             pairs: 4,
             cand_samples: vec![800; 4],
             base_samples: vec![400; 4],

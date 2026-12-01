@@ -35,6 +35,12 @@ Benchmark harness options:
   --precision <pct>         Target relative CI half-width (default: 2%)
   --confidence <pct>        CI confidence level (default: 95%)
   --noise-threshold <pct>   Comparison noise band (default: 1%)
+  --layout-copies <n>       Layout copies each A/B pair arm is measured
+                            at: samples the link-time placement; pairs
+                            require copy agreement for a change verdict
+                            (default: 4, 0 disables, max 8)
+  --confirm-draws <n>      Confirmation draws settling a change verdict
+                            (default: 1, 0 disables, max 16)
   --max-time <dur>          Hard wall-time cap per bench (default: 10s)
 
   -h, --help                Print this help";
@@ -51,6 +57,10 @@ pub enum ColorMode {
 /// may raise it to `clock::slice_floor_ns(measured_resolution)`; an
 /// explicit `--slice` is the user's call and stands as parsed.
 pub const DEFAULT_SLICE: Duration = Duration::from_millis(5);
+
+/// Upper bound on `--confirm-draws`: each draw costs about the first
+/// measurement plus two process spawns, so the count stays bounded.
+const MAX_CONFIRM_DRAWS: usize = 16;
 
 /// Parsed command line: filters, measurement knobs, output options.
 ///
@@ -93,6 +103,18 @@ pub struct Cli {
     pub confidence: f64,
     /// `--noise-threshold <pct>` as a fraction (default 1%).
     pub noise_threshold: f64,
+    /// `--layout-copies <n>`: layout copies each A/B pair arm is
+    /// measured at (DESIGN section 5.3); 0 disables duplication.
+    /// Analysis-only: never hashed into `config_hash` — pairs are
+    /// always re-measured, so the knob never invalidates cached solo
+    /// results.
+    pub layout_copies: usize,
+    /// `--confirm-draws <n>`: how many confirmation draws settle a
+    /// change verdict (DESIGN section 5.3); a false verdict whose
+    /// per-draw survival probability is `p` survives `K` draws with
+    /// probability `p^K`. 0 disables the confirmation. Analysis-only:
+    /// never hashed into `config_hash`.
+    pub confirm_draws: usize,
     /// `--max-time`: hard wall-time cap per bench (default 10 s).
     pub max_time: Duration,
 }
@@ -116,6 +138,8 @@ impl Default for Cli {
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
+            layout_copies: 4,
+            confirm_draws: 1,
             max_time: Duration::from_secs(10),
         }
     }
@@ -201,6 +225,27 @@ where
                     &value(&mut parser, "--noise-threshold")?,
                     true,
                 )?;
+            },
+            Long("layout-copies") => {
+                let raw = value(&mut parser, "--layout-copies")?;
+                let copies = parse_count("--layout-copies", &raw)?;
+                if copies > crate::layout::MAX_LAYOUT_COPIES {
+                    return Err(Error::Usage(format!(
+                        "--layout-copies must be at most {}, got `{raw}`",
+                        crate::layout::MAX_LAYOUT_COPIES
+                    )));
+                }
+                cli.layout_copies = copies;
+            },
+            Long("confirm-draws") => {
+                let raw = value(&mut parser, "--confirm-draws")?;
+                let draws = parse_count("--confirm-draws", &raw)?;
+                if draws > MAX_CONFIRM_DRAWS {
+                    return Err(Error::Usage(format!(
+                        "--confirm-draws must be at most {MAX_CONFIRM_DRAWS}, got `{raw}`"
+                    )));
+                }
+                cli.confirm_draws = draws;
             },
             Long("max-time") => {
                 cli.max_time = parse_duration("--max-time", &value(&mut parser, "--max-time")?)?;
@@ -345,6 +390,7 @@ mod tests {
         assert_eq!(cli.precision, 0.02);
         assert_eq!(cli.confidence, 0.95);
         assert_eq!(cli.noise_threshold, 0.01);
+        assert_eq!(cli.layout_copies, 4);
         assert_eq!(cli.max_time, Duration::from_secs(10));
         assert_eq!(cli.color, ColorMode::Auto);
         assert!(cli.filter.is_none() && !cli.help && !cli.list && !cli.quiet);
@@ -410,6 +456,31 @@ mod tests {
         assert!(msg.contains("KEY=VALUE"), "{msg}");
         let msg = usage_error(&["--worker-env", "=1"]);
         assert!(msg.contains("key must not be empty"), "{msg}");
+    }
+
+    #[test]
+    fn layout_copies_forms() {
+        let cli = parse(&["--layout-copies", "8"]).expect("max copies parse");
+        assert_eq!(cli.layout_copies, 8);
+        let cli = parse(&["--layout-copies", "0"]).expect("0 disables");
+        assert_eq!(cli.layout_copies, 0);
+        let msg = usage_error(&["--layout-copies", "9"]);
+        assert!(msg.contains("--layout-copies must be at most 8"), "{msg}");
+        let msg = usage_error(&["--layout-copies", "x"]);
+        assert!(msg.contains("non-negative integer"), "{msg}");
+    }
+
+    #[test]
+    fn confirm_draws_forms() {
+        assert_eq!(Cli::default().confirm_draws, 1);
+        let cli = parse(&["--confirm-draws", "16"]).expect("max draws parse");
+        assert_eq!(cli.confirm_draws, 16);
+        let cli = parse(&["--confirm-draws", "0"]).expect("0 disables");
+        assert_eq!(cli.confirm_draws, 0);
+        let msg = usage_error(&["--confirm-draws", "17"]);
+        assert!(msg.contains("--confirm-draws must be at most 16"), "{msg}");
+        let msg = usage_error(&["--confirm-draws", "x"]);
+        assert!(msg.contains("non-negative integer"), "{msg}");
     }
 
     #[test]

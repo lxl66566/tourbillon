@@ -176,6 +176,7 @@ fn verdict_label(
             match inconclusive_reason {
                 Some(InconclusiveReason::Cap) => "inconclusive (cap)".to_owned(),
                 Some(InconclusiveReason::Unconfirmed) => "inconclusive (unconfirmed)".to_owned(),
+                Some(InconclusiveReason::Placement) => "inconclusive (placement)".to_owned(),
                 None => "inconclusive".to_owned(),
             },
             Some(Style::Yellow),
@@ -362,8 +363,11 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
 }
 
 /// One row of a comparison table: a bench compared on both sides, or one
-/// present on only one side.
+/// present on only one side. Rows are built once per bench and only moved
+/// into the render vec, so the variant-size spread is not on a hot path and
+/// boxing the large variant would only add derefs.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CompareRow {
     /// Compared against the baseline.
     Compared {
@@ -704,20 +708,42 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
                 outcome.inconclusive_reason,
                 outcome.confirmation.as_ref(),
             );
+            // A duplicated pair whose per-copy effects exceed the
+            // magnitude tolerance appends the copy range to the delta
+            // cell (DESIGN 5.3): the spread is the visible face of the
+            // placement disagreement behind a placement verdict.
+            let copy_note = outcome
+                .copy_pcts
+                .as_deref()
+                .filter(|pcts| !crate::engine::copies_agree(pcts))
+                .map(|pcts| {
+                    let (lo, hi) = crate::engine::copies_range(pcts);
+                    format!(
+                        " copies {}..{}",
+                        format::format_percent(lo),
+                        format::format_percent(hi)
+                    )
+                });
             let delta_cell = Cell::spans(
-                vec![
-                    Span::opt(
-                        format!("{:>pct_w$}", format::format_percent(outcome.pct)),
-                        verdict_style,
-                    ),
-                    Span::styled(
-                        format!(
-                            " {:<ci_w$}",
-                            delta_pct_ci(outcome.diff_mean, outcome.pct, outcome.ci)
+                {
+                    let mut spans = vec![
+                        Span::opt(
+                            format!("{:>pct_w$}", format::format_percent(outcome.pct)),
+                            verdict_style,
                         ),
-                        Style::Dim,
-                    ),
-                ],
+                        Span::styled(
+                            format!(
+                                " {:<ci_w$}",
+                                delta_pct_ci(outcome.diff_mean, outcome.pct, outcome.ci)
+                            ),
+                            Style::Dim,
+                        ),
+                    ];
+                    if let Some(note) = copy_note {
+                        spans.push(Span::styled(note, Style::Dim));
+                    }
+                    spans
+                },
                 Align::Left,
             );
             let mut row_cells = vec![
@@ -1066,6 +1092,8 @@ sort
             verdict,
             inconclusive_reason: None,
             confirmation: None,
+            layout_copies: None,
+            copy_pcts: None,
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
@@ -1102,10 +1130,12 @@ sort
             second_verdict: Verdict::Unchanged,
             second_pct: 0.1,
             second_ci: (0.0, 0.2),
+            draws: Vec::new(),
         });
         let mut failed = comparison(1.0, Verdict::Regressed, CompareMode::ReplayInterleave);
         failed.confirmation = Some(Confirmation::Failed {
             reason: "spawn failed".to_owned(),
+            draws: Vec::new(),
         });
         let rows = [
             CompareRow::Compared {
@@ -1157,11 +1187,13 @@ sort
             second_verdict: Verdict::Unchanged,
             second_pct: 0.0,
             second_ci: (0.0, 0.0),
+            draws: Vec::new(),
         });
         let mut confirmed = ab_table_rows(1.2, Verdict::Regressed);
         confirmed.1.confirmation = Some(Confirmation::Confirmed {
             second_pct: 1.1,
             second_ci: (1.0, 1.2),
+            draws: Vec::new(),
         });
         let out = ab_table(&[pair, confirmed]).render(140, false);
         assert!(out.contains("inconclusive (unconfirmed)"), "{out}");
@@ -1189,11 +1221,48 @@ sort
             verdict,
             inconclusive_reason: None,
             confirmation: None,
+            layout_copies: None,
+            copy_pcts: None,
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
             kernel_share: None,
         })
+    }
+
+    #[test]
+    fn ab_table_notes_copy_disagreement() {
+        // A duplicated pair whose per-copy effects exceed the magnitude
+        // tolerance appends the copy range to the delta cell and names
+        // the placement downgrade in the verdict; agreeing copies and
+        // unduplicated pairs stay clean.
+        let mut downgraded = ab_table_rows(-40.0, Verdict::Inconclusive);
+        downgraded.1.inconclusive_reason = Some(InconclusiveReason::Placement);
+        downgraded.1.layout_copies = Some(4);
+        downgraded.1.copy_pcts = Some(vec![10.0, 12.0, -89.5, 8.0]);
+        let mut agreeing = ab_table_rows(-89.5, Verdict::Improved);
+        agreeing.1.layout_copies = Some(4);
+        agreeing.1.copy_pcts = Some(vec![-89.0, -92.0, -88.0, -90.0]);
+        let plain = ab_table_rows(1.2, Verdict::Regressed);
+        let out = ab_table(&[downgraded, agreeing, plain]).render(160, false);
+        assert!(out.contains("inconclusive (placement)"), "{out}");
+        assert!(out.contains("copies -89.50%..+12.00%"), "{out}");
+        let clean = out
+            .lines()
+            .find(|line| line.contains("improved"))
+            .expect("row rendered");
+        assert!(
+            !clean.contains("copies"),
+            "agreeing copies stay clean: {clean}"
+        );
+        let untouched = out
+            .lines()
+            .find(|line| line.contains("regressed"))
+            .expect("row rendered");
+        assert!(
+            !untouched.contains("copies"),
+            "plain pairs stay clean: {untouched}"
+        );
     }
 
     #[test]

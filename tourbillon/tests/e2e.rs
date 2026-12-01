@@ -512,6 +512,10 @@ fn run_tests() -> i32 {
             "clone_share_measures_annotates_and_persists",
             clone_share_measures_annotates_and_persists,
         ),
+        (
+            "layout_copies_pairs_run_and_report",
+            layout_copies_pairs_run_and_report,
+        ),
     ];
     let mut failed = 0;
     for (name, test) in tests {
@@ -1116,6 +1120,47 @@ fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Val
 /// a cheap clone stays under the annotation threshold; entries without
 /// a harness-managed shared input carry no field; cached rows render
 /// the persisted share without re-measuring.
+fn layout_copies_pairs_run_and_report() {
+    let ws = TempWorkspace::new("ab-copies");
+    // Default: every pair duplicates at the CLI default of four copies,
+    // so each record carries the copy sweep.
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    for record in ab_records(&doc) {
+        assert_eq!(record["layout_copies"], 4, "{record}");
+        let pcts = record["copy_pcts"].as_array().expect("copy pcts");
+        assert!(!pcts.is_empty(), "at least one copy measured: {record}");
+        assert!(record["copy_pct_spread"].as_f64().is_some(), "{record}");
+    }
+    // An unchanged pair still passes with the sweep on: the copy rule
+    // only gates change verdicts.
+    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+    // A genuinely different pair keeps its change verdict across the
+    // sweep and confirms.
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(asym["verdict"], "improved", "{asym}");
+    assert_eq!(asym["confirmation"]["status"], "confirmed", "{asym}");
+    assert!(
+        asym["copy_pcts"]
+            .as_array()
+            .expect("copy pcts")
+            .iter()
+            .all(|pct| pct.as_f64().expect("pct") < -50.0),
+        "every copy reads the real difference: {asym}"
+    );
+    // Disabling returns the unduplicated record shape, and the equal-work
+    // pair still passes unchanged.
+    let out = ws.run(&["--layout-copies", "0", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    for record in ab_records(&doc) {
+        assert!(record.get("layout_copies").is_none(), "{record}");
+        assert!(record.get("copy_pcts").is_none(), "{record}");
+    }
+    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+}
+
 fn clone_share_measures_annotates_and_persists() {
     let ws = TempWorkspace::new("clone-share");
     // Run 1: measured. The 4 MB input dwarfs the nanosecond-scale body,

@@ -385,6 +385,9 @@ fn inconclusive_reason_str(reason: InconclusiveReason) -> &'static str {
     match reason {
         InconclusiveReason::Cap => "cap",
         InconclusiveReason::Unconfirmed => "unconfirmed",
+        // Pair-only reason (DESIGN 5.3); pair outcomes never persist, so
+        // it only serializes defensively on comparison records.
+        InconclusiveReason::Placement => "placement",
     }
 }
 
@@ -392,33 +395,57 @@ fn parse_inconclusive_reason(value: &serde_json::Value) -> Option<InconclusiveRe
     match value.as_str()? {
         "cap" => Some(InconclusiveReason::Cap),
         "unconfirmed" => Some(InconclusiveReason::Unconfirmed),
+        "placement" => Some(InconclusiveReason::Placement),
         _ => None,
     }
 }
 
 fn confirmation_to_json(confirmation: &Confirmation) -> serde_json::Value {
+    let draws_json = |draws: &[crate::types::ConfirmDraw]| {
+        if draws.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Array(
+                draws
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "verdict": verdict_str(d.verdict),
+                            "pct": d.pct,
+                            "ci": [d.ci.0, d.ci.1],
+                        })
+                    })
+                    .collect(),
+            )
+        }
+    };
     match confirmation {
         Confirmation::Confirmed {
             second_pct,
             second_ci,
+            draws,
         } => serde_json::json!({
             "status": "confirmed",
             "second_pct": second_pct,
             "second_ci": [second_ci.0, second_ci.1],
+            "draws": draws_json(draws),
         }),
         Confirmation::Unconfirmed {
             second_verdict,
             second_pct,
             second_ci,
+            draws,
         } => serde_json::json!({
             "status": "unconfirmed",
             "second_verdict": verdict_str(*second_verdict),
             "second_pct": second_pct,
             "second_ci": [second_ci.0, second_ci.1],
+            "draws": draws_json(draws),
         }),
-        Confirmation::Failed { reason } => serde_json::json!({
+        Confirmation::Failed { reason, draws } => serde_json::json!({
             "status": "failed",
             "reason": reason,
+            "draws": draws_json(draws),
         }),
         Confirmation::Skipped => serde_json::json!({ "status": "skipped" }),
     }
@@ -432,12 +459,30 @@ fn parse_confirmation(value: &serde_json::Value) -> Option<Confirmation> {
             get_ci(value, "second_ci").ok()?,
         ))
     };
+    // Absent on records persisted before multi-draw confirmations; a
+    // null `draws` serializes an empty list the same way.
+    let draws: Vec<crate::types::ConfirmDraw> = value
+        .get("draws")
+        .and_then(|d| d.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|d| {
+                    Some(crate::types::ConfirmDraw {
+                        verdict: parse_verdict(get_str(d, "verdict").ok()?).ok()?,
+                        pct: get_f64(d, "pct").ok()?,
+                        ci: get_ci(d, "ci").ok()?,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     match status {
         "confirmed" => {
             let (second_pct, second_ci) = second(value)?;
             Some(Confirmation::Confirmed {
                 second_pct,
                 second_ci,
+                draws,
             })
         },
         "unconfirmed" => {
@@ -446,10 +491,12 @@ fn parse_confirmation(value: &serde_json::Value) -> Option<Confirmation> {
                 second_verdict: parse_verdict(get_str(value, "second_verdict").ok()?).ok()?,
                 second_pct,
                 second_ci,
+                draws,
             })
         },
         "failed" => Some(Confirmation::Failed {
             reason: get_str(value, "reason").ok()?.to_owned(),
+            draws,
         }),
         "skipped" => Some(Confirmation::Skipped),
         _ => None,
@@ -663,6 +710,11 @@ mod tests {
             second_verdict: Verdict::Unchanged,
             second_pct: 0.2,
             second_ci: (0.1, 0.3),
+            draws: vec![crate::types::ConfirmDraw {
+                verdict: Verdict::Unchanged,
+                pct: 0.2,
+                ci: (0.1, 0.3),
+            }],
         });
         let value = result_to_json(&stored);
         assert_eq!(
@@ -704,6 +756,7 @@ mod tests {
         outcome.inconclusive_reason = None;
         outcome.confirmation = Some(Confirmation::Failed {
             reason: "spawn failed".to_owned(),
+            draws: Vec::new(),
         });
         let value = result_to_json(&stored);
         assert_eq!(
@@ -715,6 +768,7 @@ mod tests {
         outcome.confirmation = Some(Confirmation::Confirmed {
             second_pct: 1.5,
             second_ci: (1.4, 1.6),
+            draws: Vec::new(),
         });
         let value = result_to_json(&stored);
         assert_eq!(

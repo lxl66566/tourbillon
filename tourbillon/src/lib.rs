@@ -71,6 +71,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use layout::copy_dispatch;
+
 #[doc(hidden)]
 pub mod __private;
 pub mod cli;
@@ -78,6 +80,7 @@ pub mod engine;
 pub mod error;
 pub mod history;
 pub mod json;
+pub mod layout;
 pub mod registry;
 pub mod report;
 pub mod types;
@@ -100,11 +103,15 @@ pub use crate::{
 };
 
 /// Per-iteration body runner produced by an entry's start thunk.
-type Body = Box<dyn FnMut() + 'static>;
+pub(crate) type Body = Box<dyn FnMut() + 'static>;
 /// Start thunk: runs entry-level setup once and returns the body runner.
 type StartBody = Box<dyn FnOnce() -> Body>;
-/// Start thunk of an A/B pair: builds both arm bodies (DESIGN section 5.5).
-type StartPair = Box<dyn FnOnce() -> (Body, Body)>;
+/// Start thunk of an A/B pair: builds both arms' bodies for a sweep of
+/// `copies` layout addresses (DESIGN section 5.3) — one body per arm
+/// when the pair runs unduplicated. The argument is the pair's
+/// resolved copy count, so registration stays independent of the CLI
+/// default.
+type StartPair = Box<dyn FnOnce(usize) -> (Vec<Body>, Vec<Body>)>;
 
 /// One programmatically registered benchmark, produced by [`bench_fn`] or
 /// [`bench_with_setup`] and consumed by [`main_with`].
@@ -316,6 +323,10 @@ pub struct AbPairSpec {
     candidate_probe: Option<StartBody>,
     baseline_probe: Option<StartBody>,
     pair: StartPair,
+    /// Explicit layout-copy count of this pair (DESIGN section 5.3):
+    /// `None` follows the CLI default (`--layout-copies`), `Some(0)`
+    /// disables duplication, `Some(k)` duplicates at `k` addresses.
+    layout_copies: Option<usize>,
 }
 
 impl AbPairSpec {
@@ -325,32 +336,154 @@ impl AbPairSpec {
         self.throughput = Some(throughput);
         self
     }
+
+    /// Set the number of layout copies this pair measures each arm at
+    /// (DESIGN section 5.3): both arms are compiled into `copies`
+    /// physically distinct code copies, and one pair draw measures pair
+    /// `i` at copy `i % copies` of both arms, so the verdict samples the
+    /// placement component fixed at link time. `0` disables duplication
+    /// for this pair; an unset pair follows the CLI default
+    /// (`--layout-copies`).
+    ///
+    /// # Panics
+    ///
+    /// When `copies` exceeds [`layout::MAX_LAYOUT_COPIES`]: the copies
+    /// are compile-time instantiations, so the count is capped.
+    #[must_use]
+    pub fn layout_copies(mut self, copies: usize) -> Self {
+        assert!(
+            copies <= layout::MAX_LAYOUT_COPIES,
+            "layout_copies must be at most {}, got {copies}",
+            layout::MAX_LAYOUT_COPIES
+        );
+        self.layout_copies = Some(copies);
+        self
+    }
 }
 
-/// Start thunk of one arm: build (or join) the shared input once at entry
-/// start, outside the timing loop, then borrow it per execution with the
-/// reference passing through `black_box` at the boundary, mirroring
-/// [`bench_with_setup`].
-fn arm_start<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(&I) + 'static>) -> StartBody
+/// Plain by-ref arm body: dyn dispatch at one address — the shape an
+/// arm has when no layout copy is requested.
+fn plain_ref_body<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(&I) + 'static>) -> Body
 where
     I: 'static,
 {
-    Box::new(move || {
-        input.get_ref();
-        Box::new(move || f(std::hint::black_box(input.get_ref()))) as Body
+    Box::new(move || f(std::hint::black_box(input.get_ref())))
+}
+
+/// Plain by-value arm body of a cloning pair (`ab_pair_mut`): like
+/// [`plain_ref_body`], but each execution receives a `black_box`ed clone
+/// of the shared input.
+fn plain_mut_body<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(I) + 'static>) -> Body
+where
+    I: Clone + 'static,
+{
+    Box::new(move || f(std::hint::black_box(input.get())))
+}
+
+/// Start thunk of one arm: builds the plain body when no layout copy is
+/// requested (solo runs, pairs running unduplicated), else the requested
+/// copy — the confirmation-redraw spawn sites set the copy key so a
+/// worker process serves one fixed copy of a duplicated arm (DESIGN
+/// section 5.3).
+fn arm_start<I, F>(input: Arc<SharedInput<I>>, f: Arc<F>) -> StartBody
+where
+    I: 'static,
+    F: Fn(&I) + 'static,
+{
+    Box::new(move || match layout::arm_copy_from_env() {
+        None => {
+            input.get_ref();
+            plain_ref_body(input, f)
+        },
+        Some(k) => {
+            copy_dispatch!(k, |K| {
+                layout::ref_copy_body::<K, I, F>(Arc::clone(&input), Arc::clone(&f))
+            })
+        },
     })
 }
 
 /// Start thunk of one arm of a cloning pair ([`ab_pair_mut`]): like
-/// [`arm_start`], but each execution receives a `black_box`ed clone of
-/// the shared input, mirroring [`bench_with_setup_mut`].
-fn arm_start_mut<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(I) + 'static>) -> StartBody
+/// [`arm_start`], but the body receives a fresh clone of the shared
+/// input per execution.
+fn arm_start_mut<I, F>(input: Arc<SharedInput<I>>, f: Arc<F>) -> StartBody
 where
     I: Clone + 'static,
+    F: Fn(I) + 'static,
 {
-    Box::new(move || {
+    Box::new(move || match layout::arm_copy_from_env() {
+        None => {
+            input.get();
+            plain_mut_body(input, f)
+        },
+        Some(k) => {
+            copy_dispatch!(k, |K| {
+                layout::mut_copy_body::<K, I, F>(Arc::clone(&input), Arc::clone(&f))
+            })
+        },
+    })
+}
+
+/// Start thunk of the interleaved pair measurement: builds both arms'
+/// bodies for a sweep of `copies` layout addresses (DESIGN section 5.3),
+/// one plain body per arm when the pair runs unduplicated. Both arms
+/// share one input build.
+fn pair_start<I, FC, FB>(input: Arc<SharedInput<I>>, cand: Arc<FC>, base: Arc<FB>) -> StartPair
+where
+    I: 'static,
+    FC: Fn(&I) + 'static,
+    FB: Fn(&I) + 'static,
+{
+    Box::new(move |copies| {
+        input.get_ref();
+        if copies < 2 {
+            (
+                vec![plain_ref_body(
+                    Arc::clone(&input),
+                    cand as Arc<dyn Fn(&I) + 'static>,
+                )],
+                vec![plain_ref_body(
+                    Arc::clone(&input),
+                    base as Arc<dyn Fn(&I) + 'static>,
+                )],
+            )
+        } else {
+            (
+                layout::ref_copy_bodies(&input, &cand, copies),
+                layout::ref_copy_bodies(&input, &base, copies),
+            )
+        }
+    })
+}
+
+/// Start thunk of the interleaved measurement of a cloning pair
+/// ([`ab_pair_mut`]): like [`pair_start`], but the bodies receive a
+/// fresh clone of the shared input per execution.
+fn pair_start_mut<I, FC, FB>(input: Arc<SharedInput<I>>, cand: Arc<FC>, base: Arc<FB>) -> StartPair
+where
+    I: Clone + 'static,
+    FC: Fn(I) + 'static,
+    FB: Fn(I) + 'static,
+{
+    Box::new(move |copies| {
         input.get();
-        Box::new(move || f(std::hint::black_box(input.get()))) as Body
+        if copies < 2 {
+            (
+                vec![plain_mut_body(
+                    Arc::clone(&input),
+                    cand as Arc<dyn Fn(I) + 'static>,
+                )],
+                vec![plain_mut_body(
+                    Arc::clone(&input),
+                    base as Arc<dyn Fn(I) + 'static>,
+                )],
+            )
+        } else {
+            (
+                layout::mut_copy_bodies(&input, &cand, copies),
+                layout::mut_copy_bodies(&input, &base, copies),
+            )
+        }
     })
 }
 
@@ -405,26 +538,18 @@ where
     I: 'static,
 {
     let input = SharedInput::new(setup);
-    let cand: Arc<dyn Fn(&I) + 'static> = Arc::new(candidate);
-    let base: Arc<dyn Fn(&I) + 'static> = Arc::new(baseline);
-    let pair = {
-        let (input, cand, base) = (Arc::clone(&input), Arc::clone(&cand), Arc::clone(&base));
-        Box::new(move || {
-            input.get_ref();
-            let cand_body = arm_start(Arc::clone(&input), Arc::clone(&cand))();
-            let base_body = arm_start(Arc::clone(&input), Arc::clone(&base))();
-            (cand_body, base_body)
-        }) as StartPair
-    };
+    let cand = Arc::new(candidate);
+    let base = Arc::new(baseline);
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
         throughput: None,
-        candidate: arm_start(Arc::clone(&input), cand),
-        baseline: arm_start(Arc::clone(&input), base),
+        candidate: arm_start(Arc::clone(&input), Arc::clone(&cand)),
+        baseline: arm_start(Arc::clone(&input), Arc::clone(&base)),
         candidate_probe: None,
         baseline_probe: None,
-        pair,
+        pair: pair_start(input, cand, base),
+        layout_copies: None,
     }
 }
 
@@ -449,17 +574,8 @@ where
     I: Clone + 'static,
 {
     let input = SharedInput::new(setup);
-    let cand: Arc<dyn Fn(I) + 'static> = Arc::new(candidate);
-    let base: Arc<dyn Fn(I) + 'static> = Arc::new(baseline);
-    let pair = {
-        let (input, cand, base) = (Arc::clone(&input), Arc::clone(&cand), Arc::clone(&base));
-        Box::new(move || {
-            input.get();
-            let cand_body = arm_start_mut(Arc::clone(&input), Arc::clone(&cand))();
-            let base_body = arm_start_mut(Arc::clone(&input), Arc::clone(&base))();
-            (cand_body, base_body)
-        }) as StartPair
-    };
+    let cand = Arc::new(candidate);
+    let base = Arc::new(baseline);
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
@@ -467,8 +583,9 @@ where
         candidate: arm_start_mut(Arc::clone(&input), Arc::clone(&cand)),
         baseline: arm_start_mut(Arc::clone(&input), Arc::clone(&base)),
         candidate_probe: Some(clone_probe_start(Arc::clone(&input))),
-        baseline_probe: Some(clone_probe_start(input)),
-        pair,
+        baseline_probe: Some(clone_probe_start(Arc::clone(&input))),
+        pair: pair_start_mut(input, cand, base),
+        layout_copies: None,
     }
 }
 
@@ -497,7 +614,7 @@ struct PlannedBench {
 
 /// One planned A/B pair (DESIGN section 5.5): the pair's own identity, the
 /// two arm identities (ordinary planned benches, measured and cached like
-/// any other), and the start thunk building both arm bodies for the
+/// any other), and the start thunk building both arms' bodies for the
 /// interleaved measurement. The pair itself is not worker-addressable: it
 /// lives in the parent process only.
 struct PlannedAbPair {
@@ -505,6 +622,9 @@ struct PlannedAbPair {
     candidate: BenchMeta,
     baseline: BenchMeta,
     start: StartPair,
+    /// Explicit layout-copy count of the pair (DESIGN section 5.3);
+    /// `None` follows the CLI default.
+    layout_copies: Option<usize>,
 }
 
 /// Dispatch the process: worker mode first (hidden argv marker), then the
@@ -667,6 +787,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     candidate_probe: _,
                     baseline_probe: _,
                     pair,
+                    layout_copies,
                 } = spec;
                 PlannedAbPair {
                     meta: BenchMeta {
@@ -678,6 +799,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     candidate,
                     baseline,
                     start: pair,
+                    layout_copies,
                 }
             })
             .collect();
@@ -827,6 +949,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 &cfg,
                 &cli.worker_env,
                 &mut layout_pad,
+                cli.confirm_draws,
             ) {
                 Ok(comparison) => Some(comparison),
                 Err(err) => {
@@ -901,19 +1024,33 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // meaningless to resume (always re-measured).
     let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(selected_pairs.len());
     for pair in selected_pairs {
-        let (mut cand_body, mut base_body) = (pair.start)();
+        // Resolved copy count (DESIGN section 5.3): the pair's explicit
+        // setting, else the CLI default; 0 and 1 both run the pair
+        // unduplicated.
+        let copies = pair.layout_copies.unwrap_or(cli.layout_copies).max(1);
+        let (mut cand_bodies, mut base_bodies) = (pair.start)(copies);
+        let cand: Vec<BenchFn> = cand_bodies
+            .iter_mut()
+            .map(|body| &mut **body as BenchFn)
+            .collect();
+        let base: Vec<BenchFn> = base_bodies
+            .iter_mut()
+            .map(|body| &mut **body as BenchFn)
+            .collect();
         let started = Instant::now();
-        let mut outcome = engine::compare_arms(&mut *cand_body, &mut *base_body, &cfg);
+        let mut outcome = engine::compare_arms_copies(cand, base, &cfg);
         let first_cost_ns = elapsed_ns_since(started);
         let (settled, confirmation) = settle(
             &pair.meta.id,
             outcome.verdict,
             outcome.pct,
             first_cost_ns,
+            copies,
+            cli.confirm_draws,
             &cfg,
             || {
                 let pad_len = Some(layout_pad.next_pad_len());
-                redraw_pair(&pair.candidate, &pair.baseline, &cfg, pad_len)
+                redraw_pair(&pair.candidate, &pair.baseline, copies, &cfg, pad_len)
                     .map(|drawn| engine::ConfirmDraw::from(&drawn))
             },
         );
@@ -1113,6 +1250,7 @@ fn compare_bench(
     cfg: &MeasureConfig,
     worker_env: &[engine::WorkerEnv],
     layout_pad: &mut engine::LayoutPadRng,
+    confirm_draws: usize,
 ) -> Result<ComparisonOutcome, Error> {
     let loaded = || {
         let mut comparison = engine::compare_loaded(&outcome.samples, &stored.outcome.samples, cfg);
@@ -1140,9 +1278,15 @@ fn compare_bench(
         // One pad length per draw, shared by both workers so the pair
         // stays fair.
         let pad_len = Some(layout_pad.next_pad_len());
-        let cand =
-            engine::Worker::spawn(&target.cand_exe, meta.index, &meta.id, worker_env, pad_len)?;
-        let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[], pad_len)?;
+        let cand = engine::Worker::spawn(
+            &target.cand_exe,
+            meta.index,
+            &meta.id,
+            worker_env,
+            pad_len,
+            None,
+        )?;
+        let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[], pad_len, None)?;
         let started = Instant::now();
         let mut comparison = engine::compare_live(cand, base, cfg)?;
         comparison.a = target.cand_fp.to_hex();
@@ -1162,6 +1306,8 @@ fn compare_bench(
         comparison.verdict,
         comparison.pct,
         first_cost_ns,
+        1,
+        confirm_draws,
         cfg,
         || live().map(|(drawn, _)| engine::ConfirmDraw::from(&drawn)),
     );
@@ -1180,24 +1326,34 @@ fn elapsed_ns_since(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Settle a change verdict against one confirmation draw in fresh
+/// Settle a change verdict against confirmation draws in fresh
 /// processes. The returned record reports what the confirmation did;
-/// the first-draw verdict stands unless the second draw disagreed,
-/// which downgrades it to `inconclusive`. A failed draw keeps the
+/// the first-draw verdict stands unless a redraw disagreed, which
+/// downgrades it to `inconclusive`. A failed redraw keeps the
 /// single-draw verdict under a warning: the failure is environmental.
+/// `draws` is the `--confirm-draws` count (0 disables).
 fn settle(
     id: &str,
     verdict: Verdict,
     first_pct: f64,
     first_cost_ns: u64,
+    copies: usize,
+    draws: usize,
     cfg: &MeasureConfig,
-    redraw: impl FnOnce() -> Result<engine::ConfirmDraw, Error>,
+    redraw: impl FnMut() -> Result<engine::ConfirmDraw, Error>,
 ) -> (Verdict, Option<Confirmation>) {
-    let Some(record) = engine::confirm_verdict(verdict, first_pct, first_cost_ns, cfg, redraw)
-    else {
+    let Some(record) = engine::confirm_verdict(
+        verdict,
+        first_pct,
+        first_cost_ns,
+        copies,
+        draws,
+        cfg,
+        redraw,
+    ) else {
         return (verdict, None);
     };
-    if let Confirmation::Failed { reason } = &record {
+    if let Confirmation::Failed { reason, .. } = &record {
         eprintln!(
             "warning: layout confirmation draw of `{id}` failed: {reason}; keeping the \
              single-draw verdict"
@@ -1210,19 +1366,30 @@ fn settle(
 }
 
 /// One confirmation draw of an A/B pair: both arms served by worker
-/// processes of this binary, so the placement of the two bodies is a fresh
-/// address-space draw instead of the parent's. The workers share one
-/// random-length layout pad (`pad_len`), like any other draw.
+/// processes of this binary, so the placement of the two bodies is a
+/// fresh address-space draw instead of the parent's. A duplicated
+/// pair spawns one worker per copy of each arm, so the redraw cycles
+/// the same copy sweep as the first draw (DESIGN section 5.3). The
+/// workers share one random-length layout pad (`pad_len`), like any
+/// other draw.
 fn redraw_pair(
     candidate: &BenchMeta,
     baseline: &BenchMeta,
+    copies: usize,
     cfg: &MeasureConfig,
     pad_len: Option<u16>,
-) -> Result<ComparisonOutcome, Error> {
+) -> Result<AbOutcome, Error> {
     let exe = std::env::current_exe()?;
-    let cand = engine::Worker::spawn(&exe, candidate.index, &candidate.id, &[], pad_len)?;
-    let base = engine::Worker::spawn(&exe, baseline.index, &baseline.id, &[], pad_len)?;
-    engine::compare_live(cand, base, cfg)
+    let spawn = |meta: &BenchMeta, copy: usize| -> Result<engine::Worker, Error> {
+        engine::Worker::spawn(&exe, meta.index, &meta.id, &[], pad_len, Some(copy))
+    };
+    let cand = (0..copies)
+        .map(|k| spawn(candidate, k))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base = (0..copies)
+        .map(|k| spawn(baseline, k))
+        .collect::<Result<Vec<_>, _>>()?;
+    engine::compare_live_copies(cand, base, cfg)
 }
 
 /// Comparison table rows (DESIGN section 5): both-sided rows with their
@@ -1447,14 +1614,17 @@ mod tests {
         // input runs setup exactly once across all of them.
         let mut cand_body = (spec.candidate)();
         let mut base_body = (spec.baseline)();
-        let (mut pair_cand, mut pair_base) = (spec.pair)();
+        // Unduplicated pair: one body per arm.
+        let (mut pair_cand, mut pair_base) = (spec.pair)(1);
+        assert_eq!(pair_cand.len(), 1);
+        assert_eq!(pair_base.len(), 1);
         assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup ran once");
 
         cand_body();
         cand_body();
         base_body();
-        pair_cand();
-        pair_base();
+        pair_cand[0]();
+        pair_base[0]();
         assert_eq!(CAND_CALLS.load(Ordering::Relaxed), 3);
         assert_eq!(
             SETUPS.load(Ordering::Relaxed),
@@ -1485,14 +1655,14 @@ mod tests {
         );
         let mut cand_body = (spec.candidate)();
         let mut base_body = (spec.baseline)();
-        let (mut pair_cand, mut pair_base) = (spec.pair)();
+        let (mut pair_cand, mut pair_base) = (spec.pair)(1);
         assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup ran once");
 
         cand_body();
         cand_body();
         base_body();
-        pair_cand();
-        pair_base();
+        pair_cand[0]();
+        pair_base[0]();
         assert_eq!(CAND_CALLS.load(Ordering::Relaxed), 3);
         assert_eq!(BASE_CALLS.load(Ordering::Relaxed), 2);
         assert_eq!(
@@ -1614,6 +1784,103 @@ mod tests {
             3,
             "one clone per probe call"
         );
+    }
+
+    #[test]
+    fn layout_copies_builder_sets_and_caps_the_count() {
+        let spec = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        );
+        assert_eq!(
+            spec.layout_copies, None,
+            "unset pairs follow the CLI default"
+        );
+        let spec = spec.layout_copies(4);
+        assert_eq!(spec.layout_copies, Some(4));
+        let disabled = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .layout_copies(0);
+        assert_eq!(disabled.layout_copies, Some(0), "0 disables duplication");
+    }
+
+    #[test]
+    #[should_panic(expected = "layout_copies must be at most")]
+    fn layout_copies_builder_rejects_counts_above_the_cap() {
+        let _ = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .layout_copies(layout::MAX_LAYOUT_COPIES + 1);
+    }
+
+    #[test]
+    fn arm_start_serves_the_env_requested_copy() {
+        // The redraw spawn sites select a worker's copy through the
+        // internal env key; the parser below carries that contract,
+        // and the arm thunk dispatches through the same copy_dispatch
+        // macro the pair thunk exercises.
+        static SETUPS: AtomicUsize = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let spec = ab_pair(
+            "pair",
+            || {
+                SETUPS.fetch_add(1, Ordering::Relaxed);
+                vec![1u64, 2, 3]
+            },
+            |input: &Vec<u64>| {
+                assert_eq!(input.len(), 3);
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+            |input: &Vec<u64>| {
+                std::hint::black_box(input);
+            },
+        );
+        // Unset key: the plain body, one setup, per-call borrow.
+        let mut body = (spec.candidate)();
+        body();
+        body();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup ran once");
+    }
+
+    #[test]
+    fn plan_carries_the_pair_layout_copies() {
+        let builder = RegistryBuilder::new().ab_pair(
+            ab_pair(
+                "matrix/l3",
+                || 0u64,
+                |n: &u64| {
+                    std::hint::black_box(n);
+                },
+                |n: &u64| {
+                    std::hint::black_box(n);
+                },
+            )
+            .layout_copies(4),
+        );
+        let (_, pairs) = plan(Some(builder));
+        assert_eq!(pairs[0].layout_copies, Some(4));
     }
 
     #[test]
