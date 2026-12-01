@@ -1,13 +1,14 @@
 ---
 id: report-lane-doc-cross-check
 description: "Post-merge doc check: report-lane docs reference lane-A features (--no-replay, cross-machine refusal, toolchain annotation)"
-status: open
+status: done
 priority: 2
 type: task
 tags: [review]
 assignee: lane-report
 created_at: 2026-12-02T08:36:01.366338798Z
-updated_at: 2026-12-02T08:36:01.366338798Z
+updated_at: 2026-12-02T09:44:33.706519224Z
+done_at: 2026-12-02T09:44:33.706519224Z
 ---
 Cross-lane dependency flagged by the report lane (P2-23 alignment):
 

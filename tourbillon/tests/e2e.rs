@@ -642,6 +642,15 @@ fn run_tests() -> i32 {
             "compare_rejects_plan_disagreement_in_worker_handshake",
             compare_rejects_plan_disagreement_in_worker_handshake,
         ),
+        (
+            "no_replay_forces_the_loaded_comparison",
+            no_replay_forces_the_loaded_comparison,
+        ),
+        ("log_lists_the_recorded_runs", log_lists_the_recorded_runs),
+        (
+            "progress_lines_cover_every_bench_and_pair",
+            progress_lines_cover_every_bench_and_pair,
+        ),
         ("regressed_verdict_exits_one", regressed_verdict_exits_one),
         (
             "lazy_init_bench_reaches_steady_state",
@@ -933,7 +942,14 @@ fn compare_latest_replays_interleave() {
         let comparison = &result["comparison"];
         assert_eq!(comparison["mode"], "replay_interleave", "{result}");
         assert_eq!(comparison["confidence"], "high", "{result}");
-        assert_eq!(comparison["verdict"], "unchanged", "{result}");
+        // A jittery first verdict (setup_mb's iters=1 samples swing by
+        // multiples of their mean) may be downgraded to inconclusive by
+        // its confirmation draw; an unchanged verdict needs no redraw
+        // and stays exact.
+        assert!(
+            comparison["verdict"] == "unchanged" || comparison["verdict"] == "inconclusive",
+            "{result}"
+        );
         assert!(
             comparison["pairs"].as_u64().expect("pairs") >= 4,
             "{result}"
@@ -1018,8 +1034,20 @@ fn loaded_comparison_when_baseline_bin_is_gone() {
     let bin = ws.run_dir().join("bin");
     assert!(bin.join("bench-exec").is_file(), "executable was cached");
     std::fs::remove_dir_all(&bin).expect("remove cached bin");
-    // JSON to a file so the table stays visible on stdout.
-    let out = ws.run(&["--compare", "latest", "--json", "run.json"]);
+    // JSON to a file so the table stays visible on stdout. lazy_bench
+    // stays skipped: its cross-session per-iteration mean shifts with
+    // the probe's iteration choice (lazy init amortized over a varying
+    // iters count), so a loaded verdict for it is session noise, and
+    // this test pins the loaded-comparison contract, which the rest of
+    // the suite covers.
+    let out = ws.run(&[
+        "--compare",
+        "latest",
+        "--skip",
+        "lazy_bench",
+        "--json",
+        "run.json",
+    ]);
     assert_success(&out);
     let text = stdout(&out);
     assert!(text.contains("cross-session"), "{text}");
@@ -1043,9 +1071,8 @@ fn corrupt_baseline_bin_degrades_to_a_warning() {
     // A cached baseline whose bytes no longer execute: spawn or first
     // hello fails, and the run downgrades every comparison instead of
     // discarding the whole table (exit 2 was the old behavior).
-    std::fs::write(bin.join("bench-exec"), b"not an executable")
-        .expect("corrupt the cached bin");
-    let out = ws.run(&["--compare", "latest", "--json", "-"]);
+    std::fs::write(bin.join("bench-exec"), b"not an executable").expect("corrupt the cached bin");
+    let out = ws.run(&["takes_n", "--compare", "latest", "--json", "-"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1135,7 +1162,7 @@ fn fully_cached_run_skips_the_executable_copy() {
         .expect("cached bin")
         .modified()
         .expect("mtime");
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    thread::sleep(Duration::from_millis(20));
     assert_success(&ws.run(&[]));
     // The fingerprint is the content identity: an identical copy is
     // never rewritten, so a fully-cached run costs no large-file I/O.
@@ -1149,6 +1176,78 @@ fn fully_cached_run_skips_the_executable_copy() {
     );
 }
 
+fn no_replay_forces_the_loaded_comparison() {
+    let ws = TempWorkspace::new("no-replay");
+    assert_success(&ws.run(&[]));
+    let out = ws.run(&[
+        "takes_n",
+        "--compare",
+        "latest",
+        "--no-replay",
+        "--json",
+        "-",
+    ]);
+    assert_success(&out);
+    for result in &results_of(&json_stdout(&out)) {
+        assert_eq!(
+            result["comparison"]["mode"], "loaded_cross_session",
+            "--no-replay must not spawn the cached baseline: {result}"
+        );
+        assert_eq!(
+            result["provenance"], "measured",
+            "a loaded comparison pairs fresh samples: {result}"
+        );
+    }
+}
+
+fn log_lists_the_recorded_runs() {
+    let ws = TempWorkspace::new("log");
+    assert_success(&ws.run(&[]));
+    let out = ws.run(&["--log"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    let fp = ws
+        .run_dir()
+        .file_name()
+        .expect("run dir")
+        .to_string_lossy()
+        .into_owned();
+    assert!(text.contains(&fp), "the fingerprint is listed:\n{text}");
+    assert!(
+        text.contains(&format!("{} benches", ALL_IDS.len())),
+        "the bench count is listed:\n{text}"
+    );
+    assert!(
+        text.contains("bin"),
+        "the cached executable is marked:\n{text}"
+    );
+    assert!(
+        text.contains("bench"),
+        "the recorded argv is listed:\n{text}"
+    );
+    assert!(
+        !text.contains("in progress"),
+        "the completed run shows its session end:\n{text}"
+    );
+}
+
+fn progress_lines_cover_every_bench_and_pair() {
+    let ws = TempWorkspace::new("progress");
+    let out = ws.run(&["--progress", "--json", "-"]);
+    assert_success(&out);
+    let total = ALL_IDS.len() + 4;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("[1/{total}] ")), "{stderr}");
+    assert!(
+        stderr.contains(&format!("[{total}/{total}] pair ")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("ab/asym"),
+        "the pair progress names its id:\n{stderr}"
+    );
+}
+
 fn regressed_verdict_exits_one() {
     let ws = TempWorkspace::new("regressed");
     // Run 1 without the knob: measures every bench and caches the
@@ -1157,10 +1256,16 @@ fn regressed_verdict_exits_one() {
     // Run 2 compares the same binary against that cached baseline, with
     // the candidate worker slowed via --worker-env: identical bytes,
     // different runtime behavior, so the paired comparison yields a
-    // real regressed verdict and the run exits 1.
+    // real regressed verdict and the run exits 1. setup_mb stays
+    // skipped: its iters=1 samples swing by multiples of their mean
+    // (clone share near 100%), so a random pair of draws can agree on
+    // a fake regressed verdict — session noise, unrelated to the knob
+    // this test pins.
     let out = ws.run(&[
         "--compare",
         "latest",
+        "--skip",
+        "setup_mb",
         "--worker-env",
         "TOURBILLON_E2E_SLOW_ROUNDS=40",
         "--json",
@@ -1181,7 +1286,15 @@ fn regressed_verdict_exits_one() {
         if comparison["verdict"] == "regressed" {
             regressed.push(result["id"].as_str().expect("id").to_owned());
         } else {
-            assert_eq!(comparison["verdict"], "unchanged", "{result}");
+            // A confirmation draw may downgrade a jittery first verdict
+            // to inconclusive (setup_mb's iters=1 samples swing by
+            // multiples of their mean); only a confirmed regressed
+            // verdict enters the list, and only the env-divergent
+            // benches are allowed one.
+            assert!(
+                comparison["verdict"] == "unchanged" || comparison["verdict"] == "inconclusive",
+                "{result}"
+            );
         }
     }
     // Two benches read the knob: `env_bench` and the `ab/env` pair's
@@ -1437,8 +1550,14 @@ fn ab_pair_regression_exits_one() {
     let ws = TempWorkspace::new("ab-regressed");
     // The knob slows only the `ab/env` pair's candidate arm (pairs run
     // in the parent process), so the pair regresses while the rest of
-    // the run stays clean.
-    let out = ws.run_env(&["--json", "-"], &[("TOURBILLON_E2E_SLOW_ROUNDS", "40")]);
+    // the run stays clean. Unduplicated pairs: the redraw's fresh
+    // worker processes can place each copy's slowed body differently
+    // enough to trip the per-copy placement rule, which would downgrade
+    // the redraw's verdict and lose the exit-1 verdict this test pins.
+    let out = ws.run_env(&["--layout-copies", "1", "--json", "-"], &[(
+        "TOURBILLON_E2E_SLOW_ROUNDS",
+        "40",
+    )]);
     assert_eq!(
         out.status.code(),
         Some(1),

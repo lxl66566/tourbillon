@@ -44,8 +44,11 @@ Results live in a machine-local cache, never in `target/` or the repo:
 
 ```
 <user cache>/tourbillon/workspaces/<ws-key>/runs/<fingerprint>/
-  meta.json                 run identity: argv, session times, full-plan bench id list,
-                            environment warnings when the census found any
+  meta.json                 run identity: argv (worker-env values redacted), session times,
+                            full-plan bench id list, host facts (host id, boot id, timer
+                            resolution, effective slice), git branch/commit when the
+                            workspace is a checkout, environment warnings when the census
+                            found any
   results/<bench-key>.json  one file per bench: raw samples, estimate, duration, clone and
                             kernel shares
   bin/bench-exec            cached executable copy, for replay interleave
@@ -72,7 +75,10 @@ Results live in the platform user cache (`LOCALAPPDATA` on Windows, `XDG_CACHE_H
 cargo bench -- --compare latest        # A/B vs the most recent completed run
 cargo bench -- --compare 9f3a1c        # A/B vs a fingerprint prefix
 cargo bench -- --compare latest --json - > after.json
+cargo bench -- --compare latest --no-replay   # never execute the cached baseline
 ```
+
+`--no-replay` forces the loaded cross-session comparison even when the baseline executable survives in the cache — restricted CI environments that may not spawn cached binaries. Browse what is recorded with `--log`: one line per run (fingerprint, session end or `in progress`, bench count, a `bin` marker when the cached executable survives, warning count, recorded argv), newest first. `--progress` prints one stderr line per bench (`[i/total] <id>`, pairs as `[i/total] pair <id>`) for long silent suites.
 
 `latest` picks the run with the newest session end (nanosecond resolution) among runs that completed with a `meta.json`; a cold start with no recorded run is a normal state — the run measures solo with a warning. A hex prefix must match exactly one run; absence or ambiguity lists the candidates and exits 2, so copy enough characters to be unique.
 
@@ -93,10 +99,13 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `[filter]`                      | run only ids containing the substring (single)                   |
 | `--skip <substr>`               | exclude ids containing the substring                              |
 | `--list`                        | print registered ids and exit                                    |
+| `--log`                         | print the recorded runs (fp, session end, benches, bin, argv) and exit |
+| `--progress`                    | one progress line per bench/pair on stderr                        |
 | `--json <path\|->`              | write the run document (`-` = stdout, table suppressed)           |
 | `--color <auto\|always\|never>` | ANSI colors                                                      |
 | `--quiet`                       | suppress the table (JSON unaffected)                             |
 | `--compare <fp-prefix\|latest>` | pair against a stored run                                        |
+| `--no-replay`                   | force the cross-session loaded comparison (no spawning the cached baseline) |
 | `--worker-env <KEY=VAL>`        | env override for the candidate worker (repeatable; `KEY=` clears) |
 | `--no-resume`                   | re-measure even when cached results match                        |
 | `--rerun <substr>`              | re-measure matching ids, resume the rest                          |

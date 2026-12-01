@@ -289,7 +289,6 @@ pub(crate) fn pe_fixture(coff_ts: u32, dbg_ts: u32, guid: [u8; 16], code: u8) ->
     b
 }
 
-
 /// Minimal fat (universal) Mach-O image for tests: a big-endian fat
 /// header naming the given slices, each a 64-bit little-endian thin
 /// image with one `LC_UUID` load command. `fat64` selects the 64-bit
@@ -306,7 +305,11 @@ pub(crate) fn macho_fat_fixture(fat64: bool, slices: &[[u8; 16]], code: u8) -> V
     } else {
         &[0xca, 0xfe, 0xba, 0xbe]
     });
-    b[4..8].copy_from_slice(&u32::try_from(slices.len()).expect("slice count").to_be_bytes());
+    b[4..8].copy_from_slice(
+        &u32::try_from(slices.len())
+            .expect("slice count")
+            .to_be_bytes(),
+    );
     let mut offset = header_len;
     for (i, uuid) in slices.iter().enumerate() {
         let entry = 8 + i * entsize;
@@ -348,8 +351,9 @@ fn macho_thin_fixture(uuid: [u8; 16], code: u8) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use xxhash_rust::xxh3::xxh3_128;
+
+    use super::*;
 
     #[test]
     fn pe_mask_zeroes_exactly_the_volatile_fields() {
@@ -395,7 +399,6 @@ mod tests {
         assert!(b[40..56].iter().all(|&x| x == 0));
     }
 
-
     #[test]
     fn macho_fat_masks_every_architecture_slice() {
         for fat64 in [false, true] {
@@ -413,7 +416,10 @@ mod tests {
                 assert_eq!(bytes[start + 80], 0x90);
             }
             // The fat header itself carries no volatile fields.
-            assert_eq!(&bytes[0..4], if fat64 { &[0xca, 0xfe, 0xba, 0xbf] } else { &[0xca, 0xfe, 0xba, 0xbe] });
+            assert_eq!(
+                &bytes[0..4],
+                if fat64 { &[0xca, 0xfe, 0xba, 0xbf] } else { &[0xca, 0xfe, 0xba, 0xbe] }
+            );
         }
     }
 

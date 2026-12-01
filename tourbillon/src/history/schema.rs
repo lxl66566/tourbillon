@@ -107,6 +107,14 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
     if !meta.environment_warnings.is_empty() {
         value["environment_warnings"] = serde_json::json!(&meta.environment_warnings);
     }
+    // Additive: the workspace's git checkout at run time, when one was
+    // observable and it was not part of any key.
+    if let Some(git) = &meta.git {
+        value["git"] = serde_json::json!({
+            "branch": &git.branch,
+            "commit": &git.commit,
+        });
+    }
     value
 }
 
@@ -230,11 +238,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     let timer_resolution_ns = value
         .get("timer_resolution_ns")
         .and_then(serde_json::Value::as_u64);
-    let estimate = parse_estimate(
-        get_obj(value, "estimate")?,
-        &samples,
-        timer_resolution_ns,
-    )?;
+    let estimate = parse_estimate(get_obj(value, "estimate")?, &samples, timer_resolution_ns)?;
     let note = parse_note(get_str(value, "note")?)?;
     // Optional since schema version 1: absent on entries that clone
     // nothing (by-ref shared input included); a non-number value reads
@@ -702,14 +706,20 @@ mod tests {
             .retain(|key, _| !matches!(key.as_str(), "min" | "max" | "fenced_lo" | "fenced_hi"));
         let estimate = &result_from_json(&value).expect("parse").outcome.estimate;
         assert_eq!(estimate.max, 6.0);
-        assert_eq!(estimate.fenced_hi, 6.0, "the one-tick floor keeps the noise sample");
+        assert_eq!(
+            estimate.fenced_hi, 6.0,
+            "the one-tick floor keeps the noise sample"
+        );
 
         value
             .as_object_mut()
             .expect("object")
             .remove("timer_resolution_ns");
         let estimate = &result_from_json(&value).expect("parse").outcome.estimate;
-        assert_eq!(estimate.max, 6.0, "raw extremes always keep the noise sample");
+        assert_eq!(
+            estimate.max, 6.0,
+            "raw extremes always keep the noise sample"
+        );
         assert_eq!(estimate.fenced_hi, 5.0, "the legacy zero floor trims it");
     }
 
@@ -973,6 +983,10 @@ mod tests {
             environment_warnings: vec![
                 "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".into(),
             ],
+            git: Some(crate::history::GitFacts {
+                branch: Some("feature".into()),
+                commit: "0123456789abcdef".into(),
+            }),
         };
         let value = meta_to_json(&meta);
         for key in [
@@ -993,6 +1007,14 @@ mod tests {
         }
         // The nanosecond twin orders `latest`.
         assert_eq!(meta_latest_rank(&value), Some(200_000_000_123));
+        assert_eq!(value["git"]["branch"], json!("feature"));
+        assert_eq!(value["git"]["commit"], json!("0123456789abcdef"));
+        // A workspace without a git checkout writes no git field.
+        let unversioned = RunMeta {
+            git: None,
+            ..meta.clone()
+        };
+        assert!(meta_to_json(&unversioned).get("git").is_none());
         // The census field is additive: absent when there was nothing to
         // say, tolerated when reads never knew it.
         let quiet = RunMeta {
@@ -1039,6 +1061,7 @@ mod tests {
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
+            git: None,
         };
         let later = RunMeta {
             session_end_ns: Some(200_000_000_001),

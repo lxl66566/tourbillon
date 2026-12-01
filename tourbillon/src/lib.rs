@@ -701,9 +701,13 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
         // stderr: stdout stays reserved for report tables and the
         // `--json -` document, which must stay pure JSON on every path.
         eprintln!(
-            "no benches registered — if your benches are in src/, run with --features bench \
-             (see the tourbillon README)"
+            "no benches registered — if your benches are in src/, run with --features bench (see \
+             the tourbillon README)"
         );
+        return 0;
+    }
+    if cli.log {
+        print_run_log();
         return 0;
     }
     if cli.list {
@@ -1063,16 +1067,20 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // while an unmatched or ambiguous fingerprint prefix is a usage
     // error the user must fix.
     let mut compare = match cli.compare.as_deref() {
-        Some(spec) => match compare_target(history.as_ref(), fp, exe.as_deref(), spec) {
-            Ok(target) => Some(target),
-            Err(err) if spec.eq_ignore_ascii_case("latest") => {
-                eprintln!("warning: no previous run to compare against ({err}); measuring solo");
-                None
-            },
-            Err(err) => {
-                let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
-                return 2;
-            },
+        Some(spec) => {
+            match compare_target(history.as_ref(), fp, exe.as_deref(), spec, cli.no_replay) {
+                Ok(target) => Some(target),
+                Err(err) if spec.eq_ignore_ascii_case("latest") => {
+                    eprintln!(
+                        "warning: no previous run to compare against ({err}); measuring solo"
+                    );
+                    None
+                },
+                Err(err) => {
+                    let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
+                    return 2;
+                },
+            }
         },
         None => None,
     };
@@ -1095,28 +1103,28 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         .zip(fp)
         .filter(|_| !selected.is_empty() || !selected_pairs.is_empty())
         .map(|(history, fp)| {
-        let meta = history::RunMeta {
-            fingerprint: fp,
-            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
-            // Not observable without spawning a compiler; left null
-            // rather than guessed. meta.json annotations are
-            // best-effort and never part of any key.
-            toolchain: None,
-            argv: redacted_argv(),
-            session_start: unix_secs(session_start),
-            session_end: None,
-            session_start_ns: unix_nanos(session_start),
-            session_end_ns: None,
-            bench_ids: plan_ids.clone(),
-            timer_resolution_ns: cfg.timer_resolution_ns,
-            effective_slice_ns: cfg.slice_ns,
-            environment_warnings: env_warnings.clone(),
-        };
-        persist_run_start(history, fp, exe.as_deref(), &meta);
-        (history, fp, meta)
-    });
-    if let (Some(target), Some(history), Some(fp)) =
-        (compare.as_mut(), history.as_ref(), fp)
+            let meta = history::RunMeta {
+                fingerprint: fp,
+                harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+                // Not observable without spawning a compiler; left null
+                // rather than guessed. meta.json annotations are
+                // best-effort and never part of any key.
+                toolchain: None,
+                argv: redacted_argv(),
+                session_start: unix_secs(session_start),
+                session_end: None,
+                session_start_ns: unix_nanos(session_start),
+                session_end_ns: None,
+                bench_ids: plan_ids.clone(),
+                timer_resolution_ns: cfg.timer_resolution_ns,
+                effective_slice_ns: cfg.slice_ns,
+                environment_warnings: env_warnings.clone(),
+                git: git_annotation(),
+            };
+            persist_run_start(history, fp, exe.as_deref(), &meta);
+            (history, fp, meta)
+        });
+    if let (Some(target), Some(history), Some(fp)) = (compare.as_mut(), history.as_ref(), fp)
         && let Some(cached) = history.cached_executable(&fp)
     {
         target.cand_exe = cached;
@@ -1131,8 +1139,8 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         .and_then(history::History::try_acquire_measure_lock);
     if measure_lock.is_none() && history.is_some() {
         eprintln!(
-            "warning: another tourbillon run is measuring this workspace; this run's numbers \
-             are contended"
+            "warning: another tourbillon run is measuring this workspace; this run's numbers are \
+             contended"
         );
     }
 
@@ -1149,7 +1157,13 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // report tables and the `--json -` document. Restored before the
     // reports are written below.
     let stdout_guard = measurement_stdout_guard();
+    let total = selected.len() + selected_pairs.len();
+    let mut done = 0usize;
     for bench in selected {
+        if cli.progress {
+            done += 1;
+            eprintln!("[{done}/{total}] {}", bench.meta.id);
+        }
         let (meta, outcome, comparison) = measure_bench(
             bench,
             cli,
@@ -1187,7 +1201,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // for it. The pair record goes to the run document only: the arms
     // persist their solo results like any bench, and the ratio itself is
     // meaningless to resume (always re-measured).
-    let mut ab_rows = run_ab_pairs(cli, selected_pairs, &cfg, &mut layout_pad);
+    let mut ab_rows = run_ab_pairs(cli, selected_pairs, &cfg, &mut layout_pad, total, &mut done);
 
     order_for_report(&mut results, &mut comparisons, &mut ab_rows);
 
@@ -1452,6 +1466,7 @@ fn compare_target(
     fp: Option<history::Fingerprint>,
     exe: Option<&std::path::Path>,
     spec: &str,
+    no_replay: bool,
 ) -> Result<CompareTarget, Error> {
     let Some((history, cand_fp)) = history.zip(fp) else {
         return Err(Error::Compare(
@@ -1465,7 +1480,9 @@ fn compare_target(
     };
     let fp = history.resolve_compare(spec)?;
     Ok(CompareTarget {
-        exe: history.cached_executable(&fp),
+        // `--no-replay` forces the loaded comparison (DESIGN section 6.6):
+        // restricted CI environments may not execute cached binaries.
+        exe: if no_replay { None } else { history.cached_executable(&fp) },
         bench_ids: history.run_bench_ids(&fp),
         fp,
         cand_exe: cand_exe.to_owned(),
@@ -1520,9 +1537,8 @@ fn compare_bench(
         }
         if outcome.cached {
             eprintln!(
-                "warning: `{}` fell back to a cross-session comparison, but its candidate \
-                 samples are a stored record; re-measure with `--rerun {}` for a fresh \
-                 comparison",
+                "warning: `{}` fell back to a cross-session comparison, but its candidate samples \
+                 are a stored record; re-measure with `--rerun {}` for a fresh comparison",
                 meta.id, meta.id
             );
             return None;
@@ -1558,15 +1574,15 @@ fn compare_bench(
         // crashes at startup, an unreadable binary — downgrades to the
         // loaded fallback below instead of failing the whole run.
         let cand = engine::Worker::spawn(
-        &target.cand_exe,
-        meta.index,
-        &meta.id,
-        worker_env,
-        pad_len,
-        None,
-        read_timeout,
-    )
-    .map_err(|err| Error::Protocol(format!("cannot spawn the candidate worker: {err}")))?;
+            &target.cand_exe,
+            meta.index,
+            &meta.id,
+            worker_env,
+            pad_len,
+            None,
+            read_timeout,
+        )
+        .map_err(|err| Error::Protocol(format!("cannot spawn the candidate worker: {err}")))?;
         let base = engine::Worker::spawn(
             base_exe,
             base_index,
@@ -1576,7 +1592,7 @@ fn compare_bench(
             None,
             read_timeout,
         )
-            .map_err(|err| Error::Protocol(format!("cannot spawn the baseline worker: {err}")))?;
+        .map_err(|err| Error::Protocol(format!("cannot spawn the baseline worker: {err}")))?;
         let started = Instant::now();
         let mut comparison = engine::compare_live(cand, base, cfg)?;
         comparison.a = target.cand_fp.to_hex();
@@ -1618,14 +1634,21 @@ fn compare_bench(
 /// never stand in for it. The pair record goes to the run document only:
 /// the arms persist their solo results like any bench, and the ratio
 /// itself is meaningless to resume (always re-measured).
+#[allow(clippy::too_many_arguments)]
 fn run_ab_pairs(
     cli: &cli::Cli,
     pairs: Vec<PlannedAbPair>,
     cfg: &MeasureConfig,
     layout_pad: &mut engine::LayoutPadRng,
+    total: usize,
+    done: &mut usize,
 ) -> Vec<(BenchMeta, AbOutcome)> {
     let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(pairs.len());
     for pair in pairs {
+        if cli.progress {
+            *done += 1;
+            eprintln!("[{done}/{total}] pair {}", pair.meta.id);
+        }
         // Resolved copy count (DESIGN section 5.3): the pair's explicit
         // setting, else the CLI default; 0 and 1 both run the pair
         // unduplicated.
@@ -1709,9 +1732,8 @@ fn measure_bench(
     // stored baseline; a resumed outcome would pair two stored
     // records, so such a bench re-measures (DESIGN section 6.6).
     let loaded_compare = baseline.is_some()
-        && compare.is_some_and(|target| {
-            target.exe.is_none() || target.base_index(&meta.id).is_none()
-        });
+        && compare
+            .is_some_and(|target| target.exe.is_none() || target.base_index(&meta.id).is_none());
     let mut stored_result: Option<history::StoredResult> = None;
     // Resume (DESIGN section 6.4): a stored result under the same
     // fingerprint and measurement config renders as cached;
@@ -2003,6 +2025,98 @@ pub(crate) fn nanos_saturated(d: Duration) -> u64 {
 /// time.
 fn elapsed_ns(started: SystemTime) -> u64 {
     started.elapsed().map_or(0, nanos_saturated)
+}
+
+/// The `--log` view: every recorded run of this workspace, newest
+/// first, on stdout (DESIGN section 6.6 browsing). One line per run:
+/// fingerprint, session end, bench count, cached-executable marker,
+/// warning count, and the recorded argv.
+fn print_run_log() {
+    match history::open(Some(workspace_root())) {
+        Ok(history) => {
+            for summary in history.run_summaries() {
+                let ended = match summary.session_end {
+                    Some(end) => end.to_string(),
+                    None => "in progress".to_owned(),
+                };
+                let bin = if summary.has_bin { " bin" } else { "" };
+                let warnings = if summary.warnings > 0 {
+                    format!(
+                        " {} warning{}",
+                        summary.warnings,
+                        if summary.warnings == 1 { "" } else { "s" }
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{}  {}  {:>3} benches{bin}{warnings}  {}",
+                    summary.fp.to_hex(),
+                    ended,
+                    summary.bench_count,
+                    summary.argv.join(" ")
+                );
+            }
+        },
+        Err(err) => eprintln!("warning: history unavailable: {err}"),
+    }
+}
+
+/// Best-effort git checkout annotation of the workspace root (DESIGN
+/// section 6.3): the branch and commit of `.git/HEAD` and the ref it
+/// names, through the `gitdir:` pointer of a linked worktree.
+/// Informational only, never part of any key.
+fn git_annotation() -> Option<history::GitFacts> {
+    git_annotation_at(&workspace_root())
+}
+
+/// [`git_annotation`] against an explicit root; test seam.
+fn git_annotation_at(root: &std::path::Path) -> Option<history::GitFacts> {
+    let dotgit = root.join(".git");
+    let gitdir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let pointer = std::fs::read_to_string(&dotgit).ok()?;
+        let gitdir = pointer.trim().strip_prefix("gitdir:")?.trim();
+        let gitdir = std::path::PathBuf::from(gitdir);
+        if gitdir.is_absolute() { gitdir } else { root.join(gitdir) }
+    };
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = head.trim();
+    let (branch, commit) = if let Some(reference) = head.strip_prefix("ref: ") {
+        let branch = reference.strip_prefix("refs/heads/").map(str::to_owned);
+        let commit = read_git_ref(&gitdir, reference)?;
+        (branch, commit)
+    } else {
+        // Detached HEAD: the id itself.
+        (None, head.to_owned())
+    };
+    (!commit.is_empty()).then_some(history::GitFacts { branch, commit })
+}
+
+/// The commit id a `.git/HEAD` ref names: the loose ref file first, then
+/// `packed-refs`. Linked worktrees keep most refs in the main
+/// repository, so the common dir (two levels above the worktree
+/// gitdir) is the second lookup.
+fn read_git_ref(gitdir: &std::path::Path, reference: &str) -> Option<String> {
+    let common = gitdir
+        .ancestors()
+        .nth(2)
+        .map_or_else(|| gitdir.to_path_buf(), std::path::Path::to_path_buf);
+    for base in [gitdir, common.as_path()] {
+        if let Ok(commit) = std::fs::read_to_string(base.join(reference)) {
+            return Some(commit.trim().to_owned());
+        }
+        if let Ok(packed) = std::fs::read_to_string(base.join("packed-refs"))
+            && let Some(commit) = packed.lines().find_map(|line| {
+                let (commit, name) = line.split_once(' ')?;
+                (name.trim() == reference).then(|| commit.trim().to_owned())
+            })
+        {
+            return Some(commit);
+        }
+    }
+    None
 }
 
 /// Workspace root: the nearest ancestor directory of the cwd whose
@@ -2516,10 +2630,78 @@ mod tests {
     }
 
     #[test]
+    fn git_annotation_reads_branch_commit_worktrees_and_detached_heads() {
+        let root = std::env::temp_dir().join(format!("tourbillon-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A plain checkout: HEAD names a loose branch ref.
+        let git = root.join(".git");
+        std::fs::create_dir_all(git.join("refs/heads")).expect("create git dir");
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature\n").expect("HEAD");
+        std::fs::write(
+            git.join("refs/heads/feature"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("ref");
+        let facts = git_annotation_at(&root).expect("plain checkout annotated");
+        assert_eq!(facts.branch.as_deref(), Some("feature"));
+        assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
+        // A packed ref resolves when the loose file is gone.
+        std::fs::remove_file(git.join("refs/heads/feature")).expect("remove loose ref");
+        assert_eq!(
+            git_annotation_at(&root).map(|facts| facts.branch),
+            None,
+            "a packed-only ref has no branch name to resolve without the common dir"
+        );
+        std::fs::write(
+            git.join("packed-refs"),
+            "0123456789abcdef0123456789abcdef01234567 refs/heads/feature\n",
+        )
+        .expect("packed refs");
+        let facts = git_annotation_at(&root).expect("packed ref annotated");
+        assert_eq!(facts.branch.as_deref(), Some("feature"));
+        assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
+        // A detached HEAD carries the commit id and no branch.
+        std::fs::write(
+            git.join("HEAD"),
+            "fedcba0987654321fedcba0987654321fedcba09\n",
+        )
+        .expect("detached HEAD");
+        let facts = git_annotation_at(&root).expect("detached HEAD annotated");
+        assert_eq!(facts.branch, None);
+        assert_eq!(facts.commit, "fedcba0987654321fedcba0987654321fedcba09");
+        // A linked worktree: `.git` is a `gitdir:` pointer, and the loose
+        // ref lives in the main repository's common dir.
+        let main_root = root.join("main");
+        let main_git = main_root.join(".git");
+        let worktree = root.join("wt");
+        std::fs::create_dir_all(main_git.join("refs/heads")).expect("main git dir");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let wt_git = main_git.join("worktrees").join("feature-wt");
+        std::fs::create_dir_all(&wt_git).expect("worktree git dir");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .expect("worktree pointer");
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feature\n").expect("HEAD");
+        std::fs::write(
+            main_git.join("refs/heads/feature"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("main ref");
+        let facts = git_annotation_at(&worktree).expect("linked worktree annotated");
+        assert_eq!(facts.branch.as_deref(), Some("feature"));
+        assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
+        // No checkout at all: no annotation, never an error.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).expect("bare dir");
+        assert_eq!(git_annotation_at(&bare), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn redacted_argv_keeps_worker_env_keys_and_drops_their_values() {
-        let sanitize = |args: &[&str]| {
-            redacted_argv_from(args.iter().map(|arg| (*arg).to_owned()))
-        };
+        let sanitize = |args: &[&str]| redacted_argv_from(args.iter().map(|arg| (*arg).to_owned()));
         assert_eq!(
             sanitize(&["bench", "--slice", "1ms"]),
             ["bench", "--slice", "1ms"],
@@ -2538,14 +2720,20 @@ mod tests {
                 "--worker-env",
                 "X=",
             ]),
-            ["bench", "--worker-env", "RAYON_NUM_THREADS=<redacted>", "--worker-env", "X=<redacted>"],
+            [
+                "bench",
+                "--worker-env",
+                "RAYON_NUM_THREADS=<redacted>",
+                "--worker-env",
+                "X=<redacted>"
+            ],
             "clearing forms redact the same way"
         );
         // Degenerate tails never panic.
-        assert_eq!(
-            sanitize(&["bench", "--worker-env"]),
-            ["bench", "--worker-env"]
-        );
+        assert_eq!(sanitize(&["bench", "--worker-env"]), [
+            "bench",
+            "--worker-env"
+        ]);
     }
 
     #[test]
@@ -2561,7 +2749,10 @@ mod tests {
         assert_eq!(coarse.timer_resolution_ns, 50_000);
         // Both runs hash the same requested knobs: the raised slice and
         // the measured resolution are host facts, never key inputs.
-        assert_eq!(run_cache_hash(&cli), history::config_hash(&cli.measure_config()));
+        assert_eq!(
+            run_cache_hash(&cli),
+            history::config_hash(&cli.measure_config())
+        );
         // An explicit slice is the user's call: part of the key and
         // never raised.
         let explicit = cli::parse_from(["--slice", "20ms"]).expect("parse");
@@ -2577,15 +2768,12 @@ mod tests {
             group: Vec::new(),
             index: 0,
             throughput: None,
+            tags: Vec::new(),
         };
         // A resolvable baseline passes through untouched.
-        assert!(
-            baseline_or_skip(Some(stored_with(Note::None)), &meta).is_some()
-        );
+        assert!(baseline_or_skip(Some(stored_with(Note::None)), &meta).is_some());
         // An imprecise baseline is usable: wider, but a real timing.
-        assert!(
-            baseline_or_skip(Some(stored_with(Note::Imprecise)), &meta).is_some()
-        );
+        assert!(baseline_or_skip(Some(stored_with(Note::Imprecise)), &meta).is_some());
         // A degenerate baseline has a zero mean and would fake a
         // regressed verdict against any positive candidate mean.
         assert!(baseline_or_skip(Some(stored_with(Note::TooFast)), &meta).is_none());

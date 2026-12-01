@@ -174,6 +174,39 @@ pub struct RunMeta {
     /// 3.1), e.g. an active CPU frequency scaling policy. Informational
     /// only: absent (empty) on a quiet machine and on non-Linux.
     pub environment_warnings: Vec<String>,
+    /// Best-effort git checkout annotation of the workspace (branch,
+    /// commit); informational only, never part of any key.
+    pub git: Option<GitFacts>,
+}
+
+/// Best-effort git checkout annotation of a run (DESIGN section 6.3):
+/// the checked-out branch and commit id, informational only, never part
+/// of any key. Computed by the caller from the workspace root and
+/// persisted with the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFacts {
+    /// Branch name; `None` for a detached HEAD.
+    pub branch: Option<String>,
+    /// Commit id, hex.
+    pub commit: String,
+}
+
+/// One recorded run of [`History::run_summaries`] (the `--log` view).
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub fp: Fingerprint,
+    /// Session end, unix seconds; `None` while the run is in progress.
+    pub session_end: Option<u64>,
+    /// `latest` ordering rank, nanoseconds.
+    pub rank: u128,
+    /// Bench count of the run's recorded plan.
+    pub bench_count: usize,
+    /// Whether the cached executable copy survives.
+    pub has_bin: bool,
+    /// Environment warnings recorded with the run.
+    pub warnings: usize,
+    /// Recorded argv (worker-env values redacted).
+    pub argv: Vec<String>,
 }
 
 /// Newest cached executables kept by [`History::gc`] (DESIGN section 6.5).
@@ -204,8 +237,8 @@ pub fn open(workspace: Option<PathBuf>) -> io::Result<History> {
     // history lives; say so instead of silently switching semantics.
     if cfg!(windows) && std::env::var_os("LOCALAPPDATA").is_none() {
         eprintln!(
-            "warning: LOCALAPPDATA is not set; the history cache falls back to \
-             XDG_CACHE_HOME or HOME"
+            "warning: LOCALAPPDATA is not set; the history cache falls back to XDG_CACHE_HOME or \
+             HOME"
         );
     }
     open_at(&cache, workspace)
@@ -324,9 +357,15 @@ impl History {
         if let Some(result) = schema::result_from_json(&value) {
             return Some(result);
         }
-        let reason = match value.get("schema_version").and_then(serde_json::Value::as_u64) {
+        let reason = match value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+        {
             Some(version) if version != schema::SCHEMA_VERSION => {
-                format!("schema version {version} is newer than {}", schema::SCHEMA_VERSION)
+                format!(
+                    "schema version {version} is newer than {}",
+                    schema::SCHEMA_VERSION
+                )
             },
             _ => "corrupt fields".to_owned(),
         };
@@ -482,6 +521,55 @@ impl History {
         }
     }
 
+    /// Every recorded run of the workspace, newest `latest` rank first
+    /// (the `--log` view, DESIGN section 6.6 browsing): one entry per run
+    /// directory with a readable `meta.json`.
+    #[must_use]
+    pub fn run_summaries(&self) -> Vec<RunSummary> {
+        let runs_dir = self.root.join("runs");
+        let Ok(entries) = std::fs::read_dir(&runs_dir) else {
+            return Vec::new();
+        };
+        let mut summaries: Vec<RunSummary> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let fp = parse_fingerprint(&entry.file_name().to_string_lossy())?;
+                let meta = read_json(&self.run_dir(&fp).join("meta.json"))?;
+                if meta
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(schema::SCHEMA_VERSION)
+                {
+                    return None;
+                }
+                Some(RunSummary {
+                    fp,
+                    session_end: meta.get("session_end").and_then(serde_json::Value::as_u64),
+                    rank: schema::meta_latest_rank(&meta)?,
+                    bench_count: meta
+                        .get("bench_ids")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len),
+                    has_bin: self.cached_executable(&fp).is_some(),
+                    warnings: meta
+                        .get("environment_warnings")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len),
+                    argv: meta
+                        .get("argv")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or_else(Vec::new, |argv| {
+                            argv.iter()
+                                .filter_map(|arg| arg.as_str().map(str::to_owned))
+                                .collect()
+                        }),
+                })
+            })
+            .collect();
+        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.rank));
+        summaries
+    }
+
     /// Prune cached executable copies (`runs/<fp>/bin/`), keeping the
     /// newest `keep_bins` (DESIGN section 6.5); ordering uses the cached
     /// executable's mtime. Corrupt or unreadable entries are skipped
@@ -527,7 +615,11 @@ impl History {
             let Some((dir, name)) = bin.parent().zip(bin.file_name()) else {
                 continue;
             };
-            let tomb = dir.join(format!("{}.gc-{}", name.to_string_lossy(), std::process::id()));
+            let tomb = dir.join(format!(
+                "{}.gc-{}",
+                name.to_string_lossy(),
+                std::process::id()
+            ));
             if std::fs::rename(bin, &tomb).is_ok() && std::fs::remove_dir_all(&tomb).is_ok() {
                 pruned += 1;
             }
@@ -546,8 +638,10 @@ impl History {
     pub fn try_acquire_measure_lock(&self) -> Option<MeasureLock> {
         let path = self.root.join("measure.lock");
         for _ in 0..2 {
-            let acquired =
-                std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+            let acquired = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
             if let Ok(mut file) = acquired {
                 let _ = write!(file, "{}", std::process::id());
                 return Some(MeasureLock { path });
@@ -627,11 +721,7 @@ fn user_cache_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(if cfg!(target_os = "macos") {
-        home.join("Library/Caches")
-    } else {
-        home.join(".cache")
-    })
+    Some(if cfg!(target_os = "macos") { home.join("Library/Caches") } else { home.join(".cache") })
 }
 
 /// Stable identity of the measuring machine (DESIGN section 6.3): OS,
@@ -679,10 +769,7 @@ fn cpu_model() -> String {
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     for line in cpuinfo.lines() {
         if let Some(model) = line.strip_prefix("model name") {
-            return model
-                .trim_start_matches(['\t', ' ', ':'])
-                .trim()
-                .to_owned();
+            return model.trim_start_matches(['\t', ' ', ':']).trim().to_owned();
         }
     }
     "unknown-cpu".to_owned()
@@ -772,9 +859,8 @@ mod tests {
         time::Duration,
     };
 
-    use crate::Note;
-
     use super::*;
+    use crate::Note;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -859,6 +945,7 @@ mod tests {
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
+            git: None,
         }
     }
 
@@ -910,7 +997,10 @@ mod tests {
             value.get("host_id").and_then(serde_json::Value::as_str),
             Some("host-a")
         );
-        assert_eq!(value.get("created_at").and_then(serde_json::Value::as_u64), Some(7));
+        assert_eq!(
+            value.get("created_at").and_then(serde_json::Value::as_u64),
+            Some(7)
+        );
         // A garbage marker fails the gate instead of adopting blindly.
         std::fs::write(&marker, b"not json").expect("write garbage");
         // Corrupt reads as absent: the caller rewrites the fresh marker.
@@ -947,7 +1037,11 @@ mod tests {
         let tomb = history.run_dir(&fp).join("bin.gc-4194304");
         std::fs::create_dir_all(&tomb).expect("create tombstone");
         std::fs::write(tomb.join("bench-exec"), b"exe").expect("write copy");
-        assert_eq!(history.gc(0).expect("gc"), 0, "the tombstone is not a kept bin");
+        assert_eq!(
+            history.gc(0).expect("gc"),
+            0,
+            "the tombstone is not a kept bin"
+        );
         assert!(!tomb.exists(), "an interrupted gc's tombstone is removed");
     }
 

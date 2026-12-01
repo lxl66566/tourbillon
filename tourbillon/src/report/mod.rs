@@ -103,14 +103,11 @@ fn note_label(
     let (text, style) = match (cached, quality.is_empty()) {
         (true, true) => ("cached".to_owned(), Some(Style::Yellow)),
         (true, false) => (format!("cached, {quality}"), Some(Style::Yellow)),
-        (false, _) => (
-            quality,
-            match note {
-                Note::None => None,
-                Note::Imprecise | Note::TooFast => Some(Style::Dim),
-                Note::Cached => Some(Style::Yellow),
-            },
-        ),
+        (false, _) => (quality, match note {
+            Note::None => None,
+            Note::Imprecise | Note::TooFast => Some(Style::Dim),
+            Note::Cached => Some(Style::Yellow),
+        }),
     };
     let (text, style) = annotate(
         text,
@@ -717,8 +714,12 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
                     ]);
                     if has_notes {
-                        let (note, note_style) =
-                            note_label(outcome.note, outcome.clone_share, outcome.kernel_share);
+                        let (note, note_style) = note_label(
+                            outcome.note,
+                            outcome.cached,
+                            outcome.clone_share,
+                            outcome.kernel_share,
+                        );
                         row_cells.push(label_cell(&note, note_style));
                     }
                     row_cells

@@ -14,14 +14,21 @@ Benchmark harness options:
   [filter]                  Run only benches whose id contains this substring
   --skip <substr>           Exclude benches whose id contains this substring
   --list                    Print the registered bench ids and exit
+  --log                     Print the recorded runs of this workspace and exit
+                            (fingerprint, session end, bench count, cached
+                            executable, warnings, argv)
   --json <path|->           Write a machine-readable run document (`-` = stdout,
                             the table is suppressed so stdout stays pure JSON)
+  --progress                Print one progress line per bench to stderr
   --color <auto|always|never>
                             ANSI colors (default: auto)
   --quiet                   Suppress the report table (JSON is unaffected)
 
   --compare <fp-prefix|latest>
                             Compare against a stored fingerprint
+  --no-replay               Force the cross-session loaded comparison even
+                            when the baseline executable is cached
+                            (restricted CI: no spawning cached binaries)
   --worker-env <KEY=VALUE>  Set KEY in the candidate worker of a replay
                             comparison (repeatable; KEY= with an empty value
                             clears the variable; the baseline is unaffected)
@@ -79,6 +86,10 @@ pub struct Cli {
     pub skip: Option<String>,
     /// `--list`: print bench ids and exit.
     pub list: bool,
+    /// `--log`: print the recorded runs of this workspace and exit.
+    pub log: bool,
+    /// `--progress`: one progress line per bench on stderr.
+    pub progress: bool,
     /// `--json <path|->`: machine-readable run document.
     pub json: Option<String>,
     /// `--color`.
@@ -87,6 +98,9 @@ pub struct Cli {
     pub quiet: bool,
     /// `--compare <fp-prefix|latest>`.
     pub compare: Option<String>,
+    /// `--no-replay`: force the loaded cross-session comparison even when
+    /// the baseline executable is cached.
+    pub no_replay: bool,
     /// `--worker-env <KEY=VALUE>` overrides for the candidate worker of
     /// a replay-interleave comparison (repeatable; `KEY=` clears).
     pub worker_env: Vec<crate::engine::WorkerEnv>,
@@ -128,10 +142,13 @@ impl Default for Cli {
             filter: None,
             skip: None,
             list: false,
+            log: false,
+            progress: false,
             json: None,
             color: ColorMode::Auto,
             quiet: false,
             compare: None,
+            no_replay: false,
             worker_env: Vec::new(),
             no_resume: false,
             rerun: None,
@@ -187,6 +204,8 @@ where
             // convention); a harness=false target must tolerate it.
             Long("bench") => {},
             Long("list") => cli.list = true,
+            Long("log") => cli.log = true,
+            Long("progress") => cli.progress = true,
             Long("skip") => cli.skip = Some(value(&mut parser, "--skip")?),
             Long("json") => cli.json = Some(value(&mut parser, "--json")?),
             Long("color") => {
@@ -195,6 +214,7 @@ where
             },
             Long("quiet") => cli.quiet = true,
             Long("compare") => cli.compare = Some(value(&mut parser, "--compare")?),
+            Long("no-replay") => cli.no_replay = true,
             Long("worker-env") => {
                 let raw = value(&mut parser, "--worker-env")?;
                 cli.worker_env.push(parse_worker_env(&raw)?);
@@ -266,8 +286,7 @@ where
     }
     if cli.list && cli.json.is_some() {
         return Err(Error::Usage(
-            "--list prints the registered ids and exits; it cannot write a JSON run \
-             document"
+            "--list prints the registered ids and exits; it cannot write a JSON run document"
                 .to_owned(),
         ));
     }
@@ -424,6 +443,7 @@ mod tests {
             "--quiet",
             "--compare",
             "latest",
+            "--no-replay",
             "--no-resume",
             "--rerun",
             "quick",
@@ -439,6 +459,7 @@ mod tests {
         assert_eq!(cli.compare.as_deref(), Some("latest"));
         assert_eq!(cli.rerun.as_deref(), Some("quick"));
         assert_eq!(cli.gc, Some(4));
+        assert!(cli.no_replay);
     }
 
     #[test]
