@@ -60,6 +60,12 @@ pub struct BenchOutcome {
     /// clock counted kernel work — page faults, syscalls — not the bench
     /// body. Informational only: it never adjusts the estimate.
     pub kernel_share: Option<f64>,
+    /// Provenance: true when this run loaded the outcome from the
+    /// fingerprint history instead of measuring it (DESIGN section 6.4).
+    /// The note keeps the original measurement quality (`imprecise`,
+    /// `too_fast`), so a quality warning survives a cached render; it is
+    /// never persisted — every stored record was measured once.
+    pub cached: bool,
 }
 
 /// Annotation on a measured benchmark.

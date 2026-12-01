@@ -211,6 +211,9 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
             note,
             clone_share,
             kernel_share,
+            // Provenance is a per-run fact; every stored record was
+            // measured once.
+            cached: false,
         },
         id,
         config_hash,
@@ -541,6 +544,7 @@ mod tests {
                 note: Note::Imprecise,
                 clone_share: None,
                 kernel_share: None,
+                cached: false,
             },
             1_700_000_000,
             5_000_000,

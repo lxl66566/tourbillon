@@ -18,7 +18,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::{
     error::Error,
-    types::{BenchOutcome, ComparisonOutcome, Note, SampleSet},
+    types::{BenchOutcome, ComparisonOutcome, SampleSet},
 };
 
 /// Identity of an executable: xxh3-128 over the masked binary
@@ -107,10 +107,12 @@ impl StoredResult {
     }
 
     /// Pinned consumption contract (DESIGN section 8): a loaded result
-    /// renders as `Note::Cached`.
+    /// keeps its original note (`imprecise`, `too_fast` — the quality
+    /// warning must survive a cached render) and flags
+    /// `BenchOutcome::cached`, the separate provenance marker.
     #[must_use]
     pub fn into_outcome(mut self) -> BenchOutcome {
-        self.outcome.note = Note::Cached;
+        self.outcome.cached = true;
         self.outcome
     }
 }
@@ -502,6 +504,8 @@ mod tests {
         time::Duration,
     };
 
+    use crate::Note;
+
     use super::*;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -565,6 +569,7 @@ mod tests {
                 note: Note::Imprecise,
                 clone_share: None,
                 kernel_share: None,
+                cached: false,
             },
             1_700_000_000,
             1_000_000_000,
@@ -661,9 +666,12 @@ mod tests {
         let loaded = history.load_result(&fp, &key).expect("load result");
         assert_eq!(loaded, stored);
         // Resume semantics (DESIGN section 6.4): a matching config_hash
-        // loads back, and the pinned consumption contract sets Note::Cached.
+        // loads back, and the pinned consumption contract flags the
+        // cached provenance while preserving the note.
         assert_eq!(loaded.config_hash, stored.config_hash);
-        assert_eq!(loaded.into_outcome().note, Note::Cached);
+        let outcome = loaded.into_outcome();
+        assert_eq!(outcome.note, Note::Imprecise);
+        assert!(outcome.cached);
         // Absent key yields None.
         assert!(history.load_result(&fp, &bench_key("missing")).is_none());
     }

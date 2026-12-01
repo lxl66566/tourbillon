@@ -149,6 +149,7 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
         // entries (DESIGN section 4.4); the engine measures the body only.
         clone_share: None,
         kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), sampled_ns),
+        cached: false,
     }
 }
 

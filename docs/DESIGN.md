@@ -270,7 +270,7 @@ Write discipline: temp file + rename (remove-then-rename on Windows). A corrupt 
 
 ### 6.4 Resume and skipping
 
-Every measured benchmark is persisted immediately. At startup, for each planned benchmark: if `runs/<fingerprint>/results/<bench-key>.json` exists, parses, and its `config_hash` matches, load it, render as `cached` in the table, and skip measurement. `--no-resume` forces full re-measurement; `--rerun <substr>` re-measures a subset. Interrupted runs therefore resume for free, and re-running a branch whose code was already measured loads instead of measuring.
+Every measured benchmark is persisted immediately. At startup, for each planned benchmark: if `runs/<fingerprint>/results/<bench-key>.json` exists, parses, and its `config_hash` matches, load it, render as `cached` in the table, and skip measurement. The stored note keeps the original measurement quality (`imprecise`, `too fast`): `cached` is a separate provenance flag on the outcome that composes with the note (`cached, imprecise`) instead of masking it. `--no-resume` forces full re-measurement; `--rerun <substr>` re-measures a subset. Interrupted runs therefore resume for free, and re-running a branch whose code was already measured loads instead of measuring.
 
 ### 6.5 Retention
 
@@ -351,7 +351,7 @@ History consumption contract (impl-output provides, main loop consumes):
 
 ```rust
 pub struct StoredResult { pub outcome: BenchOutcome /* + versioned storage fields */ }
-impl StoredResult { pub fn into_outcome(self) -> BenchOutcome /* sets Note::Cached */ }
+impl StoredResult { pub fn into_outcome(self) -> BenchOutcome /* keeps the note, sets the cached provenance flag */ }
 ```
 
 `BenchFn = fn(BenchContext) -> Box<dyn FnMut() + '_>`? No — v1 keeps the divan-style shape: registry stores `fn(&mut dyn FnMut() -> ())`-style erased closures per id; the exact erased type is defined in `registry.rs` (impl-userapi) and consumed via a plain `&mut dyn FnMut()` in the engine, so neither lane owns the other's types.

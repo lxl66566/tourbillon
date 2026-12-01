@@ -22,7 +22,7 @@ The note column appears only when at least one bench has one, and carries:
 
 - `imprecise` — the `--max-time` or sample cap was hit before the precision target.
 - `too fast` — all samples sit within one measured timer tick.
-- `cached` — loaded from the fingerprint history instead of measured.
+- `cached` — loaded from the fingerprint history instead of measured; prefixes the original quality note when one exists (`cached, imprecise`).
 - `†cross-session` — loaded-fallback comparison; a footer explains the low-confidence caveat.
 - `clone N%` — the shared-input clone's share of the per-iteration estimate (cloning shared-input entries only), at or above 5%; a significant share styles yellow.
 - `kernel N%` — kernel-mode share of the sampled wall time (Unix), at or above 5%.

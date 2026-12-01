@@ -57,7 +57,7 @@ Results live in a machine-local cache, never in `target/` or the repo:
 - `config_hash` covers the measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`). Changing any of them re-measures; changing analysis-only options (color, JSON path, filters, `--layout-copies`, `--confirm-draws`) never does.
 - `bench_key` hashes the canonical id for the filename, so user strings never touch the filesystem.
 
-Resume behavior: each bench is persisted the moment it completes. On startup, a bench whose stored file exists under the same fingerprint and config hash loads and renders as `cached`. Interrupted runs therefore pick up where they stopped. Force re-measurement with:
+Resume behavior: each bench is persisted the moment it completes. On startup, a bench whose stored file exists under the same fingerprint and config hash loads and renders as `cached` (the stored quality note survives: `cached, imprecise`). Interrupted runs therefore pick up where they stopped. Force re-measurement with:
 
 ```sh
 cargo bench -- --no-resume           # re-measure everything

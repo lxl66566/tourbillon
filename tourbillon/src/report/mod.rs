@@ -83,18 +83,34 @@ fn name_cell(id: &str, group_prefix: Option<&str>, is_last_in_group: bool) -> Ce
 
 /// Note text and style for the note column, with the clone-share and
 /// kernel-share annotations appended when they are significant (DESIGN
-/// sections 4.4 and 4.5). A significant share styles yellow: it is the
-/// actionable signal, stronger than a provenance note.
+/// sections 4.4 and 4.5). A cached row prefixes `cached` to its note: a
+/// provenance marker composed with the original quality note
+/// (`cached, imprecise`), never a replacement for it. A significant
+/// share styles yellow: it is the actionable signal, stronger than a
+/// provenance note.
 fn note_label(
     note: Note,
+    cached: bool,
     clone_share: Option<f64>,
     kernel_share: Option<f64>,
 ) -> (String, Option<Style>) {
-    let (text, style) = match note {
-        Note::None => (String::new(), None),
-        Note::Imprecise => ("imprecise".to_owned(), Some(Style::Dim)),
-        Note::TooFast => ("too fast".to_owned(), Some(Style::Dim)),
-        Note::Cached => ("cached".to_owned(), Some(Style::Yellow)),
+    let quality = match note {
+        Note::None => String::new(),
+        Note::Imprecise => "imprecise".to_owned(),
+        Note::TooFast => "too fast".to_owned(),
+        Note::Cached => "cached".to_owned(),
+    };
+    let (text, style) = match (cached, quality.is_empty()) {
+        (true, true) => ("cached".to_owned(), Some(Style::Yellow)),
+        (true, false) => (format!("cached, {quality}"), Some(Style::Yellow)),
+        (false, _) => (
+            quality,
+            match note {
+                Note::None => None,
+                Note::Imprecise | Note::TooFast => Some(Style::Dim),
+                Note::Cached => Some(Style::Yellow),
+            },
+        ),
     };
     let (text, style) = annotate(
         text,
@@ -350,8 +366,12 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
                 Align::Right,
             ));
             if has_notes {
-                let (label, style) =
-                    note_label(outcome.note, outcome.clone_share, outcome.kernel_share);
+                let (label, style) = note_label(
+                    outcome.note,
+                    outcome.cached,
+                    outcome.clone_share,
+                    outcome.kernel_share,
+                );
                 cells.push(label_cell(&label, style));
             }
             table.push(cells);
@@ -663,8 +683,12 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         Cell::new(comparison.pairs.to_string(), Align::Right),
                     ]);
                     if has_notes {
-                        let (note, note_style) =
-                            note_label(outcome.note, outcome.clone_share, outcome.kernel_share);
+                        let (note, note_style) = note_label(
+                            outcome.note,
+                            outcome.cached,
+                            outcome.clone_share,
+                            outcome.kernel_share,
+                        );
                         let note_text = match (note.is_empty(), is_cross) {
                             (false, true) => format!("{note} †cross-session"),
                             (true, true) => "†cross-session".to_owned(),
@@ -991,7 +1015,15 @@ mod tests {
             note,
             clone_share: None,
             kernel_share: None,
+            cached: false,
         }
+    }
+
+    /// A cached row: provenance flag set, original note kept.
+    fn cached_outcome(mean: f64, lo: f64, hi: f64, samples: usize, note: Note) -> BenchOutcome {
+        let mut outcome = outcome(mean, lo, hi, samples, note);
+        outcome.cached = true;
+        outcome
     }
 
     fn comparison(pct: f64, verdict: Verdict, mode: CompareMode) -> ComparisonOutcome {
@@ -1026,7 +1058,7 @@ mod tests {
             ),
             (
                 meta("plain_bench", &[]),
-                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::Cached),
+                cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
         ];
         let out = solo_table(&rows).render(100, false);
@@ -1063,6 +1095,26 @@ sort
     }
 
     #[test]
+    fn cached_rows_compose_the_provenance_prefix_with_the_quality_note() {
+        // A cached render keeps the original measurement quality: the
+        // provenance prefix composes with `imprecise` and `too fast`
+        // instead of masking them.
+        let rows = [
+            (
+                meta("capped", &[]),
+                cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::Imprecise),
+            ),
+            (
+                meta("tiny", &[]),
+                cached_outcome(0.0, 0.0, 0.0, 4, Note::TooFast),
+            ),
+        ];
+        let out = solo_table(&rows).render(120, false);
+        assert!(out.contains("cached, imprecise"), "{out}");
+        assert!(out.contains("cached, too fast"), "{out}");
+    }
+
+    #[test]
     fn narrow_width_drops_note_then_samples_before_truncating_ids() {
         let rows = [
             (
@@ -1075,7 +1127,7 @@ sort
             ),
             (
                 meta("plain_bench", &[]),
-                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::Cached),
+                cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
         ];
         // 60 columns: the note column drops, everything else stays.
@@ -1541,7 +1593,7 @@ sort
         // A clone-dominated row annotates; a cheap clone below the
         // threshold and a plain bench stay clean, and the annotation
         // composes with a provenance note.
-        let mut heavy = outcome(300_000.0, 290_000.0, 310_000.0, 60, Note::Cached);
+        let mut heavy = cached_outcome(300_000.0, 290_000.0, 310_000.0, 60, Note::None);
         heavy.clone_share = Some(0.97);
         let mut cheap = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
         cheap.clone_share = Some(0.03);
@@ -1574,7 +1626,7 @@ setup
         // A syscall-heavy row annotates `kernel N%`; a small kernel
         // fraction and a plain bench stay clean; the annotation composes
         // with the clone share and a provenance note.
-        let mut heavy = outcome(300_000.0, 290_000.0, 310_000.0, 60, Note::Cached);
+        let mut heavy = cached_outcome(300_000.0, 290_000.0, 310_000.0, 60, Note::None);
         heavy.kernel_share = Some(0.31);
         heavy.clone_share = Some(0.97);
         let mut light = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);

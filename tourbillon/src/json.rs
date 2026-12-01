@@ -189,7 +189,7 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
     let estimate = &outcome.estimate;
     let mut value = json!({
         "id": entry.id,
-        "provenance": provenance(outcome.note),
+        "provenance": provenance(outcome.cached),
         "estimate": {
             "mean_ns": estimate.mean,
             "median_ns": estimate.median,
@@ -237,12 +237,10 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
     value
 }
 
-/// Provenance label: cached results are reported without re-measurement.
-fn provenance(note: Note) -> &'static str {
-    match note {
-        Note::Cached => "cached",
-        _ => "measured",
-    }
+/// Provenance label: cached results are reported without re-measurement;
+/// the note keeps the original measurement quality.
+fn provenance(cached: bool) -> &'static str {
+    if cached { "cached" } else { "measured" }
 }
 
 fn note_value(note: Note) -> &'static str {
@@ -549,7 +547,15 @@ mod tests {
             note,
             clone_share: None,
             kernel_share: None,
+            cached: false,
         }
+    }
+
+    /// A cached row: provenance flag set, original quality note kept.
+    fn cached_outcome(note: Note) -> BenchOutcome {
+        let mut outcome = outcome(note);
+        outcome.cached = true;
+        outcome
     }
 
     fn comparison(mode: CompareMode) -> ComparisonOutcome {
@@ -594,7 +600,7 @@ mod tests {
             },
             ReportEntry {
                 id: "sort/insertion",
-                outcome: &outcome(Note::Cached),
+                outcome: &cached_outcome(Note::Imprecise),
                 comparison: Some(&comparison),
                 throughput: None,
             },
@@ -667,7 +673,7 @@ mod tests {
         );
 
         assert_eq!(results[1]["provenance"], "cached");
-        assert_eq!(results[1]["note"], "cached");
+        assert_eq!(results[1]["note"], "imprecise");
         let cmp = &results[1]["comparison"];
         assert_eq!(cmp["verdict"], "regressed");
         assert_eq!(cmp["mode"], "loaded_cross_session");
