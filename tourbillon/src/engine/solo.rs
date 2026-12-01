@@ -77,41 +77,72 @@ fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f
 
 /// Sampling loop over an injected `measure(iters) -> ns` seam. Production
 /// code passes the `Instant` closure above; tests pass synthetic clocks.
+///
+/// Stopping rules (DESIGN section 4.2): degenerate (all samples within
+/// one measured tick) first, then precision, then the hard cap. The
+/// trimmed estimate behind the precision rule is recomputed on a
+/// doubling sample-count schedule (4, 8, 16, ...): per-batch
+/// recomputation makes the total analysis cost quadratic in the sample
+/// count, while the schedule keeps it linear. Between checks only the
+/// cheap flag and budget tests run. The cap counts sampled wall time
+/// plus the analysis time of the checks themselves, so `--max-time`
+/// bounds the whole loop, not just the samples; probe rounds are
+/// warm-up and stay excluded.
 fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome {
     let iters = probe::probe(
         &mut measure,
         cfg.slice_ns,
         clock::probe_min_timing_ns(cfg.timer_resolution_ns),
     );
+    // One measured timer tick in per-iteration units: a sample is the
+    // batch total of `iters` executions, so the tick floors the
+    // per-iteration IQR only after scaling down by the batch size.
+    let iqr_floor_ns = cfg.timer_resolution_ns as f64 / iters.max(1) as f64;
     let mut ns: Vec<u64> = Vec::new();
-    let mut elapsed_ns = 0u64;
+    let mut sampled_ns = 0u64;
+    // Wall time spent inside the stopping checks; budgeted like sample
+    // time so the cap sees the analysis cost.
+    let mut analysis_ns = 0u64;
+    // True while every sample so far sits within one measured tick.
+    let mut within_tick = true;
+    // Sample count at the next precision check (doubling schedule).
+    let mut next_check = BATCH_LEN;
     // Kernel-time window: the sampling loop only — probe rounds are
     // warm-up (DESIGN section 4.5).
     let usage_before = rusage::Snapshot::take();
-    let (estimate, note) = loop {
+    let note = loop {
         for _ in 0..BATCH_LEN {
             let t = measure(iters);
             ns.push(t);
-            elapsed_ns = elapsed_ns.saturating_add(t);
+            sampled_ns = sampled_ns.saturating_add(t);
+            within_tick &= t <= cfg.timer_resolution_ns;
         }
-        let (est, kept) = estimate(&ns, iters, cfg.confidence, cfg.timer_resolution_ns as f64);
-        let half = (est.ci.1 - est.ci.0) / 2.0;
-        // Stopping rules, in DESIGN order: precision, hard cap, degenerate.
-        if kept >= 2 && est.mean != 0.0 && half < cfg.precision * est.mean.abs() {
-            break (est, Note::None);
+        // Degenerate before precision: quantized samples carry no
+        // resolvable estimate, and their zero-variance CI would pass
+        // the precision rule as false confidence.
+        if within_tick {
+            break Note::TooFast;
         }
-        // The cap counts sampled wall time only; probe rounds are warm-up.
-        if elapsed_ns > cfg.max_time_ns || ns.len() > MAX_SAMPLES {
-            break (est, Note::Imprecise);
+        if ns.len() >= next_check {
+            next_check *= 2;
+            let analysis_start = Instant::now();
+            let (est, kept) = estimate(&ns, iters, cfg.confidence, iqr_floor_ns);
+            analysis_ns = analysis_ns.saturating_add(analysis_start.elapsed().as_nanos() as u64);
+            let half = (est.ci.1 - est.ci.0) / 2.0;
+            // A zero half-width means zero sample variance: the clock
+            // cannot resolve the body's noise, so a tight relative CI
+            // would claim certainty the measurement cannot support.
+            // The loop keeps sampling until the cap reports it.
+            if kept >= 2 && est.mean != 0.0 && half > 0.0 && half < cfg.precision * est.mean.abs() {
+                break Note::None;
+            }
         }
-        // All samples within one measured timer tick: every
-        // measurement fell below clock granularity and the estimate is
-        // quantization, not the body (a finer clock catches more,
-        // a coarser one less, than the old exact-zero test).
-        if ns.iter().all(|&t| t <= cfg.timer_resolution_ns) {
-            break (est, Note::TooFast);
+        if sampled_ns.saturating_add(analysis_ns) > cfg.max_time_ns || ns.len() > MAX_SAMPLES {
+            break Note::Imprecise;
         }
     };
+    // Final estimate over every collected sample, computed once.
+    let (estimate, _) = estimate(&ns, iters, cfg.confidence, iqr_floor_ns);
     BenchOutcome {
         estimate,
         samples: SampleSet { iters, ns },
@@ -119,16 +150,16 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
         // Attached by the dispatch layer for cloning shared-input
         // entries (DESIGN section 4.4); the engine measures the body only.
         clone_share: None,
-        kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), elapsed_ns),
+        kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), sampled_ns),
     }
 }
 
 /// Trimmed point estimate and t-interval over per-iteration times (DESIGN
 /// section 4.2), plus the raw and Tukey-fenced sample extremes. Returns
 /// the estimate and the kept (post-trim) sample count; raw untrimmed
-/// samples stay with the caller. `iqr_floor_ns` is one measured timer
-/// tick, so sub-resolution noise on constant samples cannot collapse the
-/// Tukey fences.
+/// samples stay with the caller. `iqr_floor_ns` is the measured timer
+/// tick scaled to per-iteration units (tick / iters), so sub-resolution
+/// noise on constant samples cannot collapse the Tukey fences.
 fn estimate(ns: &[u64], iters: u64, confidence: f64, iqr_floor_ns: f64) -> (Estimate, usize) {
     let mut per_iter: Vec<f64> = ns.iter().map(|&t| t as f64 / iters as f64).collect();
     per_iter.sort_by(f64::total_cmp);
@@ -256,12 +287,14 @@ mod tests {
     }
 
     #[test]
-    fn constant_clock_yields_point_ci() {
-        // Zero variance degenerates the t-interval to (mean, mean); the
-        // precision rule stops the run with Note::None.
+    fn constant_clock_runs_to_the_sample_cap() {
+        // Zero variance never meets the precision rule: a zero-width CI
+        // would claim certainty the clock cannot support, so the loop
+        // samples to the cap and reports imprecise with the degenerate
+        // interval left visible in the estimate fields.
         let outcome = run(|iters| iters * 1500, &cfg(1_500, 0.02, u64::MAX));
-        assert_eq!(outcome.note, Note::None);
-        assert_eq!(outcome.samples.ns, [1500; 4]);
+        assert_eq!(outcome.note, Note::Imprecise);
+        assert_eq!(outcome.samples.ns.len(), MAX_SAMPLES + BATCH_LEN);
         assert_eq!(outcome.estimate.ci, (1500.0, 1500.0));
         assert_close(outcome.estimate.mean, 1500.0, 1e-15);
         assert_eq!(outcome.estimate.mad, 0.0);
@@ -273,6 +306,120 @@ mod tests {
         assert_eq!(
             (outcome.estimate.fenced_lo, outcome.estimate.fenced_hi),
             (1500.0, 1500.0)
+        );
+    }
+
+    #[test]
+    fn cap_counts_the_stopping_checks_own_time() {
+        // 1 ns samples under a 10 ns budget: the sampled time alone stays
+        // under the cap for two more batches, but the first check's own
+        // analysis time already exceeds the budget, so the loop stops
+        // after one batch instead of treating the analysis as free.
+        let outcome = run(|_| 1, &cfg(1_000, 0.02, 10));
+        assert_eq!(outcome.note, Note::Imprecise);
+        assert_eq!(outcome.samples.ns.len(), 4);
+    }
+
+    #[test]
+    fn trimmed_estimate_recomputes_on_a_doubling_schedule() {
+        // Jitter of +-104 ns keeps the CI half-width above the 2% target
+        // until 104 samples, and under it from 108: with per-batch
+        // re-analysis the run would stop at 108, the doubling schedule
+        // holds the next power of two.
+        let mut call = 0;
+        let outcome = run(
+            |iters| {
+                call += 1;
+                let sign = if call % 2 == 1 { 1 } else { -1 };
+                (iters as f64 * 1000.0 + f64::from(sign) * 104.0) as u64
+            },
+            &cfg(1_000, 0.02, u64::MAX),
+        );
+        assert_eq!(outcome.note, Note::None);
+        assert_eq!(outcome.samples.ns.len(), 128);
+        assert_close(outcome.estimate.mean, 1000.0, 1e-12);
+        assert_eq!(outcome.estimate.trimmed, 0);
+    }
+
+    #[test]
+    fn quantized_samples_report_too_fast_before_precision() {
+        // A 500 ns-tick clock and a body at 350 ns/iter: every sample
+        // reads one quantization value below one tick. Zero variance
+        // degenerates the CI to a point, so the degenerate rule must
+        // fire before the precision rule; a zero-width CI reported as a
+        // clean stop would be false confidence.
+        let mut coarse = cfg(400, 0.02, u64::MAX);
+        coarse.timer_resolution_ns = 500;
+        let outcome = run(|iters| iters * 350, &coarse);
+        assert_eq!(outcome.note, Note::TooFast);
+        assert_eq!(outcome.samples.ns, [350; 4]);
+        assert_close(outcome.estimate.mean, 350.0, 1e-15);
+    }
+
+    #[test]
+    fn iqr_floor_scales_down_by_the_iteration_count() {
+        // 5000 executions per sample on a 20 ns-tick clock: one sample
+        // tick is 0.004 ns/iter. Eight constant 15000 ns samples plus
+        // one 4x outlier: the scaled floor keeps the fences tight and
+        // the outlier is trimmed.
+        let ns: Vec<u64> = [15_000; 8]
+            .iter()
+            .copied()
+            .chain(std::iter::once(60_000))
+            .collect();
+        let (est, kept) = estimate(&ns, 5_000, 0.95, 20.0 / 5_000.0);
+        assert_eq!(kept, 8);
+        assert_eq!(est.trimmed, 1);
+        assert_close(est.mean, 3.0, 1e-12);
+        assert_eq!(est.fenced_hi, 3.0);
+        // The unscaled per-sample tick widens the fences to +-30 ns/iter
+        // and keeps the outlier.
+        let (est, kept) = estimate(&ns, 5_000, 0.95, 20.0);
+        assert_eq!(kept, 9);
+        assert_eq!(est.trimmed, 0);
+        assert_eq!(est.fenced_hi, 12.0);
+    }
+
+    #[test]
+    fn coarse_tick_floors_do_not_disable_trimming() {
+        // 3 ns/iter body on a 20 ns-tick clock: the probe settles above
+        // one iteration per sample, so per-iteration values sit far
+        // below one tick. Every fifth sample is a 4x outlier; the floor
+        // scaled by the iteration count keeps the fences at
+        // sub-resolution width, so the outliers are trimmed instead of
+        // stretching the CI to the cap.
+        let noise = [0u64, 100, 200, 300, 4000];
+        let mut call = 0;
+        let mut coarse = cfg(5_000, 0.02, u64::MAX);
+        coarse.timer_resolution_ns = 20;
+        let outcome = run(
+            |iters| {
+                // The probe consumes six calls (priming plus five
+                // rounds); keep them clean so it sizes from the body.
+                let j = if call < 6 { 0 } else { noise[(call - 6) % noise.len()] };
+                call += 1;
+                iters * 3 + j
+            },
+            &coarse,
+        );
+        assert!(
+            outcome.samples.iters > 1,
+            "probe collapsed: {}",
+            outcome.samples.iters
+        );
+        let ns = &outcome.samples.ns;
+        let outliers = ns.iter().filter(|&&t| t > 8_000).count();
+        assert!(outliers >= 1, "expected 4x outliers, got {outliers}");
+        assert_eq!(outcome.estimate.trimmed, outliers);
+        assert!(
+            outcome.estimate.fenced_hi < 4.0,
+            "fenced_hi {}",
+            outcome.estimate.fenced_hi
+        );
+        assert!(
+            outcome.estimate.mean < 3.2,
+            "mean {}",
+            outcome.estimate.mean
         );
     }
 
@@ -295,7 +442,9 @@ mod tests {
             &cfg(1_000_000, 0.02, u64::MAX),
         );
         assert_eq!(outcome.samples.iters, 1_000);
-        assert_eq!(outcome.note, Note::None);
+        // Constant samples carry zero variance, so the run continues to
+        // the sample cap instead of stopping on a zero-width CI.
+        assert_eq!(outcome.note, Note::Imprecise);
         assert_close(outcome.estimate.mean, 1000.0, 1e-12);
     }
 
@@ -303,10 +452,11 @@ mod tests {
     fn probe_scales_iters_and_normalizes_per_iteration() {
         // 2 ns/iter with a 10 µs slice: the probe picks iters = 5, every
         // sample is 10000 ns, and the estimate normalizes back to 2000.
+        // The constant samples run to the cap (zero variance), but the
+        // normalization stands.
         let outcome = run(|iters| iters * 2000, &cfg(10_000, 0.02, u64::MAX));
         assert_eq!(outcome.samples.iters, 5);
-        assert_eq!(outcome.samples.ns, [10_000; 4]);
-        assert_eq!(outcome.note, Note::None);
+        assert_eq!(outcome.note, Note::Imprecise);
         assert_close(outcome.estimate.mean, 2000.0, 1e-12);
         assert_eq!(outcome.estimate.ci, (2000.0, 2000.0));
     }

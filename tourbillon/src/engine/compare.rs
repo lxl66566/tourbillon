@@ -681,6 +681,10 @@ impl<A: SampleClient, B: SampleClient> PairSource for AlternatingPairs<A, B> {
 /// the t-distribution is defined (DESIGN section 5.3).
 const BATCH_PAIRS: usize = 4;
 
+/// Hard cap on pair count, symmetric with solo's sample cap: bounds the
+/// loop even when every sample reports zero wall time.
+const MAX_PAIRS: usize = 100_000;
+
 /// Tukey trimming on paired diffs engages only above this many pairs:
 /// fences on a handful of values are unstable, so short runs use the raw
 /// diffs.
@@ -1050,15 +1054,19 @@ pub(super) struct PairStats {
 /// equal in the worker path, independent for cross-implementation
 /// pairs), so asymmetric arms pair per-iteration. A duplicated draw
 /// (`copies >= 2`) additionally groups the diffs per pair copy for the
-/// copy-agreement verdict rule. Stopping rules, in DESIGN order:
+/// copy-agreement verdict rule. Stopping rules:
 ///
 /// 1. Precision reached (CI half-width under the target relative to the baseline mean) or early
 ///    verdict (CI entirely outside the noise band): stop with the verdict implied by the CI
 ///    position. On a duplicated draw an early change verdict additionally waits until every copy
 ///    holds at least `MIN_CHANGE_PAIRS_PER_COPY` pairs. An ambiguous CI (overlapping a band edge)
-///    stops nothing; the loop samples on until the CI settles or the cap fires.
-/// 2. Hard cap on accumulated sample time: stop with `Inconclusive`, never silently pretending
-///    confidence.
+///    stops nothing; the loop samples on until the CI settles or the cap fires. The trimmed
+///    estimate behind the check is recomputed on a doubling pair-count schedule (4, 8, 16, ...
+///    pairs), keeping the total analysis cost linear in the pair count.
+/// 2. Hard cap on accumulated wall time: stop with `Inconclusive`, never silently pretending
+///    confidence. The budget counts both sides' sample times plus the parent-side overhead the
+///    sample values do not carry (worker RPC round-trips, the checks' own analysis), and the pair
+///    count is capped at `MAX_PAIRS`.
 ///
 /// A zero baseline mean degenerates the noise band to a point (threshold
 /// 0: any CI entirely below or above zero is a verdict) and leaves the
@@ -1072,6 +1080,11 @@ fn pair_loop(
     cfg: &MeasureConfig,
 ) -> Result<PairStats, Error> {
     let (div_cand, div_base) = (cand_iters.max(1) as f64, base_iters.max(1) as f64);
+    // One measured timer tick in per-iteration units: a pair diff
+    // normalizes both sides' samples by their own iteration counts, so
+    // the coarser side's tick is the largest per-iteration quantization
+    // the fences must survive.
+    let iqr_floor_ns = cfg.timer_resolution_ns as f64 / cand_iters.min(base_iters).max(1) as f64;
     let mut d: Vec<f64> = Vec::new();
     let mut a_ns: Vec<u64> = Vec::new();
     let mut b_ns: Vec<u64> = Vec::new();
@@ -1088,15 +1101,29 @@ fn pair_loop(
         .map(|_| stats::Welford::new())
         .collect::<Vec<_>>();
     let mut elapsed_ns = 0u64;
+    // Parent-side wall time the sample values do not carry: worker RPC
+    // round-trips and the stopping checks' own analysis. Budgeted like
+    // sample time so `--max-time` bounds the whole loop.
+    let mut overhead_ns = 0u64;
+    // Pair count at the next stopping check (doubling schedule).
+    let mut next_check = BATCH_PAIRS;
     let mut cap_hit = false;
     let verdict = 'stop: loop {
         for _ in 0..BATCH_PAIRS {
+            let call = Instant::now();
             let Some(pair) = src.next_pair()? else {
                 // Source exhausted: verdict from whatever CI exists.
-                break 'stop assess(&d, &base_acc, cfg)
+                break 'stop assess(&d, &base_acc, iqr_floor_ns, cfg)
                     .0
                     .unwrap_or(Verdict::Inconclusive);
             };
+            // An in-process source costs exactly its reported samples;
+            // worker sources add the RPC round-trip, which the
+            // saturating subtraction leaves as the overhead share.
+            overhead_ns = overhead_ns.saturating_add(
+                (call.elapsed().as_nanos() as u64)
+                    .saturating_sub(pair.cand_ns.saturating_add(pair.base_ns)),
+            );
             let diff = pair.cand_ns as f64 / div_cand - pair.base_ns as f64 / div_base;
             d.push(diff);
             a_ns.push(pair.cand_ns);
@@ -1114,24 +1141,29 @@ fn pair_loop(
                 .saturating_add(pair.cand_ns)
                 .saturating_add(pair.base_ns);
         }
-        let (verdict, ci, abs_base) = assess(&d, &base_acc, cfg);
-        match verdict {
-            Some(v @ (Verdict::Improved | Verdict::Regressed))
-                if d.len() / copies.max(1) >= MIN_CHANGE_PAIRS_PER_COPY =>
-            {
-                break 'stop v;
-            },
-            Some(Verdict::Unchanged) if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base => {
-                break 'stop Verdict::Unchanged;
-            },
-            _ => {},
+        if d.len() >= next_check {
+            next_check *= 2;
+            let call = Instant::now();
+            let (verdict, ci, abs_base) = assess(&d, &base_acc, iqr_floor_ns, cfg);
+            overhead_ns = overhead_ns.saturating_add(call.elapsed().as_nanos() as u64);
+            match verdict {
+                Some(v @ (Verdict::Improved | Verdict::Regressed))
+                    if d.len() / copies.max(1) >= MIN_CHANGE_PAIRS_PER_COPY =>
+                {
+                    break 'stop v;
+                },
+                Some(Verdict::Unchanged) if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base => {
+                    break 'stop Verdict::Unchanged;
+                },
+                _ => {},
+            }
         }
-        if elapsed_ns > cfg.max_time_ns {
+        if elapsed_ns.saturating_add(overhead_ns) > cfg.max_time_ns || d.len() > MAX_PAIRS {
             cap_hit = true;
             break 'stop Verdict::Inconclusive;
         }
     };
-    let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, cfg.timer_resolution_ns as f64);
+    let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, iqr_floor_ns);
     let copy_evidence = copy_diff
         .iter()
         .zip(&copy_base)
@@ -1165,12 +1197,15 @@ fn pair_loop(
 /// One stopping check: the (possibly trimmed) point estimate and CI on the
 /// paired diffs, the absolute baseline per-iteration mean, and the
 /// verdict implied by the CI position relative to the noise band.
+/// `iqr_floor_ns` is the measured timer tick scaled to per-iteration
+/// units (see [`pair_loop`]).
 fn assess(
     d: &[f64],
     base_acc: &stats::Welford,
+    iqr_floor_ns: f64,
     cfg: &MeasureConfig,
 ) -> (Option<Verdict>, (f64, f64), f64) {
-    let (_, ci) = diff_estimate(d, cfg.confidence, cfg.timer_resolution_ns as f64);
+    let (_, ci) = diff_estimate(d, cfg.confidence, iqr_floor_ns);
     let abs_base = base_acc.mean().abs();
     let threshold = cfg.noise_threshold * abs_base;
     (verdict_from_ci(ci, threshold), ci, abs_base)
@@ -1179,8 +1214,9 @@ fn assess(
 /// Point estimate and t-CI for the paired diffs. Up to `TRIM_MIN_PAIRS`
 /// raw diffs feed the interval; above that the diffs are symmetrically
 /// Tukey-trimmed, and both the reported mean and the CI use the trimmed
-/// set. `iqr_floor_ns` is one measured timer tick, so sub-resolution
-/// noise on near-constant diffs cannot collapse the fences.
+/// set. `iqr_floor_ns` is the measured timer tick scaled to
+/// per-iteration units, so sub-resolution noise on near-constant diffs
+/// cannot collapse the fences.
 fn diff_estimate(d: &[f64], confidence: f64, iqr_floor_ns: f64) -> (f64, (f64, f64)) {
     let mut sorted = d.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -1682,6 +1718,110 @@ mod tests {
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert_eq!(out.pairs, 4);
         assert_close(out.diff_mean, 0.0, 1e-12);
+    }
+
+    #[test]
+    fn cap_counts_the_stopping_checks_own_time() {
+        // Zero-time pairs under a 10 ns budget: the sampled time alone
+        // never reaches the cap, but the checks' own wall time does, so
+        // the loop stops after one batch instead of running the source
+        // to exhaustion.
+        let mut src = MockSource::new(vec![(0, 0); MAX_PAIRS + BATCH_PAIRS]);
+        let out = pair_loop(&mut src, 1, 1, 1, &cfg(10)).unwrap();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Cap));
+        assert_eq!(out.pairs, 4);
+    }
+
+    #[test]
+    fn stopping_checks_recompute_on_a_doubling_schedule() {
+        // Alternating +-104 ns diffs tighten under the 2% precision
+        // target from 108 pairs, but the doubling schedule holds the
+        // next power of two: per-batch re-analysis would stop at 108.
+        let pairs: Vec<(u64, u64)> = (0..1000)
+            .map(|i| (if i % 2 == 0 { 1104 } else { 896 }, 1000))
+            .collect();
+        let mut src = MockSource::new(pairs);
+        let noisy = MeasureConfig {
+            noise_threshold: 0.05,
+            ..cfg(u64::MAX)
+        };
+        let out = pair_loop(&mut src, 1, 1, 1, &noisy).unwrap();
+        assert_eq!(out.verdict, Verdict::Unchanged);
+        assert_eq!(out.pairs, 128);
+        assert!(out.diff_mean.abs() < 1e-9, "diff_mean {}", out.diff_mean);
+    }
+
+    #[test]
+    fn pair_count_cap_reports_inconclusive() {
+        // Antisymmetric diffs of growing magnitude keep the CI
+        // straddling the noise band at every check, and every pair
+        // reports time, so only the pair-count cap ends the loop.
+        let pairs: Vec<(u64, u64)> = (0..MAX_PAIRS + 2 * BATCH_PAIRS)
+            .map(|i| {
+                let mag = i64::try_from(100 + (i / 2) % 900).expect("fits i64");
+                let diff = if i % 2 == 0 { mag } else { -mag };
+                ((1000 + diff) as u64, 1000)
+            })
+            .collect();
+        let mut src = MockSource::new(pairs);
+        let narrow_band = MeasureConfig {
+            noise_threshold: 0.0005,
+            ..cfg(u64::MAX)
+        };
+        let out = pair_loop(&mut src, 1, 1, 1, &narrow_band).unwrap();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Cap));
+        assert_eq!(out.pairs, MAX_PAIRS + BATCH_PAIRS);
+    }
+
+    #[test]
+    fn diff_iqr_floor_scales_down_by_the_iteration_count() {
+        // 5000 iterations per side on a 20 ns-tick clock: one sample
+        // tick is 0.004 ns/iter. A single 5 ns/iter outlier among 32
+        // diffs: the scaled floor keeps the fences tight and the outlier
+        // is trimmed.
+        let mut d = vec![0.0; 32];
+        d[7] = 5.0;
+        let (mean, ci) = diff_estimate(&d, 0.95, 20.0 / 5_000.0);
+        assert_eq!(mean, 0.0);
+        assert_eq!(ci, (0.0, 0.0));
+        // The unscaled per-sample tick widens the fences to +-30 ns/iter
+        // and keeps the outlier.
+        let (mean, ci) = diff_estimate(&d, 0.95, 20.0);
+        assert_close(mean, 5.0 / 32.0, 1e-12);
+        assert_ne!(ci, (0.0, 0.0));
+    }
+
+    #[test]
+    fn pair_loop_scales_the_iqr_floor_by_the_iteration_count() {
+        // 5000 iterations per side on a 20 ns-tick clock: per-iteration
+        // diffs sit at hundredths of a nanosecond, far below one tick.
+        // Two 4x outliers among 32 pairs: with the floor scaled to
+        // per-iteration units they are trimmed and the diff mean stays
+        // on the inliers; the unscaled tick would widen the fences to
+        // +-30 ns/iter and drag the mean to the outliers. A zero noise
+        // band keeps the CI straddling, so the loop runs to the source
+        // end and the final estimate tells them apart.
+        let jitter = [100i64, -100, 0, 0];
+        let pairs: Vec<(u64, u64)> = (0..32)
+            .map(|i| {
+                let cand =
+                    if i == 15 || i == 31 { 60_000 } else { (15_000 + jitter[i % 4]) as u64 };
+                (cand, 15_000)
+            })
+            .collect();
+        let mut src = MockSource::new(pairs);
+        let tick_cfg = MeasureConfig {
+            noise_threshold: 0.0,
+            timer_resolution_ns: 20,
+            ..cfg(u64::MAX)
+        };
+        let out = pair_loop(&mut src, 5_000, 5_000, 1, &tick_cfg).unwrap();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.pairs, 32);
+        assert!(out.diff_mean.abs() < 1e-9, "diff_mean {}", out.diff_mean);
+        assert!(out.ci.1 < 0.01 && out.ci.0 > -0.01, "ci {:?}", out.ci);
     }
 
     #[test]
