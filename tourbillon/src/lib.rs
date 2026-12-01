@@ -698,9 +698,11 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
         return 2;
     }
     if benches.is_empty() {
-        println!(
-            "no benches registered — if your benches are in src/, run with --features bench (see \
-             the tourbillon README)"
+        // stderr: stdout stays reserved for report tables and the
+        // `--json -` document, which must stay pure JSON on every path.
+        eprintln!(
+            "no benches registered — if your benches are in src/, run with --features bench \
+             (see the tourbillon README)"
         );
         return 0;
     }
@@ -966,65 +968,6 @@ fn json_run_info(
     }
 }
 
-/// Measure the selected A/B pairs (DESIGN section 5.5): every pair runs
-/// fresh in this process, each arm duplicated at its resolved copy
-/// count, and each change verdict settled against confirmation draws.
-/// The pair record goes to the run document only: the arms persist
-/// their solo results like any bench, and the ratio itself is
-/// meaningless to resume (always re-measured).
-fn measure_pairs(
-    selected_pairs: Vec<PlannedAbPair>,
-    cli: &cli::Cli,
-    cfg: &MeasureConfig,
-    layout_pad: &mut engine::LayoutPadRng,
-) -> Vec<(BenchMeta, AbOutcome)> {
-    let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(selected_pairs.len());
-    for pair in selected_pairs {
-        // Resolved copy count (DESIGN section 5.3): the pair's explicit
-        // setting, else the CLI default; 0 and 1 both run the pair
-        // unduplicated.
-        let copies = pair.layout_copies.unwrap_or(cli.layout_copies).max(1);
-        let (mut cand_bodies, mut base_bodies) = (pair.start)(copies);
-        let cand: Vec<BenchFn> = cand_bodies
-            .iter_mut()
-            .map(|body| &mut **body as BenchFn)
-            .collect();
-        let base: Vec<BenchFn> = base_bodies
-            .iter_mut()
-            .map(|body| &mut **body as BenchFn)
-            .collect();
-        let started = Instant::now();
-        let mut outcome = engine::compare_arms_copies(cand, base, cfg);
-        let first_cost_ns = elapsed_ns_since(started);
-        let (settled, confirmation) = settle(
-            &pair.meta.id,
-            outcome.verdict,
-            outcome.pct,
-            first_cost_ns,
-            copies,
-            cli.confirm_draws,
-            cfg,
-            || {
-                let pad_len = Some(layout_pad.next_pad_len());
-                redraw_pair(&pair.candidate, &pair.baseline, copies, cfg, pad_len)
-                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
-            },
-        );
-        outcome.verdict = settled;
-        outcome.confirmation = confirmation;
-        if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
-            (settled, &outcome.confirmation)
-        {
-            outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
-        }
-        outcome.id.clone_from(&pair.meta.id);
-        outcome.candidate.clone_from(&pair.candidate.id);
-        outcome.baseline.clone_from(&pair.baseline.id);
-        ab_rows.push((pair.meta, outcome));
-    }
-    ab_rows
-}
-
 /// Report a fatal error and produce exit code 2 (DESIGN section 9).
 fn report_fatal(err: &Error, color: cli::ColorMode) -> i32 {
     let _ = report::report_error(&mut std::io::stderr(), err, color);
@@ -1066,6 +1009,14 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         .into_iter()
         .filter(|bench| selected_by(cli, &bench.meta.id))
         .collect();
+    if selected.is_empty() && selected_pairs.is_empty() {
+        eprintln!(
+            "warning: no benches matched the filter{}; nothing to measure",
+            cli.filter
+                .as_ref()
+                .map_or_else(String::new, |filter| format!(" `{filter}`"))
+        );
+    }
 
     // Run-start environment census (DESIGN section 3.1): one warning line
     // per unstable CPU frequency policy, once per run, on stderr; the
@@ -1075,20 +1026,14 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         eprintln!("warning: {warning}");
     }
 
-    let cfg = {
-        // Run-start clock calibration (DESIGN section 4.1): the measured
-        // granularity feeds the probe clamp, the Tukey IQR floor, and
-        // the `too_fast` detection; the default slice follows the clock
-        // on a coarse machine, an explicit `--slice` stands as parsed.
-        let resolution_ns = engine::measure_resolution();
-        let mut cfg = cli.measure_config();
-        cfg.timer_resolution_ns = resolution_ns;
-        if cli.slice == cli::DEFAULT_SLICE {
-            cfg.slice_ns = cfg.slice_ns.max(engine::slice_floor_ns(resolution_ns));
-        }
-        cfg
-    };
-    let chash = history::config_hash(&cfg);
+    let resolution_ns = engine::measure_resolution();
+    let cfg = run_measure_config(cli, resolution_ns);
+    // The cache key hashes the knobs the user requested (DESIGN section
+    // 6.2): the effective slice raised on a coarse clock is measured
+    // machine state — like `timer_resolution_ns` itself, re-measuring
+    // the clock must not invalidate cached results. The effective
+    // values persist with the run (meta.json, run document) instead.
+    let chash = run_cache_hash(cli);
     let session_start = SystemTime::now();
 
     // A broken history or an unfingerprintable executable must never fail
@@ -1113,10 +1058,17 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     };
 
     // Comparison target (DESIGN section 6.6), resolved before the loop so
-    // `latest` names a run completed before this one.
-    let compare = match cli.compare.as_deref() {
+    // `latest` names a run completed before this one. A missing `latest`
+    // is a normal cold start — the run measures solo with a warning —
+    // while an unmatched or ambiguous fingerprint prefix is a usage
+    // error the user must fix.
+    let mut compare = match cli.compare.as_deref() {
         Some(spec) => match compare_target(history.as_ref(), fp, exe.as_deref(), spec) {
             Ok(target) => Some(target),
+            Err(err) if spec.eq_ignore_ascii_case("latest") => {
+                eprintln!("warning: no previous run to compare against ({err}); measuring solo");
+                None
+            },
             Err(err) => {
                 let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
                 return 2;
@@ -1124,6 +1076,65 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         },
         None => None,
     };
+
+    // Run-start persistence (DESIGN sections 6.3-6.5): the in-progress
+    // `meta.json` (session_end null) keeps an interrupted run
+    // discoverable by `--compare latest` and usable as a replay
+    // baseline, and the executable is cached under the fingerprint the
+    // run measured, verified byte-identical — a copy already present
+    // under the same fingerprint is reused, so a fully-cached run
+    // costs no large-file I/O. The comparison target's candidate
+    // workers spawn from the verified copy, so the bytes a replay
+    // compares are the bytes the fingerprint named. The compare target
+    // resolved first: its bench ids are read before this run's own
+    // `meta.json` can overwrite the same file (a same-fingerprint
+    // compare). An empty selection measures nothing, so it rewrites no
+    // metadata either.
+    let run = history
+        .as_ref()
+        .zip(fp)
+        .filter(|_| !selected.is_empty() || !selected_pairs.is_empty())
+        .map(|(history, fp)| {
+        let meta = history::RunMeta {
+            fingerprint: fp,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            // Not observable without spawning a compiler; left null
+            // rather than guessed. meta.json annotations are
+            // best-effort and never part of any key.
+            toolchain: None,
+            argv: redacted_argv(),
+            session_start: unix_secs(session_start),
+            session_end: None,
+            session_start_ns: unix_nanos(session_start),
+            session_end_ns: None,
+            bench_ids: plan_ids.clone(),
+            timer_resolution_ns: cfg.timer_resolution_ns,
+            effective_slice_ns: cfg.slice_ns,
+            environment_warnings: env_warnings.clone(),
+        };
+        persist_run_start(history, fp, exe.as_deref(), &meta);
+        (history, fp, meta)
+    });
+    if let (Some(target), Some(history), Some(fp)) =
+        (compare.as_mut(), history.as_ref(), fp)
+        && let Some(cached) = history.cached_executable(&fp)
+    {
+        target.cand_exe = cached;
+    }
+
+    // Measurement lock (DESIGN section 6.5): one run measures at a time
+    // per workspace, so concurrent runs cannot contaminate each other's
+    // numbers or race the same result files. Advisory: a held lock
+    // means this run proceeds contended, warned once here.
+    let measure_lock = history
+        .as_ref()
+        .and_then(history::History::try_acquire_measure_lock);
+    if measure_lock.is_none() && history.is_some() {
+        eprintln!(
+            "warning: another tourbillon run is measuring this workspace; this run's numbers \
+             are contended"
+        );
+    }
 
     let mut results: Vec<(BenchMeta, BenchOutcome)> = Vec::with_capacity(selected.len());
     // Per-draw layout pad lengths for spawned comparison workers
@@ -1139,140 +1150,66 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // reports are written below.
     let stdout_guard = measurement_stdout_guard();
     for bench in selected {
-        // Selection is past, so the deferred throughput can resolve
-        // safely: only measured or reported benches evaluate their
-        // thunks (see [`DeferredThroughput`]).
-        let mut meta = bench.meta;
-        meta.throughput = bench.throughput.map(DeferredThroughput::eval);
-        let key = history::bench_key(&meta.id);
-        let mut stored_result: Option<history::StoredResult> = None;
-        // Resume (DESIGN section 6.4): a stored result under the same
-        // fingerprint and measurement config renders as cached;
-        // `--no-resume` and `--rerun` force re-measurement.
-        let outcome = if !cli.no_resume
-            && !rerun_matches(cli, &meta.id)
-            && let Some((history, fp)) = history.as_ref().zip(fp)
-            && let Some(stored) = history.load_result(&fp, &key)
-            && stored.config_hash == chash
-            && stored.id == meta.id
-        {
-            stored_result = Some(stored.clone());
-            stored.into_outcome()
-        } else {
-            let mut body = (bench.start)();
-            let started = SystemTime::now();
-            let mut outcome = measure_or_exit(&meta, &mut *body, &cfg, cli.color);
-            attach_clone_share(bench.clone_probe, &mut outcome, &cfg);
-            if let Some((history, fp)) = history.as_ref().zip(fp) {
-                let result = history::StoredResult::new(
-                    meta.id.clone(),
-                    chash,
-                    outcome.clone(),
-                    unix_secs(started),
-                    elapsed_ns(started),
-                );
-                // A failed checkpoint never fails the run; the next run
-                // simply re-measures.
-                if let Err(err) = history.save_result(&fp, &key, &result) {
-                    eprintln!("warning: cannot persist `{}`: {err}", meta.id);
-                }
-                stored_result = Some(result);
-            }
-            outcome
-        };
-        // Pairing (DESIGN sections 5-6.6): only benches with a stored
-        // baseline result are compared; the others render as added rows.
-        let mut comparison = None;
-        let mut baseline_iters = 0;
-        if let (Some(target), Some(history)) = (&compare, history.as_ref())
-            && let Some(stored) = history.load_result(&target.fp, &key)
-        {
-            baseline_iters = stored.outcome.samples.iters;
-            comparison = match compare_bench(
-                target,
-                &meta,
-                &outcome,
-                &stored,
-                &cfg,
-                &cli.worker_env,
-                &mut layout_pad,
-                cli.confirm_draws,
-            ) {
-                Ok(comparison) => Some(comparison),
-                Err(err) => {
-                    let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
-                    return 2;
-                },
-            };
-        }
-        // The comparison record persists with the per-bench result file
-        // (DESIGN section 6.3), raw paired samples included, so later runs
-        // can re-analyze the pairing. The plain result was already
-        // checkpointed for resume; this enriching rewrite is a cache
-        // problem at worst.
-        if let (Some(result), Some(comparison)) = (stored_result.as_mut(), comparison.as_ref())
-            && let Some((history, fp)) = history.as_ref().zip(fp)
-        {
-            // The stored sample sets add each side's iteration count: the
-            // shared pair count in replay mode, the baseline's own count
-            // in loaded mode.
-            let b_iters = match comparison.mode {
-                CompareMode::ReplayInterleave => comparison.iters,
-                CompareMode::LoadedCrossSession => baseline_iters,
-            };
-            result.comparison = Some(history::StoredComparison {
-                outcome: comparison.clone(),
-                a_samples: SampleSet {
-                    iters: comparison.iters,
-                    ns: comparison.a_samples.clone(),
-                },
-                b_samples: SampleSet {
-                    iters: b_iters,
-                    ns: comparison.b_samples.clone(),
-                },
-            });
-            if let Err(err) = history.save_result(&fp, &key, result) {
-                eprintln!("warning: cannot persist `{}`: {err}", meta.id);
-            }
-        }
+        let (meta, outcome, comparison) = measure_bench(
+            bench,
+            cli,
+            &cfg,
+            chash,
+            history.as_ref(),
+            fp,
+            compare.as_ref(),
+            &mut layout_pad,
+        );
         comparisons.push(comparison);
         results.push((meta, outcome));
     }
 
-    // Baseline-only benches, read before this run's own `meta.json`
-    // can overwrite the same file (a same-fingerprint compare).
-    let removed: Vec<String> = match (&compare, history.as_ref()) {
-        (Some(target), Some(history)) => history
-            .run_bench_ids(&target.fp)
-            .into_iter()
+    // Baseline-only benches, from the ids the comparison target
+    // captured at resolution time (before this run's `meta.json` was
+    // written over the same file on a same-fingerprint compare).
+    let removed: Vec<String> = match &compare {
+        Some(target) => target
+            .bench_ids
+            .iter()
             .filter(|id| !plan_id_set.contains(id.as_str()))
+            .cloned()
             .collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
     };
 
-    // The plan ids feed two consumers: `meta.json` (inside persist_run)
-    // and the JSON run document, both recording the full plan.
+    // The plan ids feed the JSON run document, which records the full plan.
     let plan_ids_for_json = plan_ids.clone();
-    if let Some((history, fp)) = history.as_ref().zip(fp) {
-        persist_run(
-            history,
-            fp,
-            exe.as_deref(),
-            session_start,
-            plan_ids,
-            cli,
-            env_warnings.clone(),
-        );
-    }
 
     // A/B pairs (DESIGN section 5.5): every selected pair measures fresh,
     // interleaved in this process, regardless of `--compare` — the pair
     // ratio is its own question (arm vs arm), independent of the
     // build-vs-build comparison, and cached arm results never stand in
-    // for it.
-    let mut ab_rows = measure_pairs(selected_pairs, cli, &cfg, &mut layout_pad);
+    // for it. The pair record goes to the run document only: the arms
+    // persist their solo results like any bench, and the ratio itself is
+    // meaningless to resume (always re-measured).
+    let mut ab_rows = run_ab_pairs(cli, selected_pairs, &cfg, &mut layout_pad);
 
     order_for_report(&mut results, &mut comparisons, &mut ab_rows);
+
+    // Run-end bookkeeping (DESIGN sections 6.3-6.5): the session end is
+    // recorded after the A/B pairs — the pairs are part of the run —
+    // and the opportunistic bin gc follows. Warnings only: cache
+    // problems never fail a run.
+    if let Some((history, fp, mut meta)) = run {
+        let ended = SystemTime::now();
+        meta.session_end = Some(unix_secs(ended));
+        meta.session_end_ns = Some(unix_nanos(ended));
+        if let Err(err) = history.save_meta(&fp, &meta) {
+            eprintln!("warning: cannot persist run metadata: {err}");
+        }
+        let keep = cli.gc.unwrap_or(history::DEFAULT_KEEP_BINS);
+        if let Err(err) = history.gc(keep) {
+            eprintln!("warning: history gc failed: {err}");
+        }
+    }
+    // Measurement is over (and the bin gc ran): release the workspace
+    // measurement lock before the reports.
+    drop(measure_lock);
 
     // Any regressed verdict exits 1 (DESIGN section 9).
     let exit = i32::from(
@@ -1288,7 +1225,9 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     drop(stdout_guard);
 
     // TUI table. Suppressed by `--quiet`, and by `--json -` so stdout
-    // carries exactly one machine-readable document.
+    // carries exactly one machine-readable document. A failed report
+    // write (a closed pipe, a full disk) never overwrites the verdict
+    // exit code: the run measured, decided, and persisted.
     if !cli.quiet && cli.json.as_deref() != Some("-") {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
@@ -1312,13 +1251,13 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         };
         if let Err(err) = reported {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
-            return 2;
+            return exit;
         }
         if !ab_rows.is_empty()
             && let Err(err) = report::report_ab(&mut out, &ab_rows, cli.color)
         {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
-            return 2;
+            return exit;
         }
     }
 
@@ -1347,11 +1286,33 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         let doc = json::run_document_with_ab(&info, &entries, &ab_rows);
         if let Err(err) = json::write_run_document(path, &doc) {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
-            return 2;
+            return exit;
         }
     }
 
     exit
+}
+
+/// Run-start clock calibration (DESIGN section 4.1): the measured
+/// granularity feeds the probe clamp, the Tukey IQR floor, and the
+/// `too_fast` detection; the default slice follows the clock on a
+/// coarse machine, an explicit `--slice` stands as parsed.
+fn run_measure_config(cli: &cli::Cli, resolution_ns: u64) -> MeasureConfig {
+    let mut cfg = cli.measure_config();
+    cfg.timer_resolution_ns = resolution_ns;
+    if cli.slice == cli::DEFAULT_SLICE {
+        cfg.slice_ns = cfg.slice_ns.max(engine::slice_floor_ns(resolution_ns));
+    }
+    cfg
+}
+
+/// Cache key of the run (DESIGN section 6.2): the measurement-affecting
+/// knobs the user requested. The effective slice a coarse clock raises
+/// and the measured resolution are host facts — they persist with the
+/// run instead of entering the key, so re-measuring the clock never
+/// invalidates cached results.
+fn run_cache_hash(cli: &cli::Cli) -> history::ConfigHash {
+    history::config_hash(&cli.measure_config())
 }
 
 /// `run_benches`'s measurement guard: redirects stdout to stderr while
@@ -1427,6 +1388,36 @@ fn selected_by(cli: &cli::Cli, id: &str) -> bool {
     true
 }
 
+/// Validated baseline entry of one bench (DESIGN section 6.6): the
+/// stored record must carry this bench's id and a resolvable timing.
+/// A degenerate (`too_fast`) baseline has a zero mean, and any positive
+/// candidate mean would fake a regressed verdict against it; an id
+/// mismatch means a corrupt or misfiled record. Both skip the row's
+/// comparison with a warning instead of failing the run.
+fn baseline_or_skip(
+    stored: Option<history::StoredResult>,
+    meta: &BenchMeta,
+) -> Option<history::StoredResult> {
+    match stored {
+        Some(stored) if stored.id != meta.id => {
+            eprintln!(
+                "warning: baseline entry of `{}` records id `{}`; skipping its comparison",
+                meta.id, stored.id
+            );
+            None
+        },
+        Some(stored) if stored.outcome.note == Note::TooFast => {
+            eprintln!(
+                "warning: baseline of `{}` measured below timer resolution; skipping its \
+                 comparison",
+                meta.id
+            );
+            None
+        },
+        stored => stored,
+    }
+}
+
 /// Resolved comparison target (DESIGN section 6.6).
 struct CompareTarget {
     /// Baseline fingerprint.
@@ -1484,7 +1475,11 @@ fn compare_target(
 
 /// Compare one bench against its stored baseline entry (DESIGN sections 5
 /// and 6.6): replay interleave when the baseline executable is cached,
-/// otherwise the loaded cross-session fallback.
+/// otherwise the loaded cross-session fallback. `Ok(None)` leaves the
+/// bench without a comparison for this run — a degenerate side, or a
+/// fallback that would pair two stored records — so the row renders
+/// without a baseline verdict; a worker failure during sampling returns
+/// `Err` and the caller downgrades that one row instead of the run.
 ///
 /// The baseline worker's plan index is resolved by canonical id against
 /// the baseline run's recorded plan, never borrowed from the candidate:
@@ -1492,12 +1487,12 @@ fn compare_target(
 /// position. Both workers then identify the served bench in the `hello`
 /// handshake (DESIGN section 5.1), so a desynced index is rejected loudly.
 /// A protocol mismatch — including a bench the recorded plan does not
-/// list, or a plan that disagrees with the cached executable — downgrades
-/// to the loaded fallback with a warning (DESIGN 5.1), never to an
-/// unverified pairing. `worker_env` overrides apply to the candidate
-/// worker only, so the replayed baseline keeps the parent's environment;
-/// they have no effect in the loaded fallback, where the candidate side
-/// is the parent's own fresh run.
+/// list, a plan that disagrees with the cached executable, or a spawn
+/// failure — downgrades to the loaded fallback with a warning (DESIGN
+/// 5.1), never to an unverified pairing. `worker_env` overrides apply to
+/// the candidate worker only, so the replayed baseline keeps the
+/// parent's environment; they have no effect in the loaded fallback,
+/// where the candidate side is the parent's own fresh run.
 fn compare_bench(
     target: &CompareTarget,
     meta: &BenchMeta,
@@ -1507,12 +1502,35 @@ fn compare_bench(
     worker_env: &[engine::WorkerEnv],
     layout_pad: &mut engine::LayoutPadRng,
     confirm_draws: usize,
-) -> Result<ComparisonOutcome, Error> {
-    let loaded = || {
+) -> Result<Option<ComparisonOutcome>, Error> {
+    // Loaded cross-session fallback (DESIGN section 6.6). Both sides
+    // must be real measurements: sub-resolution (`too_fast`) samples
+    // carry no resolvable timing against the other side, and a resumed
+    // candidate would pair two stored records — the run re-measures
+    // statically loaded benches, and this guard covers a fallback
+    // taken after a replay attempt failed.
+    let loaded = || -> Option<ComparisonOutcome> {
+        if outcome.note == Note::TooFast {
+            eprintln!(
+                "warning: `{}` measured below timer resolution; skipping its cross-session \
+                 comparison",
+                meta.id
+            );
+            return None;
+        }
+        if outcome.cached {
+            eprintln!(
+                "warning: `{}` fell back to a cross-session comparison, but its candidate \
+                 samples are a stored record; re-measure with `--rerun {}` for a fresh \
+                 comparison",
+                meta.id, meta.id
+            );
+            return None;
+        }
         let mut comparison = engine::compare_loaded(&outcome.samples, &stored.outcome.samples, cfg);
         comparison.a = target.cand_fp.to_hex();
         comparison.b = target.fp.to_hex();
-        comparison
+        Some(comparison)
     };
     let Some(base_exe) = &target.exe else {
         return Ok(loaded());
@@ -1535,15 +1553,20 @@ fn compare_bench(
         // stays fair.
         let pad_len = Some(layout_pad.next_pad_len());
         let read_timeout = engine::worker_read_timeout(cfg);
+        // Spawn and first hello are setup, not sampling: any failure
+        // there — a cached executable deleted mid-run, a worker that
+        // crashes at startup, an unreadable binary — downgrades to the
+        // loaded fallback below instead of failing the whole run.
         let cand = engine::Worker::spawn(
-            &target.cand_exe,
-            meta.index,
-            &meta.id,
-            worker_env,
-            pad_len,
-            None,
-            read_timeout,
-        )?;
+        &target.cand_exe,
+        meta.index,
+        &meta.id,
+        worker_env,
+        pad_len,
+        None,
+        read_timeout,
+    )
+    .map_err(|err| Error::Protocol(format!("cannot spawn the candidate worker: {err}")))?;
         let base = engine::Worker::spawn(
             base_exe,
             base_index,
@@ -1552,7 +1575,8 @@ fn compare_bench(
             pad_len,
             None,
             read_timeout,
-        )?;
+        )
+            .map_err(|err| Error::Protocol(format!("cannot spawn the baseline worker: {err}")))?;
         let started = Instant::now();
         let mut comparison = engine::compare_live(cand, base, cfg)?;
         comparison.a = target.cand_fp.to_hex();
@@ -1584,7 +1608,208 @@ fn compare_bench(
     {
         comparison.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
     }
-    Ok(comparison)
+    Ok(Some(comparison))
+}
+
+/// The A/B pair section of one run (DESIGN section 5.5): every selected
+/// pair measures fresh, interleaved in this process, regardless of
+/// `--compare` — the pair ratio is its own question (arm vs arm),
+/// independent of the build-vs-build comparison, and cached arm results
+/// never stand in for it. The pair record goes to the run document only:
+/// the arms persist their solo results like any bench, and the ratio
+/// itself is meaningless to resume (always re-measured).
+fn run_ab_pairs(
+    cli: &cli::Cli,
+    pairs: Vec<PlannedAbPair>,
+    cfg: &MeasureConfig,
+    layout_pad: &mut engine::LayoutPadRng,
+) -> Vec<(BenchMeta, AbOutcome)> {
+    let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        // Resolved copy count (DESIGN section 5.3): the pair's explicit
+        // setting, else the CLI default; 0 and 1 both run the pair
+        // unduplicated.
+        let copies = pair.layout_copies.unwrap_or(cli.layout_copies).max(1);
+        let (mut cand_bodies, mut base_bodies) = (pair.start)(copies);
+        let cand: Vec<BenchFn> = cand_bodies
+            .iter_mut()
+            .map(|body| &mut **body as BenchFn)
+            .collect();
+        let base: Vec<BenchFn> = base_bodies
+            .iter_mut()
+            .map(|body| &mut **body as BenchFn)
+            .collect();
+        let started = Instant::now();
+        let mut outcome = engine::compare_arms_copies(cand, base, cfg);
+        let first_cost_ns = elapsed_ns_since(started);
+        let (settled, confirmation) = settle(
+            &pair.meta.id,
+            outcome.verdict,
+            outcome.pct,
+            first_cost_ns,
+            copies,
+            cli.confirm_draws,
+            cfg,
+            || {
+                let pad_len = Some(layout_pad.next_pad_len());
+                redraw_pair(&pair.candidate, &pair.baseline, copies, cfg, pad_len)
+                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
+            },
+        );
+        outcome.verdict = settled;
+        outcome.confirmation = confirmation;
+        if let (Verdict::Inconclusive, Some(Confirmation::Unconfirmed { .. })) =
+            (settled, &outcome.confirmation)
+        {
+            outcome.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        }
+        outcome.id.clone_from(&pair.meta.id);
+        outcome.candidate.clone_from(&pair.candidate.id);
+        outcome.baseline.clone_from(&pair.baseline.id);
+        ab_rows.push((pair.meta, outcome));
+    }
+    ab_rows
+}
+
+/// One bench of the run (DESIGN sections 6.4-6.6): resume-or-measure,
+/// checkpoint the result, pair it against its stored baseline, and
+/// enrich the persisted record with the comparison. Returns the bench's
+/// identity, outcome, and comparison (the latter `None` when the row
+/// renders without one).
+fn measure_bench(
+    bench: PlannedBench,
+    cli: &cli::Cli,
+    cfg: &MeasureConfig,
+    chash: history::ConfigHash,
+    history: Option<&history::History>,
+    fp: Option<history::Fingerprint>,
+    compare: Option<&CompareTarget>,
+    layout_pad: &mut engine::LayoutPadRng,
+) -> (BenchMeta, BenchOutcome, Option<ComparisonOutcome>) {
+    // Selection is past, so the deferred throughput can resolve
+    // safely: only measured or reported benches evaluate their
+    // thunks (see [`DeferredThroughput`]).
+    let throughput = bench.throughput.map(DeferredThroughput::eval);
+    let mut meta = bench.meta;
+    meta.throughput = throughput;
+    let key = history::bench_key(&meta.id);
+    // Stored baseline entry of this bench (DESIGN section 6.6), read
+    // before the resume decision: a loaded cross-session comparison
+    // needs the candidate freshly measured. The entry must record
+    // this bench's id and carry a resolvable timing — a degenerate
+    // (`too_fast`) baseline has a zero mean, and any positive
+    // candidate mean would fake a regressed verdict against it.
+    let baseline = baseline_or_skip(
+        compare
+            .zip(history)
+            .and_then(|(target, history)| history.load_result(&target.fp, &key)),
+        &meta,
+    );
+    // A loaded comparison pairs this run's fresh samples with the
+    // stored baseline; a resumed outcome would pair two stored
+    // records, so such a bench re-measures (DESIGN section 6.6).
+    let loaded_compare = baseline.is_some()
+        && compare.is_some_and(|target| {
+            target.exe.is_none() || target.base_index(&meta.id).is_none()
+        });
+    let mut stored_result: Option<history::StoredResult> = None;
+    // Resume (DESIGN section 6.4): a stored result under the same
+    // fingerprint and measurement config renders as cached;
+    // `--no-resume` and `--rerun` force re-measurement.
+    let outcome = if !cli.no_resume
+        && !rerun_matches(cli, &meta.id)
+        && !loaded_compare
+        && let Some((history, fp)) = history.zip(fp)
+        && let Some(stored) = history.load_result(&fp, &key)
+        && stored.config_hash == chash
+        && stored.id == meta.id
+    {
+        stored_result = Some(stored.clone());
+        stored.into_outcome()
+    } else {
+        let mut body = (bench.start)();
+        let started = SystemTime::now();
+        let mut outcome = measure_or_exit(&meta, &mut *body, cfg, cli.color);
+        attach_clone_share(bench.clone_probe, &mut outcome, cfg);
+        if let Some((history, fp)) = history.zip(fp) {
+            let result = history::StoredResult::new(
+                meta.id.clone(),
+                chash,
+                outcome.clone(),
+                unix_secs(started),
+                elapsed_ns(started),
+                Some(cfg.timer_resolution_ns),
+            );
+            // A failed checkpoint never fails the run; the next run
+            // simply re-measures.
+            if let Err(err) = history.save_result(&fp, &key, &result) {
+                eprintln!("warning: cannot persist `{}`: {err}", meta.id);
+            }
+            stored_result = Some(result);
+        }
+        outcome
+    };
+    // Pairing (DESIGN sections 5-6.6): only benches with a stored
+    // baseline result are compared; the others render as added rows.
+    // A worker failure during sampling costs exactly one row's
+    // comparison — a dash where the verdict would sit — never the
+    // whole run (DESIGN section 12).
+    let mut comparison = None;
+    let mut baseline_iters = 0;
+    if let (Some(target), Some(stored)) = (compare, baseline.as_ref()) {
+        baseline_iters = stored.outcome.samples.iters;
+        comparison = match compare_bench(
+            target,
+            &meta,
+            &outcome,
+            stored,
+            cfg,
+            &cli.worker_env,
+            layout_pad,
+            cli.confirm_draws,
+        ) {
+            Ok(comparison) => comparison,
+            Err(err) => {
+                eprintln!(
+                    "warning: comparison of `{}` failed: {err}; rendering the row without \\
+                     a baseline comparison",
+                    meta.id
+                );
+                None
+            },
+        };
+    }
+    // The comparison record persists with the per-bench result file
+    // (DESIGN section 6.3), raw paired samples included, so later runs
+    // can re-analyze the pairing. The plain result was already
+    // checkpointed for resume; this enriching rewrite is a cache
+    // problem at worst.
+    if let (Some(result), Some(comparison)) = (stored_result.as_mut(), comparison.as_ref())
+        && let Some((history, fp)) = history.zip(fp)
+    {
+        // The stored sample sets add each side's iteration count: the
+        // shared pair count in replay mode, the baseline's own count
+        // in loaded mode.
+        let b_iters = match comparison.mode {
+            CompareMode::ReplayInterleave => comparison.iters,
+            CompareMode::LoadedCrossSession => baseline_iters,
+        };
+        result.comparison = Some(history::StoredComparison {
+            outcome: comparison.clone(),
+            a_samples: SampleSet {
+                iters: comparison.iters,
+                ns: comparison.a_samples.clone(),
+            },
+            b_samples: SampleSet {
+                iters: b_iters,
+                ns: comparison.b_samples.clone(),
+            },
+        });
+        if let Err(err) = history.save_result(&fp, &key, result) {
+            eprintln!("warning: cannot persist `{}`: {err}", meta.id);
+        }
+    }
+    (meta, outcome, comparison)
 }
 
 /// Monotonic nanoseconds since `started`, saturating at `u64::MAX`.
@@ -1708,34 +1933,21 @@ fn rerun_matches(cli: &cli::Cli, id: &str) -> bool {
         .is_some_and(|substr| id.contains(substr.as_str()))
 }
 
-/// End-of-run bookkeeping (DESIGN sections 6.3-6.5): `meta.json`, the
-/// cached executable copy for replay interleave, and opportunistic bin
-/// gc. Warnings only: cache problems never fail a run. `bench_ids`
-/// records the full plan, independent of the run's filter, so the run
-/// summary describes the binary's whole bench list.
-fn persist_run(
+/// Run-start bookkeeping (DESIGN sections 6.3-6.5): the in-progress
+/// `meta.json` (`session_end: null`, the session start stands in for
+/// `latest` ordering while the run is open) and the verified executable
+/// copy for replay interleave. Warnings only: cache problems never
+/// fail a run. `bench_ids` records the full plan, independent of the
+/// run's filter, so the run summary describes the binary's whole bench
+/// list; `meta` comes pre-built so the run-start and run-end writes
+/// share one record.
+fn persist_run_start(
     history: &history::History,
     fp: history::Fingerprint,
     exe: Option<&std::path::Path>,
-    session_start: SystemTime,
-    bench_ids: Vec<String>,
-    cli: &cli::Cli,
-    env_warnings: Vec<String>,
+    meta: &history::RunMeta,
 ) {
-    let meta = history::RunMeta {
-        fingerprint: fp,
-        harness_version: env!("CARGO_PKG_VERSION").to_owned(),
-        // Not observable without spawning a compiler; left null rather
-        // than guessed. meta.json annotations are best-effort and never
-        // part of any key.
-        toolchain: None,
-        argv: std::env::args().collect(),
-        session_start: unix_secs(session_start),
-        session_end: Some(unix_secs(SystemTime::now())),
-        bench_ids,
-        environment_warnings: env_warnings,
-    };
-    if let Err(err) = history.save_meta(&fp, &meta) {
+    if let Err(err) = history.save_meta(&fp, meta) {
         eprintln!("warning: cannot persist run metadata: {err}");
     }
     if let Some(exe) = exe
@@ -1743,15 +1955,41 @@ fn persist_run(
     {
         eprintln!("warning: cannot cache the executable for replay: {err}");
     }
-    let keep = cli.gc.unwrap_or(history::DEFAULT_KEEP_BINS);
-    if let Err(err) = history.gc(keep) {
-        eprintln!("warning: history gc failed: {err}");
-    }
 }
 
 /// Unix seconds of `t`; 0 on pre-epoch clock skew.
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Unix nanoseconds of `t`; 0 on pre-epoch clock skew. The `latest`
+/// ordering key of a run.
+fn unix_nanos(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, nanos_saturated)
+}
+
+/// The recorded argv with `--worker-env` values redacted: meta.json is an
+/// informational record that may carry worker-environment secrets, so the
+/// keys stay (they name the knob under test) and the values go.
+fn redacted_argv() -> Vec<String> {
+    redacted_argv_from(std::env::args())
+}
+
+fn redacted_argv_from(raw: impl Iterator<Item = String>) -> Vec<String> {
+    let mut argv: Vec<String> = raw.collect();
+    let mut i = 0;
+    while i < argv.len() {
+        if argv[i] == "--worker-env"
+            && let Some(value) = argv.get(i + 1)
+            && let Some((key, _)) = value.split_once('=')
+        {
+            argv[i + 1] = format!("{key}=<redacted>");
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    argv
 }
 
 /// Nanoseconds clamped to `u64::MAX` (`u64::MAX` ns covers ~584 years;
@@ -1784,6 +2022,11 @@ fn workspace_root() -> std::path::PathBuf {
             return dir;
         }
         if !dir.pop() {
+            eprintln!(
+                "warning: no `[workspace]` ancestor found; the cwd (`{}`) scopes the history \
+                 cache — launch from a stable directory or cached results drift to a new key",
+                dir.display()
+            );
             return dir;
         }
     }
@@ -2237,5 +2480,121 @@ mod tests {
         cli.skip = Some("insertion".to_owned());
         assert!(!selected_by(&cli, "sort/insertion/n=10"));
         assert!(selected_by(&cli, "sort/quick/n=1000"));
+    }
+
+    /// Stored-result fixture whose note is the caller's choice.
+    fn stored_with(note: Note) -> history::StoredResult {
+        history::StoredResult::new(
+            "sort/quick",
+            history::ConfigHash(0x1234),
+            BenchOutcome {
+                estimate: Estimate {
+                    mean: 10.0,
+                    median: 10.0,
+                    mad: 0.1,
+                    min: 9.9,
+                    max: 10.1,
+                    fenced_lo: 9.9,
+                    fenced_hi: 10.1,
+                    ci: (9.8, 10.2),
+                    confidence: 0.95,
+                    trimmed: 0,
+                },
+                samples: SampleSet {
+                    iters: 4,
+                    ns: vec![40, 39, 41, 40],
+                },
+                note,
+                clone_share: None,
+                kernel_share: None,
+                cached: false,
+            },
+            1_700_000_000,
+            1_000,
+            Some(25),
+        )
+    }
+
+    #[test]
+    fn redacted_argv_keeps_worker_env_keys_and_drops_their_values() {
+        let sanitize = |args: &[&str]| {
+            redacted_argv_from(args.iter().map(|arg| (*arg).to_owned()))
+        };
+        assert_eq!(
+            sanitize(&["bench", "--slice", "1ms"]),
+            ["bench", "--slice", "1ms"],
+            "ordinary argv passes through untouched"
+        );
+        assert_eq!(
+            sanitize(&["bench", "--worker-env", "API_TOKEN=secret", "--quiet"]),
+            ["bench", "--worker-env", "API_TOKEN=<redacted>", "--quiet"],
+            "the key stays, the value goes"
+        );
+        assert_eq!(
+            sanitize(&[
+                "bench",
+                "--worker-env",
+                "RAYON_NUM_THREADS=1",
+                "--worker-env",
+                "X=",
+            ]),
+            ["bench", "--worker-env", "RAYON_NUM_THREADS=<redacted>", "--worker-env", "X=<redacted>"],
+            "clearing forms redact the same way"
+        );
+        // Degenerate tails never panic.
+        assert_eq!(
+            sanitize(&["bench", "--worker-env"]),
+            ["bench", "--worker-env"]
+        );
+    }
+
+    #[test]
+    fn coarse_clocks_raise_the_effective_slice_without_changing_the_cache_key() {
+        let cli = cli::Cli::default();
+        // A fine clock leaves the default slice alone; a coarse one
+        // raises it to a thousand measured ticks.
+        let fine = run_measure_config(&cli, 25);
+        assert_eq!(fine.slice_ns, 5_000_000);
+        assert_eq!(fine.timer_resolution_ns, 25);
+        let coarse = run_measure_config(&cli, 50_000);
+        assert_eq!(coarse.slice_ns, 50_000_000);
+        assert_eq!(coarse.timer_resolution_ns, 50_000);
+        // Both runs hash the same requested knobs: the raised slice and
+        // the measured resolution are host facts, never key inputs.
+        assert_eq!(run_cache_hash(&cli), history::config_hash(&cli.measure_config()));
+        // An explicit slice is the user's call: part of the key and
+        // never raised.
+        let explicit = cli::parse_from(["--slice", "20ms"]).expect("parse");
+        let effective = run_measure_config(&explicit, 50_000);
+        assert_eq!(effective.slice_ns, 20_000_000);
+        assert_ne!(run_cache_hash(&explicit), run_cache_hash(&cli));
+    }
+
+    #[test]
+    fn baseline_validation_skips_degenerate_and_misfiled_records() {
+        let meta = BenchMeta {
+            id: "sort/quick".to_owned(),
+            group: Vec::new(),
+            index: 0,
+            throughput: None,
+        };
+        // A resolvable baseline passes through untouched.
+        assert!(
+            baseline_or_skip(Some(stored_with(Note::None)), &meta).is_some()
+        );
+        // An imprecise baseline is usable: wider, but a real timing.
+        assert!(
+            baseline_or_skip(Some(stored_with(Note::Imprecise)), &meta).is_some()
+        );
+        // A degenerate baseline has a zero mean and would fake a
+        // regressed verdict against any positive candidate mean.
+        assert!(baseline_or_skip(Some(stored_with(Note::TooFast)), &meta).is_none());
+        // A record filed under another bench's key is corrupt; it
+        // never stands in for this bench's baseline.
+        let mut misfiled = stored_with(Note::None);
+        misfiled.id = "other/bench".to_owned();
+        assert!(baseline_or_skip(Some(misfiled), &meta).is_none());
+        // No stored record means no comparison, without warnings.
+        assert!(baseline_or_skip(None, &meta).is_none());
     }
 }

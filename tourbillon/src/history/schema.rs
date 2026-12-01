@@ -47,6 +47,12 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
         "started_at": result.started_at,
         "duration_ns": result.duration_ns,
     });
+    // Additive: absent on records written before the resolution was
+    // persisted; the estimate-field backfill reads it to reproduce the
+    // fresh run's one-tick IQR floor.
+    if let Some(resolution) = result.timer_resolution_ns {
+        value["timer_resolution_ns"] = serde_json::json!(resolution);
+    }
     if let Some(share) = outcome.clone_share {
         value["clone_share"] = serde_json::json!(share);
     }
@@ -78,9 +84,20 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
         "argv": &meta.argv,
         "session_start": meta.session_start,
         "session_end": &meta.session_end,
+        // Additive: nanosecond twins of the second-granularity fields,
+        // the `latest` ordering keys; records written before them order
+        // by the scaled seconds.
+        "session_start_ns": meta.session_start_ns,
+        "session_end_ns": &meta.session_end_ns,
         "host": {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
+            // Stable machine identity and (on Linux) the boot the run
+            // measured in: informational host facts, never key inputs.
+            "host_id": super::host_id(),
+            "boot_id": super::boot_id(),
+            "timer_resolution_ns": meta.timer_resolution_ns,
+            "effective_slice_ns": meta.effective_slice_ns,
         },
         "bench_ids": &meta.bench_ids,
     });
@@ -93,17 +110,27 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
     value
 }
 
-/// Latest session timestamp for `--compare latest` resolution: the session
-/// end when recorded, the session start while a run is still in progress.
-/// Unknown versions and unreadable fields yield `None` (run skipped).
-pub fn meta_session_end(value: &serde_json::Value) -> Option<u64> {
+/// Ordering key for `--compare latest` resolution, nanoseconds: the
+/// session end when recorded (the nanosecond twin first, the scaled
+/// seconds for records written before it), the session start while a run
+/// is still in progress. Unknown versions and unreadable fields yield
+/// `None` (run skipped).
+pub fn meta_latest_rank(value: &serde_json::Value) -> Option<u128> {
     if get_u64(value, "schema_version").ok()? != SCHEMA_VERSION {
         return None;
     }
-    match get_u64(value, "session_end") {
-        Ok(end) => Some(end),
-        Err(_) => get_u64(value, "session_start").ok(),
+    if let Ok(end_ns) = get_u64(value, "session_end_ns") {
+        return Some(u128::from(end_ns));
     }
+    if let Ok(end) = get_u64(value, "session_end") {
+        return Some(u128::from(end) * 1_000_000_000);
+    }
+    if let Ok(start_ns) = get_u64(value, "session_start_ns") {
+        return Some(u128::from(start_ns));
+    }
+    get_u64(value, "session_start")
+        .ok()
+        .map(|start| u128::from(start) * 1_000_000_000)
 }
 
 /// Typed extraction helpers; the `Err` strings name the offending field so
@@ -188,8 +215,26 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     let config_hash = ConfigHash(parse_hex128(get_str(value, "config_hash")?)?);
     let iters = get_u64(value, "iters")?;
     let ns = get_u64_vec(value, "samples")?;
+    // A real measurement always probes at least one iteration and lands
+    // at least one sample batch; anything else is corruption, and reading
+    // it would divide by zero into NaN estimates.
+    if iters == 0 {
+        return Err("field `iters` must be positive".to_owned());
+    }
+    if ns.is_empty() {
+        return Err("field `samples` must hold at least one sample".to_owned());
+    }
     let samples = SampleSet { iters, ns };
-    let estimate = parse_estimate(get_obj(value, "estimate")?, &samples)?;
+    // Additive: absent on records written before the resolution was
+    // persisted; the estimate-field backfill reads it below.
+    let timer_resolution_ns = value
+        .get("timer_resolution_ns")
+        .and_then(serde_json::Value::as_u64);
+    let estimate = parse_estimate(
+        get_obj(value, "estimate")?,
+        &samples,
+        timer_resolution_ns,
+    )?;
     let note = parse_note(get_str(value, "note")?)?;
     // Optional since schema version 1: absent on entries that clone
     // nothing (by-ref shared input included); a non-number value reads
@@ -219,11 +264,16 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
         config_hash,
         started_at,
         duration_ns,
+        timer_resolution_ns,
         comparison,
     })
 }
 
-fn parse_estimate(value: &serde_json::Value, samples: &SampleSet) -> FieldResult<Estimate> {
+fn parse_estimate(
+    value: &serde_json::Value,
+    samples: &SampleSet,
+    timer_resolution_ns: Option<u64>,
+) -> FieldResult<Estimate> {
     let mut estimate = Estimate {
         mean: get_f64(value, "mean")?,
         median: get_f64(value, "median")?,
@@ -240,8 +290,15 @@ fn parse_estimate(value: &serde_json::Value, samples: &SampleSet) -> FieldResult
     // additive: records written before they existed carry none of the
     // four, and the persisted raw samples reproduce them — samples are
     // untrimmed, so the raw extremes are exact and the fenced ones
-    // recompute with no IQR floor (the one-tick floor is measured machine
-    // state, not persisted, and only guards constant-sample degeneracy).
+    // recompute with the fresh run's one-tick IQR floor
+    // (`resolution / iters`, read from the record's persisted
+    // `timer_resolution_ns`). Records written before the resolution was
+    // persisted keep the zero floor: the tick is unrecoverable there.
+    #[allow(clippy::cast_precision_loss)]
+    let iqr_floor_ns = match (timer_resolution_ns, samples.iters) {
+        (Some(resolution), iters) if iters > 0 => resolution as f64 / iters as f64,
+        _ => 0.0,
+    };
     let extremes = [
         get_f64(value, "min").ok(),
         get_f64(value, "max").ok(),
@@ -261,7 +318,7 @@ fn parse_estimate(value: &serde_json::Value, samples: &SampleSet) -> FieldResult
                 estimate.max,
                 estimate.fenced_lo,
                 estimate.fenced_hi,
-            ) = crate::engine::sample_extremes(samples, 0.0);
+            ) = crate::engine::sample_extremes(samples, iqr_floor_ns);
         },
     }
     Ok(estimate)
@@ -548,6 +605,7 @@ mod tests {
             },
             1_700_000_000,
             5_000_000,
+            Some(25),
         );
         if with_comparison {
             base.with_comparison(StoredComparison {
@@ -621,6 +679,38 @@ mod tests {
         assert_eq!(estimate.max, 50.0);
         assert_eq!(estimate.fenced_lo, 12.25);
         assert_eq!(estimate.fenced_hi, 12.875);
+    }
+
+    #[test]
+    fn backfill_reproduces_the_fresh_runs_one_tick_iqr_floor() {
+        // A constant sample with one sub-tick noise sample: the zero
+        // floor collapses the fences onto the constant and trims the
+        // noise sample away, the fresh run's one-tick floor keeps it.
+        // The record's persisted `timer_resolution_ns` reproduces the
+        // fresh floor (`resolution / iters`); records written before
+        // the field keep the zero floor.
+        let mut legacy = fixture_result(false);
+        legacy.outcome.samples = SampleSet {
+            iters: 1,
+            ns: vec![5, 5, 5, 5, 6],
+        };
+        legacy.timer_resolution_ns = Some(1);
+        let mut value = result_to_json(&legacy);
+        value["estimate"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| !matches!(key.as_str(), "min" | "max" | "fenced_lo" | "fenced_hi"));
+        let estimate = &result_from_json(&value).expect("parse").outcome.estimate;
+        assert_eq!(estimate.max, 6.0);
+        assert_eq!(estimate.fenced_hi, 6.0, "the one-tick floor keeps the noise sample");
+
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("timer_resolution_ns");
+        let estimate = &result_from_json(&value).expect("parse").outcome.estimate;
+        assert_eq!(estimate.max, 6.0, "raw extremes always keep the noise sample");
+        assert_eq!(estimate.fenced_hi, 5.0, "the legacy zero floor trims it");
     }
 
     #[test]
@@ -823,6 +913,19 @@ mod tests {
     }
 
     #[test]
+    fn zero_iters_and_empty_samples_read_as_corrupt() {
+        // A real measurement always lands at least one sample at at least
+        // one iteration; anything else would divide into NaN estimates.
+        let stored = fixture_result(false);
+        let mut value = result_to_json(&stored);
+        value["iters"] = json!(0);
+        assert!(result_from_json(&value).is_none());
+        let mut value = result_to_json(&stored);
+        value["samples"] = json!([]);
+        assert!(result_from_json(&value).is_none());
+    }
+
+    #[test]
     fn future_version_missing_fields_and_bad_types_yield_none() {
         let stored = fixture_result(false);
 
@@ -862,7 +965,11 @@ mod tests {
             argv: vec!["bench".into()],
             session_start: 100,
             session_end: Some(200),
+            session_start_ns: 100_000_000_456,
+            session_end_ns: Some(200_000_000_123),
             bench_ids: vec!["a/b".into(), "c".into()],
+            timer_resolution_ns: 25,
+            effective_slice_ns: 5_000_000,
             environment_warnings: vec![
                 "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".into(),
             ],
@@ -876,13 +983,16 @@ mod tests {
             "argv",
             "session_start",
             "session_end",
+            "session_start_ns",
+            "session_end_ns",
             "host",
             "bench_ids",
             "environment_warnings",
         ] {
             assert!(value.get(key).is_some(), "missing `{key}`");
         }
-        assert_eq!(meta_session_end(&value), Some(200));
+        // The nanosecond twin orders `latest`.
+        assert_eq!(meta_latest_rank(&value), Some(200_000_000_123));
         // The census field is additive: absent when there was nothing to
         // say, tolerated when reads never knew it.
         let quiet = RunMeta {
@@ -894,10 +1004,46 @@ mod tests {
         // In-progress run: fall back to the session start.
         let mut value = value;
         value["session_end"] = serde_json::Value::Null;
-        assert_eq!(meta_session_end(&value), Some(100));
+        value["session_end_ns"] = serde_json::Value::Null;
+        assert_eq!(meta_latest_rank(&value), Some(100_000_000_456));
+
+        // A record written before the nanosecond fields orders by the
+        // scaled seconds.
+        let mut legacy = value.clone();
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("session_end_ns");
+        legacy["session_end"] = json!(201);
+        assert_eq!(meta_latest_rank(&legacy), Some(201_000_000_000));
 
         // Unknown versions are ignored.
         value["schema_version"] = json!(7);
-        assert_eq!(meta_session_end(&value), None);
+        assert_eq!(meta_latest_rank(&value), None);
+    }
+
+    #[test]
+    fn same_second_runs_order_by_the_nanosecond_twin() {
+        // Two runs whose second-granularity session ends collide: the
+        // later nanosecond twin wins `latest` resolution.
+        let base = RunMeta {
+            fingerprint: Fingerprint(0x1234),
+            harness_version: "0.1.0".into(),
+            toolchain: None,
+            argv: vec![],
+            session_start: 100,
+            session_end: Some(200),
+            session_start_ns: 100_000_000_000,
+            session_end_ns: Some(200_000_000_000),
+            bench_ids: vec![],
+            timer_resolution_ns: 25,
+            effective_slice_ns: 5_000_000,
+            environment_warnings: Vec::new(),
+        };
+        let later = RunMeta {
+            session_end_ns: Some(200_000_000_001),
+            ..base.clone()
+        };
+        assert!(meta_latest_rank(&meta_to_json(&later)) > meta_latest_rank(&meta_to_json(&base)));
     }
 }

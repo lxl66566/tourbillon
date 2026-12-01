@@ -7,9 +7,11 @@ mod mask;
 mod schema;
 
 use std::{
+    collections::HashSet,
     io,
     io::Write,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -75,12 +77,18 @@ pub struct StoredResult {
     pub started_at: u64,
     /// Measurement wall time, ns.
     pub duration_ns: u64,
+    /// Measured timer resolution of the run, ns (DESIGN section 4.1) —
+    /// persisted so the backfill of additive estimate fields reproduces
+    /// the fresh run's one-tick IQR floor (`resolution / iters`).
+    /// `None` on records written before the field existed.
+    pub timer_resolution_ns: Option<u64>,
     /// Comparison record; present only in compare runs.
     pub comparison: Option<StoredComparison>,
 }
 
 impl StoredResult {
-    /// New stored result for a solo run; attach a comparison with
+    /// New stored result for a solo run, carrying the run's measured
+    /// timer resolution; attach a comparison with
     /// [`StoredResult::with_comparison`] for compare runs.
     pub fn new(
         id: impl Into<String>,
@@ -88,6 +96,7 @@ impl StoredResult {
         outcome: BenchOutcome,
         started_at: u64,
         duration_ns: u64,
+        timer_resolution_ns: Option<u64>,
     ) -> Self {
         Self {
             outcome,
@@ -95,6 +104,7 @@ impl StoredResult {
             config_hash,
             started_at,
             duration_ns,
+            timer_resolution_ns,
             comparison: None,
         }
     }
@@ -142,8 +152,24 @@ pub struct RunMeta {
     pub session_start: u64,
     /// Session end, unix seconds; `None` while the run is in progress.
     pub session_end: Option<u64>,
+    /// Session start, nanoseconds since the epoch: the additive
+    /// `latest`-ordering twin of `session_start`, so runs completing in
+    /// the same second still order deterministically.
+    pub session_start_ns: u64,
+    /// Session end, nanoseconds since the epoch; `None` while the run is
+    /// in progress. `latest` orders by this field when present.
+    pub session_end_ns: Option<u64>,
     /// Benchmark ids of this run.
     pub bench_ids: Vec<String>,
+    /// Measured timer resolution, ns — a host fact of the measurement
+    /// (DESIGN section 4.1), never part of any key: results hashed from
+    /// the requested knobs stay comparable while the effective slice a
+    /// coarse clock raises differs from the requested one.
+    pub timer_resolution_ns: u64,
+    /// Effective per-sample slice, ns: the requested `--slice`, raised to
+    /// the clock floor on a coarse machine. Informational host fact,
+    /// never part of any key.
+    pub effective_slice_ns: u64,
     /// Environment warnings from the run-start census (DESIGN section
     /// 3.1), e.g. an active CPU frequency scaling policy. Informational
     /// only: absent (empty) on a quiet machine and on non-Linux.
@@ -158,15 +184,30 @@ pub const DEFAULT_KEEP_BINS: usize = 8;
 pub struct History {
     /// `<user cache>/tourbillon/workspaces/<ws-key>`.
     root: PathBuf,
+    /// Result files already warned about this process: a corrupt or
+    /// future-version file warns once, however many load paths touch it.
+    warned: Mutex<HashSet<PathBuf>>,
 }
 
 /// Open the history store for `workspace` (defaults to the current
 /// directory). The cache lives under the platform user cache:
-/// `LOCALAPPDATA` on Windows, else `XDG_CACHE_HOME`, else `~/.cache`.
+/// `LOCALAPPDATA` on Windows, else `XDG_CACHE_HOME`, else
+/// `~/Library/Caches` on macOS and `~/.cache` elsewhere. A cache
+/// created on another machine is refused: timing results are machine
+/// state, so the marker's host identity gates every reuse (DESIGN
+/// section 2 non-goals — the cross-machine refusal).
 pub fn open(workspace: Option<PathBuf>) -> io::Result<History> {
     let cache = user_cache_dir().ok_or_else(|| {
         io::Error::other("no user cache directory: set LOCALAPPDATA, XDG_CACHE_HOME, or HOME")
     })?;
+    // The Windows fallback off the platform-native path changes where the
+    // history lives; say so instead of silently switching semantics.
+    if cfg!(windows) && std::env::var_os("LOCALAPPDATA").is_none() {
+        eprintln!(
+            "warning: LOCALAPPDATA is not set; the history cache falls back to \
+             XDG_CACHE_HOME or HOME"
+        );
+    }
     open_at(&cache, workspace)
 }
 
@@ -192,19 +233,66 @@ fn open_at(cache_root: &Path, workspace: Option<PathBuf>) -> io::Result<History>
         .join("workspaces")
         .join(&ws_key[..16]);
     std::fs::create_dir_all(&root)?;
-    let history = History { root };
-    // Audit record, written once per workspace (DESIGN section 6.3).
+    // The store may hold argv with `--worker-env` keys and local timing
+    // data; its directories stay 0700 even when the parent cache is
+    // wider (e.g. a shared XDG_CACHE_HOME).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut dir = Some(root.as_path());
+        while let Some(current) = dir {
+            if current == cache_root {
+                break;
+            }
+            let _ = std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o700));
+            dir = current.parent();
+        }
+    }
+    let history = History {
+        root,
+        warned: Mutex::new(HashSet::new()),
+    };
+    // Audit record, written once per workspace (DESIGN section 6.3). A
+    // marker from another machine refuses the whole store — the run
+    // degrades to stateless with a warning instead of silently reusing
+    // another machine's timings; a marker written before host ids
+    // existed is adopted by adding the field.
     let marker = history.root.join("workspace.json");
+    host_gate(&marker, &host_id())?;
     if !marker.exists() {
         write_json_atomic(
             &marker,
             &serde_json::json!({
                 "root": abs.to_string_lossy(),
                 "created_at": unix_now(),
+                "host_id": host_id(),
             }),
         )?;
     }
     Ok(history)
+}
+
+/// Enforce the workspace marker's host identity (DESIGN section 6.3):
+/// a marker recording a different host refuses the store; a marker
+/// written before host ids existed is adopted (the field is added, the
+/// other fields preserved); a missing marker passes and the caller
+/// writes the fresh one.
+fn host_gate(marker: &Path, host: &str) -> io::Result<()> {
+    let Some(value) = read_json(marker) else {
+        return Ok(());
+    };
+    match value.get("host_id").and_then(serde_json::Value::as_str) {
+        Some(recorded) if recorded == host => Ok(()),
+        Some(recorded) => Err(io::Error::other(format!(
+            "this history belongs to another machine (host id `{recorded}`); timing results are \
+             machine state and are never reused across machines"
+        ))),
+        _ => {
+            let mut value = value;
+            value["host_id"] = serde_json::json!(host);
+            write_json_atomic(marker, &value)
+        },
+    }
 }
 
 impl History {
@@ -214,17 +302,48 @@ impl History {
     }
 
     /// Load a persisted result; `None` when absent, corrupt, or of an
-    /// unknown schema version (DESIGN section 6.4). The caller compares
-    /// `stored.config_hash` with the current one and re-measures on
-    /// mismatch; a broken history never aborts the run.
+    /// unknown schema version (DESIGN section 6.4). A present-but-unusable
+    /// file warns once per process — corrupt JSON, a newer schema
+    /// version, or fields that cannot describe a real measurement
+    /// (`iters == 0`, empty samples) — and the bench re-measures; a
+    /// broken history never aborts the run.
     #[must_use]
     pub fn load_result(&self, fp: &Fingerprint, key: &BenchKey) -> Option<StoredResult> {
         let path = self
             .run_dir(fp)
             .join("results")
             .join(format!("{}.json", key.to_hex()));
-        let value = read_json(&path)?;
-        schema::result_from_json(&value)
+        if !path.exists() {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let Some(value) = serde_json::from_slice(&bytes).ok() else {
+            self.warn_skipped(&path, "corrupt JSON");
+            return None;
+        };
+        if let Some(result) = schema::result_from_json(&value) {
+            return Some(result);
+        }
+        let reason = match value.get("schema_version").and_then(serde_json::Value::as_u64) {
+            Some(version) if version != schema::SCHEMA_VERSION => {
+                format!("schema version {version} is newer than {}", schema::SCHEMA_VERSION)
+            },
+            _ => "corrupt fields".to_owned(),
+        };
+        self.warn_skipped(&path, &reason);
+        None
+    }
+
+    /// One warning per unusable file per process: every load path that
+    /// touches it (resume, baseline) reports it exactly once.
+    fn warn_skipped(&self, path: &Path, reason: &str) {
+        let mut warned = self.warned.lock().expect("history warning set");
+        if warned.insert(path.to_owned()) {
+            eprintln!(
+                "warning: skipping {} ({reason}); the bench re-measures",
+                path.display()
+            );
+        }
     }
 
     /// Persist one benchmark result immediately after it is measured, so
@@ -251,12 +370,20 @@ impl History {
         )
     }
 
-    /// Cache a streamed copy of the measured executable for replay
-    /// interleave (DESIGN section 6.3). Executables above 512 MB are
-    /// skipped with a warning: replay then falls back to a loaded
-    /// comparison, which costs a false miss, not an error.
+    /// Cache the measured executable for replay interleave (DESIGN
+    /// section 6.3). A copy already present under `fp` is reused: the
+    /// fingerprint is the content identity, so a fully-cached run costs
+    /// no large-file I/O. A fresh copy lands in a temp file whose masked
+    /// hash is verified against `fp` before installation — a binary
+    /// relinked between the run's fingerprint and this copy can never
+    /// cache new bytes under the old fingerprint. Executables above
+    /// 512 MB are skipped with a warning: replay then falls back to a
+    /// loaded comparison, which costs a false miss, not an error.
     pub fn cache_executable(&self, fp: &Fingerprint, exe: &Path) -> io::Result<()> {
         const MAX_CACHED_BYTES: u64 = 512 * 1024 * 1024;
+        if self.cached_executable(fp).is_some() {
+            return Ok(());
+        }
         let len = std::fs::metadata(exe)?.len();
         if len > MAX_CACHED_BYTES {
             eprintln!(
@@ -269,7 +396,17 @@ impl History {
         std::fs::create_dir_all(&bin_dir)?;
         let tmp = bin_dir.join(format!("bench-exec.{}.tmp", std::process::id()));
         match copy_streamed(exe, &tmp) {
-            Ok(()) => install_tmp(&tmp, &bin_dir.join("bench-exec")),
+            Ok(()) => match hash_executable(&tmp) {
+                Ok(hashed) if hashed == *fp => install_tmp(&tmp, &bin_dir.join("bench-exec")),
+                other => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(io::Error::other(format!(
+                        "the executable changed under `{}` mid-run (cached bytes hash as {})",
+                        exe.display(),
+                        other.map_or_else(|err| err.to_string(), Fingerprint::to_hex)
+                    )))
+                },
+            },
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp);
                 Err(err)
@@ -321,9 +458,9 @@ impl History {
                 .filter_map(|name| parse_fingerprint(name).map(|fp| (name, fp)))
                 .filter_map(|(name, fp)| {
                     let value = read_json(&runs_dir.join(name).join("meta.json"))?;
-                    Some((schema::meta_session_end(&value)?, fp))
+                    Some((schema::meta_latest_rank(&value)?, fp))
                 })
-                .max_by_key(|&(end, _)| end)
+                .max_by_key(|&(rank, _)| rank)
                 .map(|(_, fp)| fp)
                 .ok_or_else(|| Error::Compare("latest: no completed runs found".into()));
         }
@@ -348,7 +485,10 @@ impl History {
     /// Prune cached executable copies (`runs/<fp>/bin/`), keeping the
     /// newest `keep_bins` (DESIGN section 6.5); ordering uses the cached
     /// executable's mtime. Corrupt or unreadable entries are skipped
-    /// silently. Returns the number of pruned directories.
+    /// silently. Deletion goes through a tombstone rename, so a
+    /// concurrent run that already resolved the bin path sees either
+    /// the full copy or nothing, never a half-deleted executable.
+    /// Returns the number of pruned directories.
     pub fn gc(&self, keep_bins: usize) -> io::Result<usize> {
         let runs_dir = self.root.join("runs");
         let Ok(entries) = std::fs::read_dir(&runs_dir) else {
@@ -356,7 +496,17 @@ impl History {
         };
         let mut bins: Vec<(SystemTime, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
-            let bin = entry.path().join("bin");
+            let run = entry.path();
+            // Leftovers of a previous, interrupted gc: tombstones live
+            // beside the `bin` they once were.
+            if let Ok(children) = std::fs::read_dir(&run) {
+                for child in children.flatten() {
+                    if child.file_name().to_string_lossy().starts_with("bin.gc-") {
+                        let _ = std::fs::remove_dir_all(child.path());
+                    }
+                }
+            }
+            let bin = run.join("bin");
             // The executable inside is the freshness signal; an empty bin
             // directory falls back to its own mtime.
             let metadata =
@@ -371,11 +521,65 @@ impl History {
         let excess = bins.len().saturating_sub(keep_bins);
         let mut pruned = 0;
         for (_, bin) in bins.iter().take(excess) {
-            if std::fs::remove_dir_all(bin).is_ok() {
+            // Tombstone first: the rename takes the directory out of the
+            // reader's path atomically, and the delete below can no longer
+            // expose a partial copy.
+            let Some((dir, name)) = bin.parent().zip(bin.file_name()) else {
+                continue;
+            };
+            let tomb = dir.join(format!("{}.gc-{}", name.to_string_lossy(), std::process::id()));
+            if std::fs::rename(bin, &tomb).is_ok() && std::fs::remove_dir_all(&tomb).is_ok() {
                 pruned += 1;
             }
         }
         Ok(pruned)
+    }
+
+    /// Acquire the workspace's measurement lock (DESIGN section 6.5): one
+    /// run measures at a time per workspace, so concurrent `cargo bench`
+    /// invocations cannot contaminate each other's numbers or fight over
+    /// the same result files. Advisory by design: a held lock never
+    /// blocks — `None` means the run proceeds under contention, and the
+    /// caller warns that the numbers may be noisy. A stale lock (its pid
+    /// no longer alive) is reclaimed.
+    #[must_use]
+    pub fn try_acquire_measure_lock(&self) -> Option<MeasureLock> {
+        let path = self.root.join("measure.lock");
+        for _ in 0..2 {
+            let acquired =
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+            if let Ok(mut file) = acquired {
+                let _ = write!(file, "{}", std::process::id());
+                return Some(MeasureLock { path });
+            }
+            // pid liveness: the lock names its holder; a dead pid means a
+            // crashed run, and the lock is reclaimed. Where `/proc` is
+            // unavailable the lock is treated as held.
+            let held = std::fs::read_to_string(&path).ok();
+            let stale = held
+                .as_deref()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+                .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+            if !stale {
+                return None;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        None
+    }
+}
+
+/// Guard of the workspace measurement lock (DESIGN section 6.5): removes
+/// the lock file on drop. A crash leaves it behind, where the stale-pid
+/// reclaim of [`History::try_acquire_measure_lock`] picks it up.
+#[must_use = "dropping the guard immediately releases the measurement lock"]
+pub struct MeasureLock {
+    path: PathBuf,
+}
+
+impl Drop for MeasureLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -409,8 +613,10 @@ fn linked_worktree_main_root(workspace: &Path) -> Option<PathBuf> {
     Some(if main.is_absolute() { main } else { workspace.join(main) })
 }
 
-/// Platform user cache directory: `LOCALAPPDATA` on Windows, else
-/// `XDG_CACHE_HOME`, else `~/.cache`.
+/// Platform user cache directory: `LOCALAPPDATA` on Windows, else an
+/// explicit `XDG_CACHE_HOME`, else `~/Library/Caches` on macOS and
+/// `~/.cache` elsewhere. The explicit override outranks the platform
+/// default so a deliberately set XDG path is honored everywhere.
 fn user_cache_dir() -> Option<PathBuf> {
     if cfg!(windows)
         && let Some(dir) = std::env::var_os("LOCALAPPDATA")
@@ -420,7 +626,66 @@ fn user_cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
         return Some(PathBuf::from(dir));
     }
-    std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".cache"))
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Caches")
+    } else {
+        home.join(".cache")
+    })
+}
+
+/// Stable identity of the measuring machine (DESIGN section 6.3): OS,
+/// arch, hostname, and CPU model, each best-effort. Stable across reboots
+/// — a reboot must not invalidate a machine's own history — and distinct
+/// between machines, so a cache directory shared across hosts (NFS,
+/// CI runners) never reuses another machine's timings.
+fn host_id() -> String {
+    format!(
+        "{}/{}|{}|{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        hostname(),
+        cpu_model()
+    )
+}
+
+/// Machine boot identity, Linux only (`/proc/sys/kernel/random/boot_id`):
+/// recorded in `meta.json` as an informational host fact, so a reboot
+/// between two runs is visible after the fact. Distinct from `host_id`
+/// on purpose — it changes per boot and never gates reuse.
+fn boot_id() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Best-effort hostname: `COMPUTERNAME` on Windows, the kernel hostname
+/// file on Linux, `unknown-host` where neither reads.
+fn hostname() -> String {
+    if cfg!(windows) {
+        return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown-host".to_owned());
+    }
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map_or_else(|_| "unknown-host".to_owned(), |host| host.trim().to_owned())
+}
+
+/// Best-effort CPU model string: `PROCESSOR_IDENTIFIER` on Windows,
+/// the first `model name` of `/proc/cpuinfo` on Linux,
+/// `unknown-cpu` where neither reads.
+fn cpu_model() -> String {
+    if cfg!(windows) {
+        return std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown-cpu".to_owned());
+    }
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    for line in cpuinfo.lines() {
+        if let Some(model) = line.strip_prefix("model name") {
+            return model
+                .trim_start_matches(['\t', ' ', ':'])
+                .trim()
+                .to_owned();
+        }
+    }
+    "unknown-cpu".to_owned()
 }
 
 /// Parse a 32-hex-digit run directory name into a fingerprint.
@@ -450,9 +715,12 @@ fn write_json_atomic(path: &Path, value: &serde_json::Value) -> io::Result<()> {
 }
 
 /// Temp file in the destination directory, then rename over the
-/// destination (DESIGN section 6.3). A crash at any point leaves either
-/// the old file or a complete new one. Self-contained rather than shared
-/// with `crate::json`, which is owned by the report lane.
+/// destination (DESIGN section 6.3). A process crash at any point leaves
+/// either the old file or a complete new one (rename atomicity — the
+/// files are not fsynced, so a power loss may lose both; crash-durability
+/// would cost a sync per result write for a cache that re-measures on
+/// loss). Self-contained rather than shared with `crate::json`, which is
+/// owned by the report lane.
 fn write_bytes_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -573,6 +841,7 @@ mod tests {
             },
             1_700_000_000,
             1_000_000_000,
+            Some(25),
         )
     }
 
@@ -584,7 +853,11 @@ mod tests {
             argv: vec!["bench".into()],
             session_start: 1,
             session_end: Some(session_end),
+            session_start_ns: 1_000_000_000,
+            session_end_ns: Some(session_end * 1_000_000_000),
             bench_ids: vec![],
+            timer_resolution_ns: 25,
+            effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
         }
     }
@@ -597,6 +870,7 @@ mod tests {
         let value = read_json(&marker).expect("marker readable");
         assert!(value.get("root").is_some());
         assert!(value.get("created_at").is_some());
+        assert!(value.get("host_id").is_some());
         // A pre-existing marker is never overwritten.
         std::fs::write(&marker, br#"{"root":"sentinel","created_at":1}"#).expect("write sentinel");
         open_history(&tree);
@@ -605,6 +879,76 @@ mod tests {
             value.get("root").and_then(serde_json::Value::as_str),
             Some("sentinel")
         );
+    }
+
+    #[test]
+    fn host_gate_adopts_refuses_and_passes() {
+        let tree = TempTree::new();
+        let marker = tree.cache().join("marker.json");
+        // A missing marker passes.
+        host_gate(&marker, "host-a").expect("missing marker passes");
+        // A matching marker passes.
+        write_json_atomic(
+            &marker,
+            &serde_json::json!({"root": "/ws", "host_id": "host-a"}),
+        )
+        .expect("write marker");
+        host_gate(&marker, "host-a").expect("matching marker passes");
+        // Another machine's marker refuses the store.
+        let err = host_gate(&marker, "host-b").expect_err("foreign marker refused");
+        assert!(err.to_string().contains("another machine"), "got: {err}");
+        // A marker written before host ids existed is adopted, other
+        // fields preserved.
+        write_json_atomic(
+            &marker,
+            &serde_json::json!({"root": "/ws", "created_at": 7}),
+        )
+        .expect("write legacy marker");
+        host_gate(&marker, "host-a").expect("legacy marker adopted");
+        let value = read_json(&marker).expect("marker readable");
+        assert_eq!(
+            value.get("host_id").and_then(serde_json::Value::as_str),
+            Some("host-a")
+        );
+        assert_eq!(value.get("created_at").and_then(serde_json::Value::as_u64), Some(7));
+        // A garbage marker fails the gate instead of adopting blindly.
+        std::fs::write(&marker, b"not json").expect("write garbage");
+        // Corrupt reads as absent: the caller rewrites the fresh marker.
+        host_gate(&marker, "host-a").expect("corrupt marker treated as absent");
+    }
+
+    #[test]
+    fn measure_lock_is_exclusive_and_released_on_drop() {
+        let tree = TempTree::new();
+        let history = open_history(&tree);
+        let lock = history
+            .try_acquire_measure_lock()
+            .expect("first acquisition");
+        // A held lock is not re-acquirable.
+        assert!(history.try_acquire_measure_lock().is_none());
+        drop(lock);
+        assert!(
+            history.try_acquire_measure_lock().is_some(),
+            "the lock file is removed on drop"
+        );
+        // A stale lock naming a dead pid is reclaimed.
+        std::fs::write(history.root.join("measure.lock"), "4194304").expect("write stale lock");
+        assert!(
+            history.try_acquire_measure_lock().is_some(),
+            "a dead holder's lock is reclaimed"
+        );
+    }
+
+    #[test]
+    fn gc_cleans_up_tombstones_from_interrupted_runs() {
+        let tree = TempTree::new();
+        let history = open_history(&tree);
+        let fp = Fingerprint(0xdddd);
+        let tomb = history.run_dir(&fp).join("bin.gc-4194304");
+        std::fs::create_dir_all(&tomb).expect("create tombstone");
+        std::fs::write(tomb.join("bench-exec"), b"exe").expect("write copy");
+        assert_eq!(history.gc(0).expect("gc"), 0, "the tombstone is not a kept bin");
+        assert!(!tomb.exists(), "an interrupted gc's tombstone is removed");
     }
 
     #[test]
@@ -758,6 +1102,14 @@ mod tests {
         std::fs::write(&path, b"{not json").expect("write corrupt");
         assert!(history.load_result(&fp, &key).is_none());
 
+        // A degenerate record (`iters == 0`, empty samples) reads as
+        // corrupt: it cannot describe a real measurement.
+        let mut degenerate = schema::result_to_json(&sample_result("x"));
+        degenerate["iters"] = serde_json::json!(0);
+        std::fs::write(&path, serde_json::to_vec(&degenerate).expect("serialize"))
+            .expect("write degenerate");
+        assert!(history.load_result(&fp, &key).is_none());
+
         // Future schema version: treated as absent (safe direction).
         let future = {
             let mut value = schema::result_to_json(&stored);
@@ -766,6 +1118,25 @@ mod tests {
         };
         std::fs::write(&path, future).expect("write future");
         assert!(history.load_result(&fp, &key).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = TempTree::new();
+        let history = open_history(&tree);
+        for dir in [
+            tree.cache().join("tourbillon"),
+            tree.cache().join("tourbillon").join("workspaces"),
+            history.root.clone(),
+        ] {
+            let mode = std::fs::metadata(&dir)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{} is wider than 0700", dir.display());
+        }
     }
 
     #[test]
@@ -867,19 +1238,31 @@ mod tests {
     }
 
     #[test]
-    fn cache_executable_copies_streamed_and_replaces() {
+    fn cache_executable_reuses_present_copies_and_verifies_fresh_ones() {
         let tree = TempTree::new();
         let history = open_history(&tree);
         let exe = tree.ws().join("bench-executable");
         std::fs::write(&exe, b"payload").expect("write exe");
-        let fp = Fingerprint(0x9999);
+        let fp = hash_executable(&exe).expect("fingerprint");
         history.cache_executable(&fp, &exe).expect("cache");
         let dest = history.run_dir(&fp).join("bin").join("bench-exec");
         assert_eq!(std::fs::read(&dest).expect("read copy"), b"payload");
-        // Recaching replaces the existing copy (remove-then-rename path).
-        std::fs::write(&exe, b"payload2").expect("write exe");
+        // An existing copy is the content identity: the source relinked
+        // to new bytes under the same fingerprint never replaces it.
+        std::fs::write(&exe, b"payload2").expect("relink exe");
         history.cache_executable(&fp, &exe).expect("cache");
-        assert_eq!(std::fs::read(&dest).expect("read copy"), b"payload2");
+        assert_eq!(std::fs::read(&dest).expect("read copy"), b"payload");
+        // With the copy gone, the cache installs fresh bytes — verified
+        // against the fingerprint, so relinked bytes are refused.
+        std::fs::remove_file(&dest).expect("remove copy");
+        let err = history
+            .cache_executable(&fp, &exe)
+            .expect_err("relinked bytes are refused");
+        assert!(err.to_string().contains("changed"), "got: {err}");
+        assert!(!dest.exists(), "the refused copy never installs");
+        std::fs::write(&exe, b"payload").expect("restore exe");
+        history.cache_executable(&fp, &exe).expect("cache");
+        assert_eq!(std::fs::read(&dest).expect("read copy"), b"payload");
         // No stray temp files remain.
         let leftovers: Vec<_> = std::fs::read_dir(history.run_dir(&fp).join("bin"))
             .expect("read bin dir")

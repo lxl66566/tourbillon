@@ -80,9 +80,10 @@ pub fn measure(
 /// Raw and Tukey-fenced per-iteration sample extremes of a raw sample
 /// set, `(min, max, fenced_lo, fenced_hi)` (DESIGN section 4.2). History
 /// backfill uses this to derive the estimate's extreme fields for
-/// records written before they existed; a zero `iqr_floor_ns` is
-/// acceptable there because the one-tick floor is measured machine
-/// state, not persisted, and only guards constant-sample degeneracy.
+/// records written before they existed, with the run's persisted timer
+/// resolution reproducing the fresh one-tick floor (`resolution / iters`);
+/// records written before the resolution was persisted backfill with a
+/// zero floor.
 pub fn sample_extremes(samples: &SampleSet, iqr_floor_ns: f64) -> (f64, f64, f64, f64) {
     let mut per_iter: Vec<f64> = samples
         .ns

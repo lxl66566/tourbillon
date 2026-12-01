@@ -13,9 +13,9 @@ Goals:
 - Simple API with escape hatches: attribute macro for the 95% case, programmatic registration for the rest.
 - Output: one human TUI table (most representative numbers first) and one machine-readable JSON per run.
 
-Non-goals (documented, not implemented):
+Non-goals:
 
-- Cross-machine comparison (meaningless; refused with a clear message).
+- Cross-machine comparison (meaningless): every history store records its machine's stable host id (OS, arch, hostname, CPU model) in `workspace.json`; a store opened on another machine is refused with a clear message and the run degrades to stateless. `meta.json` additionally records the Linux boot id as an informational host fact.
 - Charts of any kind.
 - Multi-threaded contention benchmarks (divan's `--threads`).
 - Allocation counting (global allocator hook) — deferred; the public estimate types leave room for an `alloc` field per sample.
@@ -103,7 +103,7 @@ The probe also warms instruction caches and the branch predictor for the measure
 - `too_fast` detection (4.2) becomes "all samples within one tick", exact on coarse clocks where sub-tick samples read as zero;
 - the default `--slice` gains a floor of `resolution × 1000` (nanobench's epoch sizing: clock quantization near 0.1% of a sample) — only when the user left the default; an explicit `--slice` is respected as parsed.
 
-The measured value is recorded as `timer_resolution_ns` in the run document's `config` object (7.2): machine state, not a knob — like every other host fact it stays out of `config_hash` (6.2), so re-measuring the same machine's clock never invalidates cached results. The comparison protocol carries it in the `probe` command (5.1), so worker probes clamp by the parent's measurement instead of a constant; a parent that omits the field leaves the worker at the fine-clock floor, and older cached workers ignore it.
+The measured value is recorded as `timer_resolution_ns` in the run document's `config` object (7.2) and in `meta.json` (6.3): machine state, not a knob — like every other host fact, the effective slice raised by the clock floor included, it stays out of `config_hash` (6.2), so re-measuring the same machine's clock never invalidates cached results. The comparison protocol carries it in the `probe` command (5.1), so worker probes clamp by the parent's measurement instead of a constant; a parent that omits the field leaves the worker at the fine-clock floor, and older cached workers ignore it.
 
 Every iteration's result passes through `std::hint::black_box` in the timing loop.
 
@@ -167,13 +167,13 @@ On cloning shared-input entries (`bench_with_setup_mut`, the `ab_pair_mut` arms)
 Two modes, by precedence:
 
 1. **Replay interleave** (primary): both sides execute in the same seconds. The current binary is the parent orchestrator; it spawns (a) a copy of itself and (b) the cached baseline executable, each as `__tourbillon_worker` with an RPC channel on stdin/stdout. Both children share the flow: probe → fixed `iters = min(cand_probe, base_probe).max(1)` (each side probes its own binary) → lock-step alternated sampling. Per pair: parent tells side A `sample`, waits for the time, tells side B, waits — order alternates A,B / B,A per pair to cancel order asymmetry (tango proposed, never implemented). Child returns per-sample wall ns; the parent never measures.
-2. **Loaded comparison** (fallback): when the baseline executable is not cached (gc'd, cross-workspace, or `--no-replay`), compare stored raw samples against the fresh run with a Welch t-interval, labeled `cross-session, low-confidence` in every report surface. No attempt to fake drift cancellation.
+2. **Loaded comparison** (fallback): when the baseline executable is not cached (gc'd, cross-workspace, or `--no-replay`), compare stored raw samples against the fresh run with a Welch t-interval, labeled `cross-session, low-confidence` in every report surface. No attempt to fake drift cancellation. The candidate side is always a fresh measurement — a bench that would otherwise pair two stored records re-measures, and a fallback reached with a resumed candidate skips the comparison with a warning instead. A degenerate (`too_fast`) baseline (zero mean) or candidate never enters this mode: any positive candidate mean would read as a regression against it.
 
 The comparison targets a previously measured fingerprint: `--compare <fp-prefix>` (or `--compare latest`). Benchmarks are paired by canonical id; ids present on only one side are listed as added/removed, not compared. The baseline side's plan index is resolved by canonical id against the baseline run's recorded plan (`meta.json` bench_ids, section 6.3), never borrowed from the candidate, so a plan change between builds re-pairs by id instead of mispairing by position.
 
 ### 5.1 Worker RPC
 
-Line-JSON over stdio (parent → child: `probe`, `run {index, iters, batches...}`, `ping`; child → parent: `probe_result`, `sample {ns}`, `done`). The parent stops issuing `run` when the stopping rule fires and sends `done`; a child crash or read timeout aborts the comparison with a diagnostic. The protocol version is exchanged at startup; mismatch → fallback path with a warning.
+Line-JSON over stdio (parent → child: `probe`, `run {index, iters, batches...}`, `ping`; child → parent: `probe_result`, `sample {ns}`, `done`). The parent stops issuing `run` when the stopping rule fires and sends `done`; a child crash or read timeout aborts that bench's comparison with a diagnostic — the row renders without a verdict and the rest of the run proceeds. The protocol version is exchanged at startup; a spawn failure or mismatch → fallback path with a warning.
 
 Channel isolation (protocol version 3) makes the RPC immune to bench body I/O in both directions. On the wire, every protocol line carries a per-spawn random token prefix passed through a `__TOURBILLON_RPC_TOKEN` environment variable; only matching lines are protocol, and any other output the worker writes is routed to the parent's stderr, never parsed — a `println!`/`dbg!` in a bench body, a dependency, or code that runs before the worker entry point cannot corrupt the channel. In the process, the worker entry point duplicates its real stdin/stdout for the protocol before any body code runs, points stdin at the null device and stdout at stderr (fd `dup2` on Unix, `SetStdHandle` on Windows, where std re-resolves the handles per read/write): a body that reads stdin sees EOF instead of stealing `probe`/`run` commands or deadlocking on the global stdin lock, and its prints reach the user on stderr. Solo runs apply the same stdout→stderr redirect around their whole measurement section, so stdout stays reserved for the report tables and the `--json -` document. The bench body I/O contract is therefore explicit: bodies may print and read stdin; the harness never reads what a body writes into stdout and never lets a body read the protocol.
 
@@ -237,7 +237,7 @@ Shape rationale: pairing two already-registered bench ids — a CLI `--ab` mode 
 
 - PE: zero COFF `TimeDateStamp`, every debug-directory entry `TimeDateStamp`, the CodeView `RSDS` GUID.
 - ELF: no expected volatile fields (`.note.gnu.build-id` is content-derived); mask nothing, verify at bring-up.
-- Mach-O: verify at bring-up; `LC_UUID` is the candidate to mask.
+- Mach-O: the 16-byte `LC_UUID` payload, in every architecture slice of a fat/universal image (thin-verified on real slices, fat traversal fixture-tested; relink-stability bring-up on macOS hardware is tracked in review triage).
 
 The masked fields are outside executed code, so masking can only produce false misses (re-measure), never false hits. Unknown object formats → fingerprint over the raw file bytes (conservative). Parse failures of known formats → fall back to raw hash and warn.
 
@@ -246,7 +246,7 @@ Hash choice rationale: false-hit prevention is structural (identical bytes ⇒ i
 ### 6.2 Keys
 
 - `fingerprint`: identity of the executable (section 6.1).
-- `config_hash`: xxh3-128 of all measurement-affecting knobs (slice, precision, confidence, max-time, noise threshold). Analysis-only knobs (color, verbosity, output paths) are excluded. Changing a measurement knob ⇒ re-measure; changing an analysis knob ⇒ recompute from stored raw samples.
+- `config_hash`: xxh3-128 of the measurement-affecting knobs the user requested (slice, precision, confidence, max-time, noise threshold). Analysis-only knobs (color, verbosity, output paths) are excluded, and so are all host facts: the measured `timer_resolution_ns` and the default slice a coarse clock raises are recorded in `meta.json` instead, so re-measuring the clock never invalidates cached results. Changing a requested measurement knob ⇒ re-measure; changing an analysis knob ⇒ recompute from stored raw samples.
 - `bench_key`: xxh3-128 hex of the canonical bench id (`group/subgroup/.../function/value`), used as a filename so user strings never touch the filesystem (criterion's sanitization bugs are structurally impossible).
 
 ### 6.3 Storage layout
@@ -264,9 +264,9 @@ Machine-local user cache (Windows `%LOCALAPPDATA%`, elsewhere `XDG_CACHE_HOME` o
 
 `meta.json` (versioned, `schema_version: 1`): fingerprint, harness version, a best-effort toolchain annotation (null when not observable; profile flags and a `Cargo.lock` hash stay candidates, not shipped), argv, session start/end, host info (`host` with `os`/`arch` from `std::env::consts`), list of benchmark ids of the binary's full plan, independent of any run filter (the selection is recoverable from argv), and the run-start environment warnings (3.1) when the census found any. All annotations are informational, never part of any key.
 
-`results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, raw extremes min/max, Tukey-fenced extremes ld15iqr/hd15iqr, CI lo/hi/level, trimmed count — the extreme fields are additive; records written before they existed backfill from the persisted raw samples), duration, wall start, and — for cloning shared-input entries — the clone share `clone_share` (4.4), and for Unix runs the kernel-time share `kernel_share` (4.5), both so cached rows render them without re-measuring. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
+`results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, raw extremes min/max, Tukey-fenced extremes ld15iqr/hd15iqr, CI lo/hi/level, trimmed count — the extreme fields are additive; records written before they existed backfill from the persisted raw samples with the run's persisted `timer_resolution_ns` reproducing the fresh one-tick IQR floor), duration, wall start, the measured timer resolution, and — for cloning shared-input entries — the clone share `clone_share` (4.4), and for Unix runs the kernel-time share `kernel_share` (4.5), both so cached rows render them without re-measuring. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
 
-Write discipline: temp file + rename (remove-then-rename on Windows). A corrupt entry is skipped with a warning; it never aborts the run (criterion's summary abort is the anti-pattern). The executable copy is written once after the first successful benchmark of a run.
+Write discipline: temp file + rename (remove-then-rename on Windows). A corrupt entry is skipped with a warning; it never aborts the run (criterion's summary abort is the anti-pattern). `meta.json` is written at run start with a null `session_end` (the session start orders `latest` while the run is open) and finalized after the A/B pairs. The executable copy is installed at run start, right after fingerprinting, and only when no copy exists yet: the fingerprint is the content identity, so identical bytes are never recopied, and a fresh copy is hash-verified against the fingerprint before installation — a binary relinked mid-run can never cache new bytes under the old fingerprint. Comparison candidate workers spawn from the verified copy, so a replay compares the bytes the fingerprint named.
 
 ### 6.4 Resume and skipping
 
@@ -274,7 +274,7 @@ Every measured benchmark is persisted immediately. At startup, for each planned 
 
 ### 6.5 Retention
 
-Results JSON: kept forever (KB-scale per benchmark). Executable copies: keep the newest N (default 8, set with the `--gc <n>` flag), pruned opportunistically at run end; `--gc` prunes cached executables only, never results. Subcommand ergonomics later.
+Results JSON: kept forever (KB-scale per benchmark). Executable copies: keep the newest N (default 8, set with the `--gc <n>` flag), pruned opportunistically at run end; `--gc` prunes cached executables only, never results. Deletion goes through a tombstone rename so a concurrent run never sees a half-deleted copy. One run measures at a time per workspace: a `measure.lock` (create-new lock file holding the pid, stale-pid reclaim on Linux) is held across the measurement section, and a run that finds it held proceeds with a contention warning — the lock is advisory, never a blocker. Subcommand ergonomics later.
 
 ### 6.6 Comparison semantics
 

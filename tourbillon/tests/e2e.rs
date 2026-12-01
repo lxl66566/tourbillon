@@ -617,7 +617,23 @@ fn run_tests() -> i32 {
             "loaded_comparison_when_baseline_bin_is_gone",
             loaded_comparison_when_baseline_bin_is_gone,
         ),
+        (
+            "corrupt_baseline_bin_degrades_to_a_warning",
+            corrupt_baseline_bin_degrades_to_a_warning,
+        ),
         ("gc_prunes_cached_bins", gc_prunes_cached_bins),
+        (
+            "fully_cached_run_skips_the_executable_copy",
+            fully_cached_run_skips_the_executable_copy,
+        ),
+        (
+            "compare_latest_on_a_cold_start_measures_solo",
+            compare_latest_on_a_cold_start_measures_solo,
+        ),
+        (
+            "empty_selection_warns_and_writes_no_history",
+            empty_selection_warns_and_writes_no_history,
+        ),
         (
             "removed_baseline_rows_list_ghost_benches",
             removed_baseline_rows_list_ghost_benches,
@@ -1013,7 +1029,40 @@ fn loaded_comparison_when_baseline_bin_is_gone() {
         let comparison = &result["comparison"];
         assert_eq!(comparison["mode"], "loaded_cross_session", "{result}");
         assert_eq!(comparison["confidence"], "low", "{result}");
+        // A loaded comparison pairs this run's fresh samples with the
+        // stored baseline; a resumed outcome would pair two stored
+        // records, so every bench re-measures.
+        assert_eq!(result["provenance"], "measured", "{result}");
     }
+}
+
+fn corrupt_baseline_bin_degrades_to_a_warning() {
+    let ws = TempWorkspace::new("corrupt-bin");
+    assert_success(&ws.run(&[]));
+    let bin = ws.run_dir().join("bin");
+    // A cached baseline whose bytes no longer execute: spawn or first
+    // hello fails, and the run downgrades every comparison instead of
+    // discarding the whole table (exit 2 was the old behavior).
+    std::fs::write(bin.join("bench-exec"), b"not an executable")
+        .expect("corrupt the cached bin");
+    let out = ws.run(&["--compare", "latest", "--json", "-"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "worker failure must degrade the comparisons, not the run:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for result in &results_of(&json_stdout(&out)) {
+        assert!(
+            result.get("comparison").is_none(),
+            "a stored-vs-stored pairing never renders as a comparison:\n{result}"
+        );
+    }
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--rerun"),
+        "the degraded run names the recovery:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn gc_prunes_cached_bins() {
@@ -1023,6 +1072,81 @@ fn gc_prunes_cached_bins() {
     assert!(bin.join("bench-exec").is_file(), "executable was cached");
     assert_success(&ws.run(&["--gc", "0"]));
     assert!(!bin.exists(), "gc 0 removed the cached bin");
+}
+
+fn compare_latest_on_a_cold_start_measures_solo() {
+    let ws = TempWorkspace::new("cold-compare");
+    // No run has ever been recorded: `latest` names nothing, which is a
+    // normal cold start — the run measures solo with a warning instead of
+    // discarding the whole measurement.
+    let out = ws.run(&["--compare", "latest", "--json", "-"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a missing `latest` must not fail the run:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        results_of(&json_stdout(&out)).len(),
+        ALL_IDS.len(),
+        "every bench measured"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("measuring solo"),
+        "the cold start must be announced:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // An unmatched fingerprint prefix is a user error, not a cold start.
+    let out = ws.run(&["--compare", "ffffffff"]);
+    assert_eq!(out.status.code(), Some(2), "unmatched prefixes stay errors");
+}
+
+fn empty_selection_warns_and_writes_no_history() {
+    let ws = TempWorkspace::new("empty-selection");
+    assert_success(&ws.run(&[]));
+    let results_dir = ws.run_dir().join("results");
+    let before: Vec<std::ffi::OsString> = std::fs::read_dir(&results_dir)
+        .expect("results dir")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    let out = ws.run(&["matches-nothing"]);
+    assert_success(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nothing to measure"),
+        "an empty selection is announced:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Nothing was measured, so nothing changed: no new results, no meta
+    // rewrite, no cached-executable churn.
+    let after: Vec<std::ffi::OsString> = std::fs::read_dir(&results_dir)
+        .expect("results dir")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(before, after, "an empty selection persists nothing");
+}
+
+fn fully_cached_run_skips_the_executable_copy() {
+    let ws = TempWorkspace::new("cached-bin");
+    assert_success(&ws.run(&[]));
+    let bin = ws.run_dir().join("bin").join("bench-exec");
+    let before = std::fs::metadata(&bin)
+        .expect("cached bin")
+        .modified()
+        .expect("mtime");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_success(&ws.run(&[]));
+    // The fingerprint is the content identity: an identical copy is
+    // never rewritten, so a fully-cached run costs no large-file I/O.
+    let after = std::fs::metadata(&bin)
+        .expect("cached bin")
+        .modified()
+        .expect("mtime");
+    assert_eq!(
+        before, after,
+        "the cached executable must not be recopied for identical bytes"
+    );
 }
 
 fn regressed_verdict_exits_one() {
@@ -1198,23 +1322,27 @@ fn compare_rejects_plan_disagreement_in_worker_handshake() {
         let id = result["id"].as_str().expect("id");
         // Benches whose recorded position shifted resolve into the
         // wrong body: the handshake guard rejects the pairing and the
-        // comparison falls back to the labeled cross-session samples
-        // instead of fabricating a verdict. Unshifted benches keep
-        // replay interleave.
-        let expected = if id == "prog" || id == "setup_bench" {
-            "loaded_cross_session"
+        // comparison is skipped — the loaded fallback would pair this
+        // run's resumed (stored) samples with the stored baseline,
+        // fabricating a verdict from one measurement — so the row
+        // renders without a comparison and the recovery is named.
+        // Unshifted benches keep replay interleave.
+        if id == "prog" || id == "setup_bench" {
+            assert!(
+                result.get("comparison").is_none(),
+                "no fabricated comparison for a plan disagreement:\n{result}"
+            );
         } else {
-            "replay_interleave"
-        };
-        assert_eq!(
-            result["comparison"]["mode"].as_str().expect("mode"),
-            expected,
-            "{result}"
-        );
+            assert_eq!(
+                result["comparison"]["mode"].as_str().expect("mode"),
+                "replay_interleave",
+                "{result}"
+            );
+        }
     }
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("falling back to a cross-session comparison"),
-        "the fallback must be announced:\n{}",
+        String::from_utf8_lossy(&out.stderr).contains("--rerun"),
+        "the skipped comparison must name its recovery:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

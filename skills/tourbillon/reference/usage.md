@@ -36,7 +36,7 @@ cargo bench -- sort --skip insertion      # combine filter and skip
 cargo bench -- --list                    # print ids, exit
 ```
 
-Filtering is a single substring match on the canonical id (no patterns, no multiple filters; a second positional argument is a usage error). `--skip` excludes by substring. `--list` prints the tree of registered ids without measuring. A positional filter never fabricates `removed` rows in compare mode: baseline-only benches are resolved against the full plan, not the filtered one.
+Filtering is a single substring match on the canonical id (no patterns, no multiple filters; a second positional argument is a usage error). `--skip` excludes by substring. `--list` prints the tree of registered ids without measuring; it cannot be combined with `--json` (a run document describes a measurement). A selection that matches nothing warns `nothing to measure` and rewrites no history. A positional filter never fabricates `removed` rows in compare mode: baseline-only benches are resolved against the full plan, not the filtered one.
 
 ## History: keys, resume, retention
 
@@ -64,7 +64,7 @@ cargo bench -- --no-resume           # re-measure everything
 cargo bench -- --rerun sort           # re-measure matching ids, resume the rest
 ```
 
-Retention: result JSON is kept forever (KB-scale per bench); cached executables are pruned to the newest N after each run (`--gc <n>`, default 8). Harness upgrades invalidate history because the harness is inside the hashed binary — the measurer is part of the measurement. A corrupt or missing history degrades the run to stateless with a warning; it never fails the run.
+Results live in the platform user cache (`LOCALAPPDATA` on Windows, `XDG_CACHE_HOME` when set, else `~/Library/Caches` on macOS and `~/.cache` elsewhere), in directories the harness keeps at 0700; `meta.json` records argv with `--worker-env` values redacted. When no `[workspace]` ancestor exists the cwd scopes the cache and the run warns — launch from a stable directory or cached results drift to a new key. Retention: result JSON is kept forever (KB-scale per bench); cached executables are pruned to the newest N after each run (`--gc <n>`, default 8), tombstone-renamed before deletion so a concurrent run never reads a half-deleted copy. One run measures at a time per workspace (`measure.lock`); a contending run warns that its numbers are noisy instead of blocking. The cache is machine-local by identity, not just by location: `workspace.json` records the machine's host id, and a cache directory shared across machines (NFS, CI runners) is refused instead of silently reusing another machine's timings — the run degrades to stateless with a warning, and an explicit `--compare` exits with the refusal. The executable copy installs at run start, verified byte-identical to the fingerprinted binary, and an identical existing copy is reused (a fully-cached run copies nothing). `meta.json` is written at run start with an open session and finalized after the A/B pairs, so an interrupted run is still discoverable by `--compare latest` and usable as a replay baseline. Harness upgrades invalidate history because the harness is inside the hashed binary — the measurer is part of the measurement. A corrupt or future-version result file warns once per file and re-measures; a corrupt or missing history degrades the run to stateless with a warning. Report writes (table or JSON) never overwrite the verdict exit code: a run that measured, decided, and persisted keeps its exit status even when the report could not be written.
 
 ## Comparison workflow
 
@@ -74,13 +74,13 @@ cargo bench -- --compare 9f3a1c        # A/B vs a fingerprint prefix
 cargo bench -- --compare latest --json - > after.json
 ```
 
-`latest` picks the run with the newest session end among runs that completed with a `meta.json`. A hex prefix must match exactly one run; ambiguity lists the candidates and exits 2, so copy enough characters to be unique.
+`latest` picks the run with the newest session end (nanosecond resolution) among runs that completed with a `meta.json`; a cold start with no recorded run is a normal state — the run measures solo with a warning. A hex prefix must match exactly one run; absence or ambiguity lists the candidates and exits 2, so copy enough characters to be unique.
 
 What happens per bench:
 
 1. Benches are paired by canonical id: the baseline worker's plan index is resolved from the baseline run's recorded plan, never borrowed from the candidate's, and both workers identify the served bench in the `hello` handshake. Inserting or removing benches between builds is therefore safe — shifted ids re-pair correctly, ids present only in the current run render as added rows, ids only in the baseline render as removed rows, and a recorded plan that disagrees with the cached baseline binary downgrades that bench to the loaded fallback with a warning instead of mispairing bodies.
 2. If the baseline's executable copy still exists in the cache, comparison runs as **replay interleave**: the current binary spawns two worker children over stdio pipes — a copy of itself and the cached baseline executable — and samples them in lock-step, alternating which side goes first per pair. Each side probes its own binary and both use the smaller iteration count. Per-pair differences feed a t-interval.
-3. Otherwise comparison falls back to **loaded mode**: stored raw samples vs a fresh run, Welch t-interval, labeled `cross-session, low-confidence` in the table and JSON. Cross-machine or cross-workspace fingerprints are listed, never compared.
+3. Otherwise comparison falls back to **loaded mode**: stored raw samples vs a fresh run, Welch t-interval, labeled `cross-session, low-confidence` in the table and JSON. Loaded benches re-measure instead of resuming, so the candidate side is always fresh; a `too_fast` baseline row is skipped (its zero mean cannot be compared); a worker that fails to spawn or handshake downgrades to this mode with a warning, and a worker failure during sampling costs only that row's comparison. Cross-machine or cross-workspace fingerprints are listed, never compared.
 
 Comparisons stop early when the CI is precise or clearly outside the ±noise band, so a 30% regression shows a verdict after a handful of pairs. Verdict semantics and the settling of a change verdict by confirmation draws (the machinery behind `--layout-copies` and `--confirm-draws`) are covered in [fine-control.md](fine-control.md); how verdicts render in table and JSON is covered in [output.md](output.md). The exit code (1 on any `regressed` verdict) makes `--compare` a drop-in CI gate.
 
@@ -110,7 +110,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--max-time <dur>`              | wall-time cap per bench (default 10s)                            |
 | `-h`, `--help`                  | print help                                                       |
 
-Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key; the rest never invalidate stored results. `--layout-copies` and `--confirm-draws` are analysis-only knobs: they settle verdicts without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
+Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies` and `--confirm-draws` are analysis-only knobs: they settle verdicts without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
 
 ## Recipes
 

@@ -264,6 +264,13 @@ where
             other => return Err(Error::Usage(format!("unexpected argument: {other:?}"))),
         }
     }
+    if cli.list && cli.json.is_some() {
+        return Err(Error::Usage(
+            "--list prints the registered ids and exits; it cannot write a JSON run \
+             document"
+                .to_owned(),
+        ));
+    }
     Ok(cli)
 }
 
@@ -410,7 +417,6 @@ mod tests {
             "sort",
             "--skip",
             "slow",
-            "--list",
             "--json",
             "-",
             "--color",
@@ -427,7 +433,7 @@ mod tests {
         .expect("flags parse");
         assert_eq!(cli.filter.as_deref(), Some("sort"));
         assert_eq!(cli.skip.as_deref(), Some("slow"));
-        assert!(cli.list && cli.quiet && cli.no_resume);
+        assert!(cli.quiet && cli.no_resume);
         assert_eq!(cli.json.as_deref(), Some("-"));
         assert_eq!(cli.color, ColorMode::Never);
         assert_eq!(cli.compare.as_deref(), Some("latest"));
@@ -493,6 +499,15 @@ mod tests {
         assert!(msg.contains("--confirm-draws must be at most 16"), "{msg}");
         let msg = usage_error(&["--confirm-draws", "x"]);
         assert!(msg.contains("non-negative integer"), "{msg}");
+    }
+
+    #[test]
+    fn list_and_json_are_mutually_exclusive() {
+        let msg = usage_error(&["--list", "--json", "-"]);
+        assert!(msg.contains("--list"), "{msg}");
+        assert!(msg.contains("JSON run document"), "{msg}");
+        let msg = usage_error(&["--list", "--json", "run.json"]);
+        assert!(msg.contains("cannot write a JSON run document"), "{msg}");
     }
 
     #[test]
