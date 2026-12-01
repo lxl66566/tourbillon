@@ -1210,6 +1210,7 @@ sort
             confirmation: None,
             layout_copies: None,
             copy_pcts: None,
+            copy_pairs: None,
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
@@ -1415,6 +1416,7 @@ sort
             confirmation: None,
             layout_copies: None,
             copy_pcts: None,
+            copy_pairs: None,
             pairs: 24,
             cand_samples: Vec::new(),
             base_samples: Vec::new(),
@@ -1425,9 +1427,10 @@ sort
     #[test]
     fn ab_table_notes_copy_disagreement() {
         // A duplicated pair whose per-copy effects exceed the magnitude
-        // tolerance appends the copy range to the delta cell and names
-        // the placement downgrade in the verdict; agreeing copies and
-        // unduplicated pairs stay clean.
+        // tolerance appends the copy range to the delta cell as a
+        // layout-sensitivity hint; agreeing copies and unduplicated
+        // pairs stay clean. The note is display-only: verdict settling
+        // is the CI rule in `settle_copies`.
         let mut downgraded = ab_table_rows(-40.0, Verdict::Inconclusive);
         downgraded.1.inconclusive_reason = Some(InconclusiveReason::Placement);
         downgraded.1.layout_copies = Some(4);

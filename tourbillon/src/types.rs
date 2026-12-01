@@ -256,6 +256,10 @@ pub struct AbOutcome {
     /// measured copy, in copy order (a copy with no collected pair has
     /// no entry); `None` when the pair ran unduplicated.
     pub copy_pcts: Option<Vec<f64>>,
+    /// Per-copy pair counts of a duplicated draw, one entry per measured
+    /// copy, in copy order, aligned with `copy_pcts`; `None` when the
+    /// pair ran unduplicated.
+    pub copy_pairs: Option<Vec<usize>>,
     /// Number of collected pairs.
     pub pairs: usize,
     /// Raw candidate-side wall time per pair, in ns, in pair order.

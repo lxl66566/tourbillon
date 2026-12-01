@@ -55,7 +55,7 @@ The table shrinks by priority: the `note` column drops first, then `samples` (an
 
 - `improved` / `regressed`: CI outside the noise band in that direction.
 - `unchanged`: CI inside the noise band.
-- `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation, or a duplicated pair's per-copy effects disagreed. The stop reason separates the three in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)` vs `inconclusive (placement)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed` | `placement`): a larger budget helps the cap, never a layout reason.
+- `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation, or a duplicated pair's per-copy effects disagreed beyond the tolerance with statistically confirmed intervals. The stop reason separates the three in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)` vs `inconclusive (placement)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed` | `placement`): a larger budget helps the cap, never a layout reason.
 
 The confirmation machinery behind `unconfirmed` and `placement` is covered in [fine-control.md](fine-control.md).
 
@@ -76,11 +76,11 @@ Machine output is one JSON document per run: `--json <path>` writes a file, `--j
           "cand_iters": 29, "base_iters": 4, "cand_mean_ns": 173389.2, "cand_ci": [170743.6, 176034.9],
           "diff_mean_ns": -989236.5, "pct": -85.09, "ci": [-995100.0, -983300.0],
           "confidence_level": 0.95, "verdict": "improved", "pairs": 4,
-          "layout_copies": 4, "copy_pcts": [-85.2, -85.0, -85.1, -85.3], "copy_pct_spread": 0.3,
+          "layout_copies": 4, "copy_pcts": [-85.2, -85.0, -85.1, -85.3], "copy_pairs": [2, 2, 2, 2], "copy_pct_spread": 0.3,
           "cand_samples": [5052296, 5049301, 4956062, 5055492], "base_samples": [4653155, 4668303, 4646302, 4634059]}]}
 ```
 
-`cand_iters`/`base_iters` show the independent per-arm iteration counts of asymmetric arms. Duplicated pairs carry `layout_copies`, `copy_pcts` (one percent effect per measured copy), and `copy_pct_spread`; the three fields are absent when the pair runs unduplicated, and the table appends the copy range to the delta cell when the spread exceeds the magnitude tolerance.
+`cand_iters`/`base_iters` show the independent per-arm iteration counts of asymmetric arms. Duplicated pairs carry `layout_copies`, `copy_pcts` (one percent effect per measured copy), `copy_pairs` (the pair count per measured copy, aligned with `copy_pcts`), and `copy_pct_spread`; the four fields are absent when the pair runs unduplicated, and the table appends the copy range to the delta cell when the spread exceeds the magnitude tolerance.
 
 Field names are stable per schema version, so scripts can key on them.
 

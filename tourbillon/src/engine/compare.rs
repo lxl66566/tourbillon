@@ -686,6 +686,14 @@ const BATCH_PAIRS: usize = 4;
 /// diffs.
 const TRIM_MIN_PAIRS: usize = 16;
 
+/// Minimum pairs per layout copy before an early change verdict may
+/// stop a duplicated pair loop (`copies >= 2`). A per-copy percent
+/// effect built from a single pair is pure jitter, so the loop samples
+/// on (one more batch at the default copy count) until every copy holds
+/// at least this many pairs. The precision stop, `Unchanged`, the cap,
+/// and unduplicated draws are not gated by this.
+const MIN_CHANGE_PAIRS_PER_COPY: usize = 2;
+
 /// Interleaved paired comparison over two live worker children (DESIGN
 /// sections 5.2-5.3, replay-interleave mode).
 ///
@@ -818,9 +826,11 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
 /// lengths), and pair `i` measures copy `i % copies` of both arms, so
 /// the draw sweeps the placement fixed at link time while the loop
 /// stays interleaved and drift-cancelled. The arms probe their first
-/// copy independently (the warm-up covers the copy scale); a change
-/// verdict additionally requires agreement across the measured copies.
-/// Label fields are left empty; the dispatch layer fills them.
+/// copy independently (the warm-up covers the copy scale); an early
+/// change verdict waits until every copy holds at least two pairs, and
+/// stands unless a copy's CI excludes the pooled diff behind a
+/// tolerance-level percent disagreement. Label fields are left empty;
+/// the dispatch layer fills them.
 #[must_use]
 pub fn compare_arms_copies(
     mut cand: Vec<BenchFn<'_>>,
@@ -870,9 +880,10 @@ pub fn compare_arms_copies(
 }
 
 /// Wrap one pair loop's statistics into an [`AbOutcome`], settling a
-/// change verdict against its per-copy effects (DESIGN section 5.3):
-/// a change verdict requires agreement across the copy dimension, and
-/// disagreement downgrades it to `Inconclusive` with the stop reason
+/// change verdict against its per-copy evidence (DESIGN section 5.3):
+/// a change verdict stands unless a measured copy's percents disagree
+/// beyond the confirmation tolerance and its CI excludes the pooled
+/// diff, which downgrades it to `Inconclusive` with the stop reason
 /// `Placement`.
 fn pair_outcome(
     stats: PairStats,
@@ -888,7 +899,7 @@ fn pair_outcome(
         .chain(&stats.base_ns)
         .fold(0u64, |acc, ns| acc.saturating_add(*ns));
     let (cand_mean, cand_ci) = cand_estimate(&stats.cand_ns, cand_iters, cfg.confidence);
-    let (verdict, placement) = settle_copies(stats.verdict, &stats.copy_pcts);
+    let (verdict, placement) = settle_copies(stats.verdict, &stats.copy_evidence, stats.diff_mean);
     let duplicated = copies >= 2;
     AbOutcome {
         id: String::new(),
@@ -906,7 +917,8 @@ fn pair_outcome(
         inconclusive_reason: stats.inconclusive_reason.or(placement),
         confirmation: None,
         layout_copies: duplicated.then_some(copies),
-        copy_pcts: duplicated.then(|| stats.copy_pcts.clone()),
+        copy_pcts: duplicated.then(|| stats.copy_evidence.iter().map(|c| c.pct).collect()),
+        copy_pairs: duplicated.then(|| stats.copy_evidence.iter().map(|c| c.pairs).collect()),
         pairs: stats.pairs,
         cand_samples: stats.cand_ns,
         base_samples: stats.base_ns,
@@ -992,11 +1004,24 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
     }
 }
 
+/// Per-copy evidence of a duplicated draw (DESIGN section 5.3): the
+/// copy's percent effect relative to its own baseline mean, its
+/// collected pair count, and the t-CI on its per-iteration diffs. The
+/// interval is `None` with fewer than two pairs or zero variance: a
+/// single sample or a degenerate interval carries no spread
+/// information, so it can never exclude the pooled effect.
+#[derive(Debug, Clone, Copy)]
+pub struct CopyEvidence {
+    pub pct: f64,
+    pub pairs: usize,
+    pub ci: Option<(f64, f64)>,
+}
+
 /// Collected result of a sequential pair loop: the shared statistics of
 /// both interleaved measurement paths, before the caller wraps them into
 /// a `ComparisonOutcome` (worker pairs) or an `AbOutcome` (in-process
 /// pairs). `cand_ns`/`base_ns` are the raw wall times per pair.
-/// `copy_pcts` carries one percent effect per measured layout copy of a
+/// `copy_evidence` carries one entry per measured layout copy of a
 /// duplicated draw (DESIGN section 5.3), in copy order; empty when the
 /// draw ran unduplicated.
 #[derive(Debug)]
@@ -1015,7 +1040,7 @@ pub(super) struct PairStats {
     pub pairs: usize,
     pub cand_ns: Vec<u64>,
     pub base_ns: Vec<u64>,
-    pub copy_pcts: Vec<f64>,
+    pub copy_evidence: Vec<CopyEvidence>,
 }
 
 /// Sequential pair loop over an injected source (DESIGN sections
@@ -1029,8 +1054,9 @@ pub(super) struct PairStats {
 ///
 /// 1. Precision reached (CI half-width under the target relative to the baseline mean) or early
 ///    verdict (CI entirely outside the noise band): stop with the verdict implied by the CI
-///    position. An ambiguous CI (overlapping a band edge) stops nothing; the loop samples on until
-///    the CI settles or the cap fires.
+///    position. On a duplicated draw an early change verdict additionally waits until every copy
+///    holds at least `MIN_CHANGE_PAIRS_PER_COPY` pairs. An ambiguous CI (overlapping a band edge)
+///    stops nothing; the loop samples on until the CI settles or the cap fires.
 /// 2. Hard cap on accumulated sample time: stop with `Inconclusive`, never silently pretending
 ///    confidence.
 ///
@@ -1052,8 +1078,9 @@ fn pair_loop(
     let mut cand_acc = stats::Welford::new();
     let mut base_acc = stats::Welford::new();
     // Per-copy accumulators of a duplicated draw (DESIGN section 5.3):
-    // one diff and baseline mean per copy feeds the copy-agreement
-    // check; copies with no collected pair report no percent.
+    // the diff and baseline means of each copy feed the per-copy evidence
+    // of the copy-agreement verdict rule; copies with no collected pair
+    // report no entry.
     let mut copy_diff = (0..copies)
         .map(|_| stats::Welford::new())
         .collect::<Vec<_>>();
@@ -1089,7 +1116,11 @@ fn pair_loop(
         }
         let (verdict, ci, abs_base) = assess(&d, &base_acc, cfg);
         match verdict {
-            Some(v @ (Verdict::Improved | Verdict::Regressed)) => break 'stop v,
+            Some(v @ (Verdict::Improved | Verdict::Regressed))
+                if d.len() / copies.max(1) >= MIN_CHANGE_PAIRS_PER_COPY =>
+            {
+                break 'stop v;
+            },
             Some(Verdict::Unchanged) if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base => {
                 break 'stop Verdict::Unchanged;
             },
@@ -1101,11 +1132,22 @@ fn pair_loop(
         }
     };
     let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, cfg.timer_resolution_ns as f64);
-    let copy_pcts = copy_diff
+    let copy_evidence = copy_diff
         .iter()
         .zip(&copy_base)
         .filter(|(diff, _)| diff.count() > 0)
-        .map(|(diff, base)| percent(diff.mean(), base.mean()))
+        .map(|(diff, base)| {
+            let variance = diff.variance();
+            CopyEvidence {
+                pct: percent(diff.mean(), base.mean()),
+                pairs: diff.count() as usize,
+                ci: if variance > 0.0 {
+                    stats::t_interval(diff.mean(), variance, diff.count(), cfg.confidence).ok()
+                } else {
+                    None
+                },
+            }
+        })
         .collect();
     Ok(PairStats {
         verdict,
@@ -1116,7 +1158,7 @@ fn pair_loop(
         pairs: d.len(),
         cand_ns: a_ns,
         base_ns: b_ns,
-        copy_pcts,
+        copy_evidence,
     })
 }
 
@@ -1191,11 +1233,13 @@ fn magnitudes_agree(a: f64, b: f64) -> bool {
     (a - b).abs() <= CONFIRM_MAGNITUDE_TOL * a.abs().max(b.abs())
 }
 
-/// Whether the per-copy percent effects of a duplicated draw agree
-/// (DESIGN section 5.3): same sign (zero agrees with any sign), and
-/// magnitudes within the confirmation tolerance of the largest — the
-/// same predicate the confirmation draw applies between two processes.
-/// An empty or single-entry list agrees.
+/// Whether the per-copy percent effects of a duplicated draw agree:
+/// same sign (zero agrees with any sign) and magnitudes within the
+/// confirmation tolerance of the largest. This is the table's
+/// layout-sensitivity hint (the `copies range` annotation), a
+/// descriptive heuristic; verdict settling is
+/// [`settle_copies`], which requires a copy's CI to exclude the pooled
+/// effect. An empty or single-entry list agrees.
 #[must_use]
 pub fn copies_agree(pcts: &[f64]) -> bool {
     let Some(&largest) = pcts.iter().max_by(|a, b| a.abs().total_cmp(&b.abs())) else {
@@ -1219,15 +1263,33 @@ pub fn copies_range(pcts: &[f64]) -> (f64, f64) {
 }
 
 /// Settle a duplicated draw's change verdict against its per-copy
-/// effects (DESIGN section 5.3): placement bias perturbs the per-copy
-/// percents the way a fresh process perturbs the whole draw, so a change
-/// verdict requires agreement across the copy dimension — disagreement
-/// downgrades it to `Inconclusive` with the stop reason `Placement`.
-/// `Unchanged` and `Inconclusive` verdicts stand, and an unduplicated
-/// draw (no copies measured) is untouched.
+/// evidence (DESIGN section 5.3): placement bias perturbs a copy's
+/// percents the way a fresh process perturbs the whole draw, so a
+/// change verdict requires the pooled effect to survive every measured
+/// copy. A copy contradicts it when the per-copy percents disagree in
+/// sign or magnitude (the confirmation tolerance, as rendered by
+/// [`copies_agree`]) and the copy's own CI statistically confirms the
+/// disagreement by fully excluding the pooled diff. Both halves are
+/// load-bearing: per-copy point estimates built from a handful of
+/// pairs jitter far beyond the tolerance, and downgrading on jitter
+/// alone turns real regressions into silent `inconclusive (placement)`
+/// rows, while a tight CI alone flags the small per-copy divergences
+/// that every duplicated draw carries. `Unchanged` and `Inconclusive`
+/// verdicts stand, and an unduplicated draw (no copy evidence) is
+/// untouched.
 #[must_use]
-pub fn settle_copies(verdict: Verdict, copy_pcts: &[f64]) -> (Verdict, Option<InconclusiveReason>) {
-    if matches!(verdict, Verdict::Improved | Verdict::Regressed) && !copies_agree(copy_pcts) {
+pub fn settle_copies(
+    verdict: Verdict,
+    copies: &[CopyEvidence],
+    pooled_diff: f64,
+) -> (Verdict, Option<InconclusiveReason>) {
+    let pcts: Vec<f64> = copies.iter().map(|copy| copy.pct).collect();
+    let contradicts = !copies_agree(&pcts)
+        && copies.iter().any(|copy| {
+            copy.ci
+                .is_some_and(|(lo, hi)| hi < pooled_diff || lo > pooled_diff)
+        });
+    if matches!(verdict, Verdict::Improved | Verdict::Regressed) && contradicts {
         (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
     } else {
         (verdict, None)
@@ -1763,9 +1825,11 @@ mod tests {
     }
 
     #[test]
-    fn pair_loop_groups_per_copy_pcts() {
+    fn pair_loop_groups_per_copy_evidence() {
         // Eight pairs over four copies: copies 0 and 1 read +10%, copies
-        // 2 and 3 read -10%, one pair per copy per sweep.
+        // 2 and 3 read -10%, one pair per copy per sweep. Constant
+        // per-copy diffs carry a zero variance, so their intervals
+        // degenerate and report `None`.
         let mut src = MockSource::cycling(
             vec![
                 (1100, 1000),
@@ -1781,16 +1845,75 @@ mod tests {
         );
         let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.pairs, 8);
-        assert_eq!(out.copy_pcts.len(), 4, "one entry per measured copy");
-        assert_close(out.copy_pcts[0], 10.0, 1e-12);
-        assert_close(out.copy_pcts[1], -10.0, 1e-12);
-        assert_close(out.copy_pcts[2], 10.0, 1e-12);
-        assert_close(out.copy_pcts[3], -10.0, 1e-12);
+        assert_eq!(out.copy_evidence.len(), 4, "one entry per measured copy");
+        assert_close(out.copy_evidence[0].pct, 10.0, 1e-12);
+        assert_close(out.copy_evidence[1].pct, -10.0, 1e-12);
+        assert_close(out.copy_evidence[2].pct, 10.0, 1e-12);
+        assert_close(out.copy_evidence[3].pct, -10.0, 1e-12);
+        assert_eq!(
+            out.copy_evidence
+                .iter()
+                .map(|c| c.pairs)
+                .collect::<Vec<_>>(),
+            vec![2, 2, 2, 2],
+            "two pairs per copy over two sweeps"
+        );
+        assert!(
+            out.copy_evidence.iter().all(|c| c.ci.is_none()),
+            "constant per-copy diffs carry no interval"
+        );
         // Unmeasured copies report no entry: five copies, one batch of
         // four pairs covers copies 0..4 only.
         let mut src = MockSource::cycling(vec![(1000, 1000); 4], 5);
         let out = pair_loop(&mut src, 1, 1, 5, &cfg(u64::MAX)).unwrap();
-        assert_eq!(out.copy_pcts.len(), 4, "copy 4 stays unmeasured");
+        assert_eq!(out.copy_evidence.len(), 4, "copy 4 stays unmeasured");
+    }
+
+    #[test]
+    fn duplicated_change_verdict_waits_for_two_pairs_per_copy() {
+        // A decisive change verdict after one batch leaves one pair per
+        // copy under the default copy count; per-copy percents from a
+        // single pair are pure jitter, so the loop samples a second
+        // batch before stopping. Unduplicated draws keep the one-batch
+        // stop.
+        let mut src = MockSource::cycling(vec![(800, 1000); 8], 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(
+            out.pairs, 8,
+            "the change verdict waits for two pairs per copy"
+        );
+        let mut src = MockSource::new(vec![(800, 1000); 8]);
+        let plain = pair_loop(&mut src, 1, 1, 1, &cfg(u64::MAX)).unwrap();
+        assert_eq!(plain.verdict, Verdict::Improved);
+        assert_eq!(
+            plain.pairs, 4,
+            "an unduplicated draw keeps the one-batch stop"
+        );
+    }
+
+    #[test]
+    fn cap_outranks_a_gated_change_verdict() {
+        // The same decisive diff with a cap the first batch already
+        // exceeds: the gated verdict cannot stop the loop, and the cap
+        // fires with one pair per copy.
+        let pairs = vec![(0, 1000), (4000, 1000), (0, 1000), (4000, 1000)];
+        let mut src = MockSource::cycling(pairs, 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(9_999)).unwrap();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Cap));
+        assert_eq!(out.pairs, 4);
+    }
+
+    #[test]
+    fn unchanged_and_precision_stops_ignore_the_copy_gate() {
+        // The gate belongs to change verdicts only: a precise
+        // `Unchanged` stops after one batch even with one pair per copy.
+        let pairs = vec![(1001, 1000), (999, 1000), (1002, 1000), (998, 1000)];
+        let mut src = MockSource::cycling(pairs, 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Unchanged);
+        assert_eq!(out.pairs, 4);
     }
 
     #[test]
@@ -1805,9 +1928,9 @@ mod tests {
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Cap));
         assert_eq!(out.pairs, 4, "the cap fires after one batch, copies or not");
-        assert_eq!(out.copy_pcts.len(), 4);
-        assert_close(out.copy_pcts[0], -100.0, 1e-12);
-        assert_close(out.copy_pcts[1], 100.0, 1e-12);
+        assert_eq!(out.copy_evidence.len(), 4);
+        assert_close(out.copy_evidence[0].pct, -100.0, 1e-12);
+        assert_close(out.copy_evidence[1].pct, 100.0, 1e-12);
     }
 
     #[test]
@@ -1839,37 +1962,117 @@ mod tests {
         assert_eq!(copies_range(&[10.0, -40.0, 12.0]), (-40.0, 12.0));
     }
 
+    /// One per-copy evidence entry, for `settle_copies` assertions.
+    fn copy(pct: f64, pairs: usize, ci: Option<(f64, f64)>) -> CopyEvidence {
+        CopyEvidence { pct, pairs, ci }
+    }
+
     #[test]
-    fn settle_copies_downgrades_disagreeing_change_verdicts() {
-        // Placement disagreement downgrades a change verdict and names
+    fn settle_copies_downgrades_change_verdicts_a_copy_ci_excludes() {
+        // A copy whose CI fully excludes the pooled diff contradicts
+        // the pooled effect: the change verdict downgrades and names
         // the reason.
+        let copies = &[
+            copy(10.0, 8, Some((9.0, 11.0))),
+            copy(-2.0, 8, Some((-2.5, -1.5))),
+        ];
         assert_eq!(
-            settle_copies(Verdict::Regressed, &[10.0, 40.0]),
+            settle_copies(Verdict::Regressed, copies, 1.0),
             (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
         );
+        // A copy whose CI still covers the pooled effect does not
+        // contradict it, however far its point estimate drifted: the
+        // sign and magnitude tolerance alone never downgrades.
+        let copies = &[
+            copy(-10.0, 8, Some((-50.0, 30.0))),
+            copy(12.0, 8, Some((10.0, 14.0))),
+        ];
         assert_eq!(
-            settle_copies(Verdict::Improved, &[-10.0, 10.0]),
-            (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
-        );
-        // Agreement keeps the change verdict, and non-change verdicts
-        // stand without a reason.
-        assert_eq!(
-            settle_copies(Verdict::Regressed, &[10.0, 12.0]),
+            settle_copies(Verdict::Regressed, copies, 11.0),
             (Verdict::Regressed, None)
         );
+        // And a tight CI alone does not either: a copy whose percent
+        // stays within the tolerance keeps the verdict even when its
+        // interval excludes the pooled effect.
+        let copies = &[
+            copy(12.0, 8, Some((11.9, 12.1))),
+            copy(10.0, 8, Some((9.9, 10.1))),
+        ];
         assert_eq!(
-            settle_copies(Verdict::Unchanged, &[10.0, -40.0]),
+            settle_copies(Verdict::Regressed, copies, 11.0),
+            (Verdict::Regressed, None)
+        );
+        // Copies without an interval (a single pair, or a zero variance)
+        // carry no spread information and never downgrade.
+        let copies = &[copy(10.0, 1, None), copy(-10.0, 2, None)];
+        assert_eq!(
+            settle_copies(Verdict::Regressed, copies, 1.0),
+            (Verdict::Regressed, None)
+        );
+        // Non-change verdicts stand without a reason, and an
+        // unduplicated draw carries no copy evidence and is untouched.
+        let copies = &[copy(-10.0, 8, Some((-11.0, -9.0)))];
+        assert_eq!(
+            settle_copies(Verdict::Unchanged, copies, 1.0),
             (Verdict::Unchanged, None)
         );
         assert_eq!(
-            settle_copies(Verdict::Inconclusive, &[10.0, 40.0]),
+            settle_copies(Verdict::Inconclusive, copies, 1.0),
             (Verdict::Inconclusive, None)
         );
-        // An unduplicated draw carries no copy evidence and is untouched.
         assert_eq!(
-            settle_copies(Verdict::Regressed, &[]),
+            settle_copies(Verdict::Regressed, &[], 1.0),
             (Verdict::Regressed, None)
         );
+    }
+
+    #[test]
+    fn duplicated_change_verdict_settles_on_a_copy_ci_excluding_the_pooled_diff() {
+        // Three copies read a -20% effect, the fourth reads +5%: when
+        // the fourth copy's two-pair interval is tight enough to
+        // exclude the pooled -137.5 ns, the sign flip is confirmed and
+        // the change verdict downgrades to `inconclusive (placement)`;
+        // when its pairs jitter wide enough for the interval to cover
+        // the pooled diff, the same sign flip stays unconfirmed noise
+        // and the verdict stands.
+        let decisive = vec![
+            (800, 1000),
+            (800, 1000),
+            (1045, 1000),
+            (800, 1000),
+            (800, 1000),
+            (800, 1000),
+            (1055, 1000),
+            (800, 1000),
+        ];
+        let mut src = MockSource::cycling(decisive, 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.pairs, 8, "two pairs per copy before the verdict stops");
+        assert_close(out.diff_mean, -137.5, 1e-12);
+        let (verdict, placement) = settle_copies(out.verdict, &out.copy_evidence, out.diff_mean);
+        assert_eq!(
+            (verdict, placement),
+            (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
+        );
+        // The same layout with copy 2 jittering to 0% and +10%: the mean
+        // still reads +5%, but the wide interval covers the pooled
+        // effect, so the sign flip stays noise and the verdict stands.
+        let noisy = vec![
+            (800, 1000),
+            (800, 1000),
+            (1000, 1000),
+            (800, 1000),
+            (800, 1000),
+            (800, 1000),
+            (1100, 1000),
+            (800, 1000),
+        ];
+        let mut src = MockSource::cycling(noisy, 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Improved);
+        let (verdict, placement) = settle_copies(out.verdict, &out.copy_evidence, out.diff_mean);
+        assert_eq!((verdict, placement), (Verdict::Improved, None));
     }
 
     #[test]
@@ -1924,7 +2127,9 @@ mod tests {
             slice_ns: 1_000_000,
             precision: 0.02,
             confidence: 0.95,
-            max_time_ns: 5_000_000,
+            // Eight pairs of two ~1 ms arms fit: the per-copy evidence
+            // gate doubles the pairs a change verdict needs.
+            max_time_ns: 30_000_000,
             noise_threshold: 0.25,
             timer_resolution_ns: 0,
         };
@@ -1954,6 +2159,12 @@ mod tests {
         let pcts = out.copy_pcts.expect("duplicated draw carries copy pcts");
         assert_eq!(pcts.len(), 4);
         assert!(pcts.iter().all(|&pct| pct < -50.0), "{pcts:?}");
+        assert_eq!(
+            out.copy_pairs
+                .expect("duplicated draw carries copy pair counts"),
+            vec![2, 2, 2, 2],
+            "the change verdict waits for two pairs per copy"
+        );
         // An unduplicated draw keeps today's shape: no copy fields.
         let mut cand = spin(60);
         let mut base = spin(150);

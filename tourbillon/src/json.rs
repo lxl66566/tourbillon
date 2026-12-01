@@ -34,12 +34,13 @@
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
 //!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, plus the
 //!   copy sweep of a duplicated pair (DESIGN 5.3): `layout_copies` (the copy count), `copy_pcts`
-//!   (one percent effect per measured copy), `copy_pct_spread` (largest minus smallest), all three
-//!   absent on unduplicated pairs. Also carries `pairs`, `throughput` (optional; same object as the
-//!   results' `throughput`, rate derived from the candidate arm), `kernel_share_pct` (optional;
-//!   percent of the pair's sampled wall time spent in kernel mode, DESIGN 4.5), `cand_samples`,
-//!   `base_samples` (raw per-pair wall times; pairs persist nowhere else, so the run document
-//!   carries the raw data).
+//!   (one percent effect per measured copy), `copy_pairs` (the pair count per measured copy,
+//!   aligned with `copy_pcts`), `copy_pct_spread` (largest minus smallest), all four absent on
+//!   unduplicated pairs. Also carries `pairs`, `throughput` (optional; same object as the results'
+//!   `throughput`, rate derived from the candidate arm), `kernel_share_pct` (optional; percent of
+//!   the pair's sampled wall time spent in kernel mode, DESIGN 4.5), `cand_samples`, `base_samples`
+//!   (raw per-pair wall times; pairs persist nowhere else, so the run document carries the raw
+//!   data).
 
 use std::{
     io::{self, Write},
@@ -380,12 +381,15 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         value["kernel_share_pct"] = json!(share * 100.0);
     }
     // Copy sweep of a duplicated pair (DESIGN 5.3): the count, one
-    // percent effect per measured copy, and their spread. Absent on
-    // unduplicated pairs, so their records keep the exact old shape.
+    // percent effect per measured copy, its pair count, and the
+    // percent spread. Absent on unduplicated pairs, so their records
+    // keep the exact old shape.
     if let Some(copies) = outcome.layout_copies {
         value["layout_copies"] = json!(copies);
         let pcts = outcome.copy_pcts.as_deref().unwrap_or(&[]);
         value["copy_pcts"] = json!(pcts);
+        let counts = outcome.copy_pairs.as_deref().unwrap_or(&[]);
+        value["copy_pairs"] = json!(counts);
         let (lo, hi) = crate::engine::copies_range(pcts);
         value["copy_pct_spread"] = json!(hi - lo);
     }
@@ -605,6 +609,7 @@ mod tests {
             confirmation: None,
             layout_copies: None,
             copy_pcts: None,
+            copy_pairs: None,
             pairs: 24,
             cand_samples: vec![49_000; 24],
             base_samples: vec![460_000; 24],
@@ -671,9 +676,9 @@ mod tests {
     #[test]
     fn ab_records_carry_the_copy_sweep_when_duplicated() {
         // A duplicated pair reports the copy count, one percent per
-        // measured copy, and their spread; an unduplicated pair keeps
-        // the exact old record shape.
-        let ab = |layout_copies, copy_pcts, verdict| AbOutcome {
+        // measured copy, the pair count per copy, and their spread; an
+        // unduplicated pair keeps the exact old record shape.
+        let ab = |layout_copies, copy_pcts, copy_pairs, verdict| AbOutcome {
             id: "pair".to_owned(),
             candidate: "pair/candidate".to_owned(),
             baseline: "pair/baseline".to_owned(),
@@ -694,6 +699,7 @@ mod tests {
             confirmation: None,
             layout_copies,
             copy_pcts,
+            copy_pairs,
             pairs: 4,
             cand_samples: vec![800; 4],
             base_samples: vec![400; 4],
@@ -717,6 +723,7 @@ mod tests {
             ab(
                 Some(4),
                 Some(vec![10.0, 12.0, -89.5, 8.0]),
+                Some(vec![2, 2, 2, 2]),
                 Verdict::Inconclusive,
             ),
         )];
@@ -727,15 +734,17 @@ mod tests {
             record["copy_pcts"],
             serde_json::json!([10.0, 12.0, -89.5, 8.0])
         );
+        assert_eq!(record["copy_pairs"], serde_json::json!([2, 2, 2, 2]));
         assert_eq!(record["copy_pct_spread"], 101.5);
         assert_eq!(record["inconclusive_reason"], "placement");
 
         // Unduplicated: none of the copy fields.
-        let rows = [(meta, ab(None, None, Verdict::Regressed))];
+        let rows = [(meta, ab(None, None, None, Verdict::Regressed))];
         let doc = run_document_with_ab(&info, &[], &rows);
         let record = &doc["ab"][0];
         assert!(record.get("layout_copies").is_none(), "{record}");
         assert!(record.get("copy_pcts").is_none(), "{record}");
+        assert!(record.get("copy_pairs").is_none(), "{record}");
         assert!(record.get("copy_pct_spread").is_none(), "{record}");
         assert!(record.get("inconclusive_reason").is_none(), "{record}");
     }
@@ -861,6 +870,7 @@ mod tests {
             confirmation: Some(Confirmation::Skipped),
             layout_copies: None,
             copy_pcts: None,
+            copy_pairs: None,
             pairs: 4,
             cand_samples: vec![800; 4],
             base_samples: vec![400; 4],
@@ -969,6 +979,7 @@ mod tests {
             confirmation: None,
             layout_copies: None,
             copy_pcts: None,
+            copy_pairs: None,
             pairs: 4,
             cand_samples: vec![800; 4],
             base_samples: vec![400; 4],
