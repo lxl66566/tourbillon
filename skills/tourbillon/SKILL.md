@@ -56,6 +56,7 @@ Run with `cargo bench --features bench`. An empty registry on a plain run means 
 - `#[tourbillon::bench(name = "...", args = [10, 100], types = [i32, u64])]` — one entry per arg value or type instantiation. `args` and `types` are mutually exclusive.
 - `#[tourbillon::bench_group(name = "...")]` on modules — group paths accumulate with nesting.
 - Escape hatches: `tourbillon::bench_fn(id, f)` programmatic registration; `tourbillon::bench_with_setup(id, setup, routine)` runs setup once outside the timing loop.
+- Cross-implementation A/B: `tourbillon::ab_pair(id, setup, candidate, baseline)` registers two implementations of one workload on one shared input. Every run interleaves them in-process (drift cancels like `--compare`), reports the candidate/baseline ratio with a verdict, and exits 1 when the candidate regresses. Arms also measure and cache as ordinary benches (`<id>/candidate`, `<id>/baseline`); the pair ratio is always freshly measured. Routines must be `Fn`.
 - Measured contract: everything in the bench body is timed (allocations and drops included). The harness wraps inputs/outputs in `black_box` at the boundary.
 
 ## Precision
@@ -64,7 +65,7 @@ Default stopping rule: CI half-width below 2% of the mean at 95% confidence. Sam
 
 - ±2% is for everyday development data. Do not treat it as publish-grade.
 - Pre-release and publish-grade benchmarking requires manually tightening precision: `cargo bench -- --precision 1` (or `0.5`), budgeting the quadratic time cost.
-- Detecting ≈1% changes is the compare flow's job, not solo's: `--compare latest` interleaves the cached baseline executable with the candidate, canceling machine drift, and reaches 1% in ~1 s per bench.
+- Detecting ≈1% changes is the compare flow's job, not solo's: `--compare latest` interleaves the cached baseline executable with the candidate, canceling machine drift, and reaches 1% in ~1 s per bench. The same property holds inside one binary for two different implementations via `ab_pair`.
 - `--noise-threshold` (default 1%) is the practical-significance band for verdicts, independent of sampling precision.
 
 ## History workflow (the point of the crate)

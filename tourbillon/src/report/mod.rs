@@ -15,7 +15,7 @@ use table::{Align, Cell, Column, Sep, Span, Squeeze, Style, Table, paint};
 use crate::{
     cli::ColorMode,
     error::Error,
-    types::{BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Note, Verdict},
+    types::{AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Note, Verdict},
 };
 
 /// Resolve whether ANSI color should be emitted for `mode`, given that the
@@ -99,17 +99,23 @@ fn verdict_label(verdict: Verdict) -> (&'static str, Option<Style>) {
     }
 }
 
-/// Percent-form CI bracket of the paired diff relative to the baseline
+/// Percent-form CI bracket of a paired diff relative to the baseline
 /// mean (`[±0.40%]`). The outcome carries the diff in ns and the percent
 /// effect, so the baseline mean is derived as `100 × diff / pct`; a zero
 /// percent effect leaves the baseline underivable and the bracket prints
 /// `n/a`.
 fn delta_percent_ci(comparison: &ComparisonOutcome) -> String {
-    let half = (comparison.ci.1 - comparison.ci.0) / 2.0;
+    delta_pct_ci(comparison.diff_mean, comparison.pct, comparison.ci)
+}
+
+/// [`delta_percent_ci`] over the raw fields, shared by comparison records
+/// and A/B pair records (same diff/pct/ci conventions, DESIGN 5.5).
+fn delta_pct_ci(diff_mean: f64, pct: f64, ci: (f64, f64)) -> String {
+    let half = (ci.1 - ci.0) / 2.0;
     if half == 0.0 {
         return "[\u{b1}0.00%]".to_owned();
     }
-    let base = (comparison.diff_mean * 100.0 / comparison.pct).abs();
+    let base = (diff_mean * 100.0 / pct).abs();
     if !base.is_finite() || base == 0.0 || !half.is_finite() {
         return "[\u{b1}n/a]".to_owned();
     }
@@ -430,6 +436,113 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
     (table, cross_session)
 }
 
+/// Render the A/B pair section (DESIGN section 5.5): one row per pair —
+/// the candidate arm's interleaved time/iter with its CI, the ratio
+/// against the baseline arm with a CI bracket, the verdict, and the pair
+/// count. Pairs are their own table below the solo or comparison table
+/// because they answer a different question (arm vs arm within one
+/// build) and never mix into the per-bench columns. `Auto` colors
+/// resolve against stdout.
+pub fn report_ab(
+    out: &mut dyn Write,
+    rows: &[(BenchMeta, AbOutcome)],
+    color: ColorMode,
+) -> io::Result<()> {
+    let width = terminal_width();
+    let color = resolve_color(color, io::stdout().is_terminal());
+    writeln!(out)?;
+    writeln!(
+        out,
+        "{}",
+        paint(
+            "A/B pairs — interleaved candidate vs baseline",
+            Some(Style::Bold),
+            color,
+        )
+    )?;
+    writeln!(out, "{}", ab_table(rows).render(width, color))
+}
+
+/// A/B pair table builder (private width/color seam for tests).
+fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
+    let conf = rows.first().map_or(0.95, |(_, outcome)| outcome.confidence);
+    let mut pct_w = 0usize;
+    let mut ci_w = 0usize;
+    for (_, outcome) in rows {
+        pct_w = pct_w.max(format::visible_width(&format::format_percent(outcome.pct)));
+        ci_w = ci_w.max(format::visible_width(&delta_pct_ci(
+            outcome.diff_mean,
+            outcome.pct,
+            outcome.ci,
+        )));
+    }
+    let mut table = Table::new(vec![
+        Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+        Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+        Column::new("Δ vs baseline", Align::Left, Sep::Rule, Squeeze::Keep),
+        Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
+        Column::new("pairs", Align::Right, Sep::Rule, Squeeze::Drop),
+    ]);
+    let sorted = sort_by_group(
+        rows.iter().collect(),
+        |r| r.0.group.as_slice(),
+        |r| r.0.id.as_str(),
+    );
+    let mut idx = 0;
+    while idx < sorted.len() {
+        let group = &sorted[idx].0.group;
+        let mut end = idx;
+        while end < sorted.len() && sorted[end].0.group == *group {
+            end += 1;
+        }
+        let prefix = if group.is_empty() {
+            None
+        } else {
+            let path = group.join("/");
+            table.group(&path);
+            Some(format!("{path}/"))
+        };
+        let count = end - idx;
+        for (i, (meta, outcome)) in sorted[idx..end].iter().enumerate() {
+            let (verdict_text, verdict_style) = verdict_label(outcome.verdict);
+            let delta_cell = Cell::spans(
+                vec![
+                    Span::opt(
+                        format!("{:>pct_w$}", format::format_percent(outcome.pct)),
+                        verdict_style,
+                    ),
+                    Span::styled(
+                        format!(
+                            " {:<ci_w$}",
+                            delta_pct_ci(outcome.diff_mean, outcome.pct, outcome.ci)
+                        ),
+                        Style::Dim,
+                    ),
+                ],
+                Align::Left,
+            );
+            table.push(vec![
+                name_cell(&meta.id, prefix.as_deref(), i + 1 == count),
+                Cell::new(
+                    format::format_duration(format::ns_round(outcome.cand_mean)),
+                    Align::Right,
+                ),
+                Cell::styled(
+                    format::format_ci(outcome.cand_ci.0, outcome.cand_ci.1),
+                    Align::Left,
+                    Style::Dim,
+                ),
+                delta_cell,
+                label_cell(verdict_text, verdict_style),
+                Cell::new(outcome.pairs.to_string(), Align::Right),
+            ]);
+        }
+        idx = end;
+    }
+    table
+}
+
 /// Render the `--list` listing: a grouped tree, one line per benchmark.
 /// `Auto` colors resolve against stdout.
 pub fn report_list(out: &mut dyn Write, entries: &[BenchMeta], color: ColorMode) -> io::Result<()> {
@@ -709,6 +822,46 @@ sort
             .find(|line| line.contains("sort/gone"))
             .expect("removed row rendered");
         assert_eq!(gone.matches('—').count(), 3, "{gone}");
+    }
+
+    #[test]
+    fn ab_table_renders_ratio_and_verdict() {
+        let ab = |pct: f64, verdict: Verdict| AbOutcome {
+            id: String::new(),
+            candidate: String::new(),
+            baseline: String::new(),
+            cand_iters: 10,
+            base_iters: 8,
+            cand_mean: 410_000.0,
+            cand_ci: (405_000.0, 416_000.0),
+            diff_mean: pct,
+            pct,
+            ci: (pct - 0.4, pct + 0.4),
+            confidence: 0.95,
+            verdict,
+            pairs: 24,
+            cand_samples: Vec::new(),
+            base_samples: Vec::new(),
+        };
+        let rows = [
+            (
+                meta("sort/pdq_vs_insertion", &["sort"]),
+                ab(-89.5, Verdict::Improved),
+            ),
+            (
+                meta("hash/fnv_vs_fx", &["hash"]),
+                ab(1.23, Verdict::Regressed),
+            ),
+        ];
+        let out = ab_table(&rows).render(100, false);
+        let expected = "\
+benchmark           │ time/iter  95% CI     │ Δ vs baseline    │ verdict   │ pairs
+────────────────────┼───────────────────────┼──────────────────┼───────────┼──────
+hash
+└─ fnv_vs_fx        │    410 µs  [405..416] │  +1.23% [±0.40%] │ regressed │    24
+sort
+└─ pdq_vs_insertion │    410 µs  [405..416] │ -89.50% [±0.40%] │ improved  │    24";
+        assert_eq!(out, expected);
     }
 
     #[test]

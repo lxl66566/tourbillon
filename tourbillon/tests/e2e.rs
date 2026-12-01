@@ -53,7 +53,9 @@ fn generic<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
 }
 
 /// Every bench id a child run plans: the attribute entries above plus
-/// the programmatic ones registered in [`e2e_registry`].
+/// the programmatic ones registered in [`e2e_registry`]. A/B pairs add
+/// their two arm benches each; the pair ids themselves are not part of
+/// the worker-addressable plan.
 const ALL_IDS: &[&str] = &[
     "takes_n/4096",
     "grp/inner",
@@ -62,6 +64,10 @@ const ALL_IDS: &[&str] = &[
     "setup_bench",
     "env_bench",
     "lazy_bench",
+    "ab/asym/candidate",
+    "ab/asym/baseline",
+    "ab/env/candidate",
+    "ab/env/baseline",
 ];
 
 fn e2e_registry() -> tourbillon::RegistryBuilder {
@@ -104,6 +110,65 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             LazyLock::force(&INIT);
             black_box(0u64);
         }))
+        // Cross-implementation A/B pairs (DESIGN 5.5). Both pairs share
+        // one input build; both arms count the set bits of identical
+        // input bytes by genuinely different implementations: popcount
+        // vs a divide-by-two loop (~75x slower, so the arms probe to
+        // independent iteration counts).
+        .ab_pair(tourbillon::ab_pair(
+            "ab/asym",
+            || {
+                (0..4096u64)
+                    .map(|i| i.wrapping_mul(2_654_435_761))
+                    .collect::<Vec<u64>>()
+            },
+            |data: Vec<u64>| {
+                black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+            },
+            |data: Vec<u64>| {
+                // Same result via repeated halving: a real alternative
+                // implementation, not a synthetic delay.
+                let mut total = 0u32;
+                for &x in &data {
+                    let mut x = x;
+                    while x != 0 {
+                        total += (x & 1) as u32;
+                        x >>= 1;
+                    }
+                }
+                black_box(total);
+            },
+        ))
+        // Verdict-direction pair: identical work, but the candidate arm
+        // slows by TOURBILLON_E2E_SLOW_MS when the variable is set in
+        // this process. Default: unchanged; with the knob: regressed and
+        // the run exits 1. Pair arms run in the parent process, so
+        // --worker-env (candidate worker only) never disturbs it.
+        .ab_pair(tourbillon::ab_pair(
+            "ab/env",
+            || {
+                (0..4096u64)
+                    .map(|i| i.wrapping_mul(2_654_435_761))
+                    .collect::<Vec<u64>>()
+            },
+            |data: Vec<u64>| {
+                static SLOW_MS: LazyLock<u64> = LazyLock::new(|| {
+                    std::env::var("TOURBILLON_E2E_SLOW_MS")
+                        .ok()
+                        .and_then(|raw| raw.parse().ok())
+                        .unwrap_or(0)
+                });
+                black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+                if *SLOW_MS > 0 {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(*SLOW_MS);
+                    while std::time::Instant::now() < deadline {}
+                }
+            },
+            |data: Vec<u64>| {
+                black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+            },
+        ))
 }
 
 fn main() {
@@ -156,11 +221,20 @@ impl TempWorkspace {
     /// Run this binary in bench mode: the fast knobs plus `extra`. The
     /// cache and cwd are redirected into the workspace.
     fn run(&self, extra: &[&str]) -> Output {
+        self.run_env(extra, &[])
+    }
+
+    /// [`TempWorkspace::run`] with environment overrides on the child
+    /// process.
+    fn run_env(&self, extra: &[&str], env: &[(&str, &str)]) -> Output {
         let mut args = KNOBS.to_vec();
         args.extend_from_slice(extra);
-        Command::new(std::env::current_exe().expect("current exe"))
-            .args(&args)
-            .current_dir(&self.0)
+        let mut command = Command::new(std::env::current_exe().expect("current exe"));
+        command.args(&args).current_dir(&self.0);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
             .env("LOCALAPPDATA", self.0.join("cache"))
             .env("XDG_CACHE_HOME", self.0.join("cache"))
             // Piped stdout would fall back to the 80-column default; a
@@ -283,6 +357,16 @@ fn run_tests() -> i32 {
             "lazy_init_bench_reaches_steady_state",
             lazy_init_bench_reaches_steady_state,
         ),
+        (
+            "ab_pairs_measure_report_and_json",
+            ab_pairs_measure_report_and_json,
+        ),
+        ("ab_pair_regression_exits_one", ab_pair_regression_exits_one),
+        (
+            "ab_arms_resume_but_pairs_remeasure",
+            ab_arms_resume_but_pairs_remeasure,
+        ),
+        ("ab_pairs_list_and_filter", ab_pairs_list_and_filter),
     ];
     let mut failed = 0;
     for (name, test) in tests {
@@ -541,18 +625,31 @@ fn regressed_verdict_exits_one() {
         String::from_utf8_lossy(&out.stderr),
     );
     let doc = json_stdout(&out);
-    let mut regressed = 0;
+    let mut regressed = Vec::new();
     for result in &results_of(&doc) {
         let comparison = &result["comparison"];
         assert_eq!(comparison["mode"], "replay_interleave", "{result}");
-        if result["id"] == "env_bench" {
-            assert_eq!(comparison["verdict"], "regressed", "{result}");
-            regressed += 1;
+        if comparison["verdict"] == "regressed" {
+            regressed.push(result["id"].as_str().expect("id").to_owned());
         } else {
             assert_eq!(comparison["verdict"], "unchanged", "{result}");
         }
     }
-    assert_eq!(regressed, 1, "exactly the env-divergent bench regressed");
+    // Two benches read the knob: `env_bench` and the `ab/env` pair's
+    // candidate arm (an ordinary bench whose body slows under the
+    // candidate worker's env). The A/B pair itself stays unchanged: it
+    // runs in the parent, where the knob is not set.
+    regressed.sort();
+    assert_eq!(
+        regressed,
+        ["ab/env/candidate", "env_bench"],
+        "exactly the env-divergent benches regressed"
+    );
+    assert_eq!(
+        ab_record(&doc, "ab/env")["verdict"],
+        "unchanged",
+        "pairs run in the parent process"
+    );
 }
 
 fn lazy_init_bench_reaches_steady_state() {
@@ -655,5 +752,143 @@ fn compare_rejects_plan_disagreement_in_worker_handshake() {
         String::from_utf8_lossy(&out.stderr).contains("falling back to a cross-session comparison"),
         "the fallback must be announced:\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A/B pair records of a child run, keyed by pair id.
+fn ab_records(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
+    doc["ab"].as_array().expect("ab array").iter().collect()
+}
+
+fn ab_record<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    ab_records(doc)
+        .into_iter()
+        .find(|record| record["id"].as_str().expect("pair id") == id)
+        .unwrap_or_else(|| panic!("pair {id} missing from doc: {doc}"))
+}
+
+fn ab_pairs_measure_report_and_json() {
+    let ws = TempWorkspace::new("ab");
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let records = ab_records(&doc);
+    assert_eq!(records.len(), 2, "one record per pair: {doc}");
+    for record in &records {
+        assert!(record["pairs"].as_u64().expect("pairs") >= 4, "{record}");
+        // The record carries the pairing: pair id plus both arm ids.
+        let id = record["id"].as_str().expect("pair id");
+        let cand_arm = format!("{id}/candidate");
+        let base_arm = format!("{id}/baseline");
+        assert_eq!(record["candidate"].as_str(), Some(cand_arm.as_str()));
+        assert_eq!(record["baseline"].as_str(), Some(base_arm.as_str()));
+        // Raw per-pair samples match the pair count on both sides.
+        assert_eq!(
+            record["cand_samples"].as_array().expect("samples").len() as u64,
+            record["pairs"].as_u64().expect("pairs")
+        );
+        assert_eq!(
+            record["base_samples"].as_array().expect("samples").len() as u64,
+            record["pairs"].as_u64().expect("pairs")
+        );
+    }
+    // Asymmetric arms: the ~75x slower baseline probes to fewer
+    // iterations than the candidate, and the candidate wins.
+    let asym = ab_record(&doc, "ab/asym");
+    let (cand_iters, base_iters) = (
+        asym["cand_iters"].as_u64().expect("cand_iters"),
+        asym["base_iters"].as_u64().expect("base_iters"),
+    );
+    assert!(
+        cand_iters > base_iters,
+        "asymmetric arms must probe independently: {asym}"
+    );
+    assert_eq!(asym["verdict"], "improved");
+    assert!(asym["pct"].as_f64().expect("pct") < -50.0, "{asym}");
+    // Equal-work pair: unchanged inside the noise band.
+    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+    // The arms are ordinary benches: present in the results with solo
+    // measurements.
+    let ids: HashSet<&str> = results_of(&doc)
+        .iter()
+        .map(|result| result["id"].as_str().expect("id"))
+        .collect();
+    for id in ["ab/asym/candidate", "ab/asym/baseline", "ab/env/candidate"] {
+        assert!(ids.contains(id), "{id} missing from results");
+    }
+    // The human table renders the A/B section with ratio and verdict.
+    let out = ws.run(&["--color", "never"]);
+    let text = stdout(&out);
+    assert!(text.contains("A/B pairs"), "{text}");
+    assert!(text.contains("Δ vs baseline"), "{text}");
+    assert!(text.contains("improved"), "{text}");
+}
+
+fn ab_pair_regression_exits_one() {
+    let ws = TempWorkspace::new("ab-regressed");
+    // The knob slows only the `ab/env` pair's candidate arm (pairs run
+    // in the parent process), so the pair regresses while the rest of
+    // the run stays clean.
+    let out = ws.run_env(&["--json", "-"], &[("TOURBILLON_E2E_SLOW_MS", "5")]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a regressed A/B verdict must exit 1\n--stdout--\n{}\n--stderr--\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let doc = json_stdout(&out);
+    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "regressed");
+    // Both signs coexist in one run; the exit code is the union.
+    assert_eq!(ab_record(&doc, "ab/asym")["verdict"], "improved");
+}
+
+fn ab_arms_resume_but_pairs_remeasure() {
+    let ws = TempWorkspace::new("ab-resume");
+    assert_success(&ws.run(&[]));
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    // The arms are ordinary benches: the second run loads them as
+    // cached solo results...
+    for id in ["ab/asym/candidate", "ab/asym/baseline", "ab/env/candidate"] {
+        let result = results_of(&doc)
+            .into_iter()
+            .find(|result| result["id"].as_str().expect("id") == id)
+            .unwrap_or_else(|| panic!("{id} missing from doc: {doc}"));
+        assert_eq!(result["provenance"], "cached", "{result}");
+    }
+    // ...but every pair still re-measures: the interleaved ratio is a
+    // fresh pairing, never a difference of cached arm results.
+    for record in ab_records(&doc) {
+        assert!(record["pairs"].as_u64().expect("pairs") >= 4, "{record}");
+    }
+    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+}
+
+fn ab_pairs_list_and_filter() {
+    let ws = TempWorkspace::new("ab-list");
+    // --list shows the pair ids alongside their arm benches.
+    let out = ws.run(&["--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    for id in ["ab/asym", "ab/asym/candidate", "ab/env/baseline"] {
+        assert!(text.contains(id), "`{id}` missing from:\n{text}");
+    }
+    // A filter on the pair id selects the pair and its arms (substring
+    // match); the env pair stays out of the selection.
+    let out = ws.run(&["ab/asym", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(ab_records(&doc).len(), 1);
+    assert_eq!(ab_record(&doc, "ab/asym")["id"], "ab/asym");
+    let ids: HashSet<&str> = results_of(&doc)
+        .iter()
+        .map(|result| result["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        HashSet::from(["ab/asym/candidate", "ab/asym/baseline"]),
+        "{doc}"
     );
 }

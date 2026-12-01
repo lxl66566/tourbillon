@@ -4,7 +4,8 @@
 //! stanza in `Cargo.toml` points here). These benches cover the time
 //! scales the harness targets: nanoseconds (`popcount`), microseconds
 //! (`sum_u64s`), milliseconds (`sort/random_100k`), plus `args`,
-//! `types`, `bench_group`, and programmatic registration.
+//! `types`, `bench_group`, programmatic registration, and an A/B pair of
+//! two implementations of one workload.
 //!
 //! Bench bodies must be deterministic: comparison pairs this binary
 //! against cached baselines, and fair pairing assumes identical work
@@ -85,12 +86,31 @@ fn accumulate<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
 fn main() {
     // Programmatic registration: setup runs once outside the timing
     // loop, the body sums per execution.
-    let programmatic = tourbillon::RegistryBuilder::new().bench(tourbillon::bench_with_setup(
-        "setup_sum",
-        || (0..65_536u32).map(u64::from).collect::<Vec<u64>>(),
-        |data: Vec<u64>| {
-            black_box(data.iter().sum::<u64>());
-        },
-    ));
+    let programmatic = tourbillon::RegistryBuilder::new()
+        .bench(tourbillon::bench_with_setup(
+            "setup_sum",
+            || (0..65_536u32).map(u64::from).collect::<Vec<u64>>(),
+            |data: Vec<u64>| {
+                black_box(data.iter().sum::<u64>());
+            },
+        ))
+        // A/B pair of two implementations of the same workload: `sum`'s
+        // loop vs the iterator sum, on one shared input. The pair runs in
+        // every invocation of `cargo bench`; the arms also measure and
+        // cache as ordinary benches.
+        .ab_pair(tourbillon::ab_pair(
+            "sum_styles",
+            || (0..8192u64).map(|i| i * 2 / 3).collect::<Vec<u64>>(),
+            |data: Vec<u64>| {
+                let mut acc = 0u64;
+                for &x in &data {
+                    acc = acc.wrapping_add(x);
+                }
+                black_box(acc);
+            },
+            |data: Vec<u64>| {
+                black_box(data.iter().sum::<u64>());
+            },
+        ));
     tourbillon::main_with(programmatic);
 }

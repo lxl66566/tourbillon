@@ -47,7 +47,9 @@
 //! plus `cargo bench --features bench`. An empty registry prints that hint.
 //!
 //! For cases the attribute cannot express, register programmatically with
-//! [`bench_fn`] / [`bench_with_setup`] and start via [`main_with`].
+//! [`bench_fn`] / [`bench_with_setup`] and start via [`main_with`]. To
+//! A/B two different implementations of one workload — interleaved in
+//! the same process, on one shared input — register an [`ab_pair`].
 //!
 //! # Bench function contract
 //!
@@ -60,7 +62,10 @@
 //! fair pairing assumes identical work. For expensive setup outside the
 //! timing loop, use [`bench_with_setup`].
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[doc(hidden)]
 pub mod __private;
@@ -83,8 +88,8 @@ pub use crate::engine::WORKER_ARG;
 pub use crate::{
     error::Error,
     types::{
-        BenchFn, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Estimate, MeasureConfig,
-        Note, SampleSet, Verdict,
+        AbOutcome, BenchFn, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Estimate,
+        MeasureConfig, Note, SampleSet, Verdict,
     },
 };
 
@@ -92,6 +97,8 @@ pub use crate::{
 type Body = Box<dyn FnMut() + 'static>;
 /// Start thunk: runs entry-level setup once and returns the body runner.
 type StartBody = Box<dyn FnOnce() -> Body>;
+/// Start thunk of an A/B pair: builds both arm bodies (DESIGN section 5.5).
+type StartPair = Box<dyn FnOnce() -> (Body, Body)>;
 
 /// One programmatically registered benchmark, produced by [`bench_fn`] or
 /// [`bench_with_setup`] and consumed by [`main_with`].
@@ -148,6 +155,7 @@ where
 #[derive(Default)]
 pub struct RegistryBuilder {
     specs: Vec<BenchSpec>,
+    pairs: Vec<AbPairSpec>,
 }
 
 impl RegistryBuilder {
@@ -162,6 +170,131 @@ impl RegistryBuilder {
         self.specs.push(spec);
         self
     }
+
+    /// Register one A/B pair (DESIGN section 5.5). The pair expands into
+    /// the two solo arm benches (`<id>/candidate`, `<id>/baseline`) plus
+    /// the interleaved pair measurement reported under `id`.
+    #[must_use]
+    pub fn ab_pair(mut self, spec: AbPairSpec) -> Self {
+        self.pairs.push(spec);
+        self
+    }
+}
+
+/// Lazily built input shared by all entries of one A/B pair (DESIGN
+/// section 5.5): the first entry to start runs `setup` once, every entry
+/// then clones the same built value, so both arms provably consume
+/// identical input bytes even when `setup` is expensive.
+struct SharedInput<I> {
+    setup: Mutex<Option<Box<dyn FnOnce() -> I + 'static>>>,
+    value: OnceLock<I>,
+}
+
+impl<I> SharedInput<I> {
+    fn new(setup: impl FnOnce() -> I + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            setup: Mutex::new(Some(Box::new(setup))),
+            value: OnceLock::new(),
+        })
+    }
+}
+
+impl<I: Clone> SharedInput<I> {
+    /// A clone of the shared input, running `setup` on the first call.
+    /// The setup runs under its mutex, so a racing second caller either
+    /// finds the value built or waits for the builder; the harness itself
+    /// is single-threaded.
+    fn get(&self) -> I {
+        if let Some(value) = self.value.get() {
+            return value.clone();
+        }
+        let mut setup = self.setup.lock().expect("input setup mutex");
+        if let Some(value) = self.value.get() {
+            return value.clone();
+        }
+        let build = setup
+            .take()
+            .expect("setup present while the value is unset");
+        let value = std::hint::black_box(build());
+        let _ = self.value.set(value.clone());
+        value
+    }
+}
+
+/// One programmatically registered A/B pair, produced by [`ab_pair`] and
+/// consumed by [`RegistryBuilder::ab_pair`]. Carries the start thunks of
+/// both arms and of the interleaved pair measurement; identity fields are
+/// public so callers can set `group` like on [`BenchSpec`].
+pub struct AbPairSpec {
+    /// Canonical pair id; the arms report as `<id>/candidate` and
+    /// `<id>/baseline`.
+    pub id: String,
+    /// Group path of the pair and both arms.
+    pub group: Vec<String>,
+    candidate: StartBody,
+    baseline: StartBody,
+    pair: StartPair,
+}
+
+/// Start thunk of one arm: build (or join) the shared input once at entry
+/// start, outside the timing loop, then clone it per execution with both
+/// sides passing through `black_box` at the boundary, mirroring
+/// [`bench_with_setup`].
+fn arm_start<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(I) + 'static>) -> StartBody
+where
+    I: Clone + 'static,
+{
+    Box::new(move || {
+        input.get();
+        Box::new(move || f(std::hint::black_box(input.get()))) as Body
+    })
+}
+
+/// Register an A/B pair of two implementations of the same workload
+/// (DESIGN section 5.5). `setup` builds the shared input once, lazily,
+/// outside every timing loop; `candidate` and `baseline` each receive a
+/// `black_box`ed clone per execution, exactly like [`bench_with_setup`],
+/// so both arms consume identical input bytes.
+///
+/// The first routine is the candidate, the second the baseline: a
+/// `regressed` verdict means the candidate is slower, and swapping the
+/// two routines flips the sign and the verdict. The run measures both
+/// arms as ordinary solo benches (cached like any bench, ids
+/// `<id>/candidate` and `<id>/baseline`) and reports the interleaved
+/// ratio under `id`; the verdict is a fresh interleaved measurement in
+/// every run, never a difference of cached arm results.
+///
+/// The routines must be `Fn` (no captured mutable state): the same
+/// instance serves the solo arm entries and the interleaved pair. For
+/// stateful bodies, register two ordinary benches instead.
+pub fn ab_pair<I>(
+    id: &str,
+    setup: impl FnOnce() -> I + 'static,
+    candidate: impl Fn(I) + 'static,
+    baseline: impl Fn(I) + 'static,
+) -> AbPairSpec
+where
+    I: Clone + 'static,
+{
+    let input = SharedInput::new(setup);
+    let cand: Arc<dyn Fn(I) + 'static> = Arc::new(candidate);
+    let base: Arc<dyn Fn(I) + 'static> = Arc::new(baseline);
+    let pair = {
+        let (input, cand, base) = (Arc::clone(&input), Arc::clone(&cand), Arc::clone(&base));
+        Box::new(move || {
+            input.get();
+            let cand_body = arm_start(Arc::clone(&input), Arc::clone(&cand))();
+            let base_body = arm_start(Arc::clone(&input), Arc::clone(&base))();
+            (cand_body, base_body)
+        }) as StartPair
+    };
+    AbPairSpec {
+        id: id.to_owned(),
+        group: Vec::new(),
+        candidate: arm_start(Arc::clone(&input), cand),
+        baseline: arm_start(Arc::clone(&input), base),
+        pair,
+    }
 }
 
 /// Bench binary entry point: parse the CLI, walk the static registry,
@@ -171,9 +304,9 @@ pub fn main() {
 }
 
 /// [`main`] with programmatically registered benchmarks appended after the
-/// statically registered ones. The builder must produce the same benches on
-/// every run: worker subprocesses re-execute the same entry point and rely
-/// on identical plan indexes.
+/// statically registered ones. The builder must produce the same benches
+/// and pairs on every run: worker subprocesses re-execute the same entry
+/// point and rely on identical plan indexes.
 pub fn main_with(builder: RegistryBuilder) {
     std::process::exit(run(Some(builder)));
 }
@@ -183,6 +316,18 @@ pub fn main_with(builder: RegistryBuilder) {
 struct PlannedBench {
     meta: BenchMeta,
     start: StartBody,
+}
+
+/// One planned A/B pair (DESIGN section 5.5): the pair's own identity, the
+/// two arm identities (ordinary planned benches, measured and cached like
+/// any other), and the start thunk building both arm bodies for the
+/// interleaved measurement. The pair itself is not worker-addressable: it
+/// lives in the parent process only.
+struct PlannedAbPair {
+    meta: BenchMeta,
+    candidate: BenchMeta,
+    baseline: BenchMeta,
+    start: StartPair,
 }
 
 /// Dispatch the process: worker mode first (hidden argv marker), then the
@@ -206,7 +351,7 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
         return 0;
     }
 
-    let benches = plan_benches(builder);
+    let (benches, pairs) = plan(builder);
     if benches.is_empty() {
         println!(
             "no benches registered — if your benches are in src/, run with --features bench (see \
@@ -219,6 +364,12 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
             .iter()
             .filter(|bench| selected_by(&cli, &bench.meta.id))
             .map(|bench| bench.meta.clone())
+            .chain(
+                pairs
+                    .iter()
+                    .filter(|pair| selected_by(&cli, &pair.meta.id))
+                    .map(|pair| pair.meta.clone()),
+            )
             .collect();
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
@@ -228,18 +379,19 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
         }
         return 0;
     }
-    run_benches(&cli, benches)
+    run_benches(&cli, benches, pairs)
 }
 
 /// Worker mode: serve a single benchmark over the compare RPC (DESIGN
 /// section 5.1). `index` addresses the full, unfiltered plan, so parent and
-/// worker agree without sharing CLI state.
+/// worker agree without sharing CLI state. The plan holds benches only:
+/// A/B pairs are not worker-addressable, though their arm benches are.
 fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
     let Some(Ok(index)) = index.map(str::parse::<usize>) else {
         eprintln!("worker error: invalid plan index {index:?}");
         return 2;
     };
-    let Some(bench) = plan_benches(builder).into_iter().nth(index) else {
+    let Some(bench) = plan(builder).0.into_iter().nth(index) else {
         eprintln!("worker error: no benchmark at plan index {index}");
         return 2;
     };
@@ -262,16 +414,22 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
     }
 }
 
-/// All benchmarks in dispatch order: statically registered entries first,
-/// then programmatic ones. The order is deterministic for a given binary
-/// and builder, so parent and worker processes agree on plan indexes.
-fn plan_benches(builder: Option<RegistryBuilder>) -> Vec<PlannedBench> {
-    let mut plan: Vec<PlannedBench> = registry::entries()
+/// The full run plan (DESIGN section 3): all benchmarks in dispatch order —
+/// statically registered entries first, then programmatic ones, then the
+/// arm benches of the registered A/B pairs (candidate before baseline) —
+/// plus the A/B pairs themselves. The order is deterministic for a given
+/// binary and builder, so parent and worker processes agree on plan
+/// indexes. Pair ids are not part of the bench plan: the recorded plan is
+/// the worker-addressable surface, which pairs never are (DESIGN sections
+/// 5.5 and 6.3).
+fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPair>) {
+    let mut benches: Vec<PlannedBench> = registry::entries()
         .map(|entry| PlannedBench {
             meta: entry.meta(),
             start: Box::new(move || entry.runner()),
         })
         .collect();
+    let mut pairs: Vec<PlannedAbPair> = Vec::new();
     if let Some(builder) = builder {
         for spec in builder.specs {
             let index = __private::next_index();
@@ -281,20 +439,67 @@ fn plan_benches(builder: Option<RegistryBuilder>) -> Vec<PlannedBench> {
                 tags: _,
                 runner,
             } = spec;
-            plan.push(PlannedBench {
+            benches.push(PlannedBench {
                 meta: BenchMeta { id, group, index },
                 start: runner,
             });
         }
+        pairs = builder
+            .pairs
+            .into_iter()
+            .map(|spec| {
+                // Plan indexes must stay dense and match the bench plan's
+                // positions: workers are addressed by position, and a
+                // pair that is not part of the plan must never open a
+                // gap. Pair indexes are therefore allocated in a second
+                // pass, after every arm bench has its dense index; they
+                // serve only identity, never addressing.
+                let arm = |suffix: &str| BenchMeta {
+                    id: format!("{}/{}", spec.id, suffix),
+                    group: spec.group.clone(),
+                    index: __private::next_index(),
+                };
+                let candidate = arm("candidate");
+                let baseline = arm("baseline");
+                benches.push(PlannedBench {
+                    meta: candidate.clone(),
+                    start: spec.candidate,
+                });
+                benches.push(PlannedBench {
+                    meta: baseline.clone(),
+                    start: spec.baseline,
+                });
+                let AbPairSpec {
+                    id,
+                    group,
+                    candidate: _,
+                    baseline: _,
+                    pair,
+                } = spec;
+                PlannedAbPair {
+                    meta: BenchMeta {
+                        id,
+                        group,
+                        index: 0,
+                    },
+                    candidate,
+                    baseline,
+                    start: pair,
+                }
+            })
+            .collect();
+        for pair in &mut pairs {
+            pair.meta.index = __private::next_index();
+        }
     }
-    plan
+    (benches, pairs)
 }
 
 /// One run: filter, resume-or-measure each selected bench, persist each
 /// result as it completes, pair each one against its stored baseline
 /// when `--compare` is requested, then report the TUI table and/or the
 /// JSON run document.
-fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
+fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbPair>) -> i32 {
     // The plan, not the filtered selection, is the run's identity: it is
     // what `meta.json` records (so run summaries describe the full plan)
     // and what baseline-only benches are resolved against, so a
@@ -302,6 +507,10 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
     let plan_ids: Vec<String> = benches.iter().map(|bench| bench.meta.id.clone()).collect();
     let plan_id_set: std::collections::HashSet<&str> =
         plan_ids.iter().map(String::as_str).collect();
+    let selected_pairs: Vec<PlannedAbPair> = pairs
+        .into_iter()
+        .filter(|pair| selected_by(cli, &pair.meta.id))
+        .collect();
     let selected: Vec<PlannedBench> = benches
         .into_iter()
         .filter(|bench| selected_by(cli, &bench.meta.id))
@@ -450,12 +659,32 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
         persist_run(history, fp, exe.as_deref(), session_start, plan_ids, cli);
     }
 
+    // A/B pairs (DESIGN section 5.5): every selected pair measures fresh,
+    // interleaved in this process, regardless of `--compare` — the pair
+    // ratio is its own question (arm vs arm), independent of the
+    // build-vs-build comparison, and cached arm results never stand in
+    // for it. The pair record goes to the run document only: the arms
+    // persist their solo results like any bench, and the ratio itself is
+    // meaningless to resume (always re-measured).
+    let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(selected_pairs.len());
+    for pair in selected_pairs {
+        let (mut cand_body, mut base_body) = (pair.start)();
+        let mut outcome = engine::compare_arms(&mut *cand_body, &mut *base_body, &cfg);
+        outcome.id.clone_from(&pair.meta.id);
+        outcome.candidate.clone_from(&pair.candidate.id);
+        outcome.baseline.clone_from(&pair.baseline.id);
+        ab_rows.push((pair.meta, outcome));
+    }
+
     // Any regressed verdict exits 1 (DESIGN section 9).
     let exit = i32::from(
         comparisons
             .iter()
             .flatten()
-            .any(|comparison| comparison.verdict == Verdict::Regressed),
+            .any(|comparison| comparison.verdict == Verdict::Regressed)
+            || ab_rows
+                .iter()
+                .any(|(_, outcome)| outcome.verdict == Verdict::Regressed),
     );
 
     // TUI table. Suppressed by `--quiet`, and by `--json -` so stdout
@@ -477,6 +706,12 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
             return 2;
         }
+        if !ab_rows.is_empty()
+            && let Err(err) = report::report_ab(&mut out, &ab_rows, cli.color)
+        {
+            let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
+            return 2;
+        }
     }
 
     if let Some(path) = &cli.json {
@@ -495,7 +730,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
                 comparison: comparison.as_ref(),
             })
             .collect();
-        let doc = json::run_document(&info, &entries);
+        let doc = json::run_document_with_ab(&info, &entries, &ab_rows);
         if let Err(err) = json::write_run_document(path, &doc) {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
             return 2;
@@ -794,6 +1029,71 @@ mod tests {
         body();
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
         assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup runs once");
+    }
+
+    #[test]
+    fn ab_pair_builds_shared_input_once_and_clones_per_call() {
+        static SETUPS: AtomicUsize = AtomicUsize::new(0);
+        static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static BASE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let spec = ab_pair(
+            "pair",
+            || {
+                SETUPS.fetch_add(1, Ordering::Relaxed);
+                vec![1u64, 2, 3]
+            },
+            |input: Vec<u64>| {
+                assert_eq!(input.len(), 3);
+                CAND_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+            |input: Vec<u64>| {
+                assert_eq!(input.len(), 3);
+                BASE_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(spec.id, "pair");
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 0, "setup is lazy");
+
+        // Each arm and the pair build bodies independently; the shared
+        // input runs setup exactly once across all of them.
+        let mut cand_body = (spec.candidate)();
+        let mut base_body = (spec.baseline)();
+        let (mut pair_cand, mut pair_base) = (spec.pair)();
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup ran once");
+
+        cand_body();
+        cand_body();
+        base_body();
+        pair_cand();
+        pair_base();
+        assert_eq!(CAND_CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(BASE_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            SETUPS.load(Ordering::Relaxed),
+            1,
+            "bodies clone, never rebuild"
+        );
+    }
+
+    #[test]
+    fn ab_pair_arms_and_pair_ids_expand_in_the_plan() {
+        let builder = RegistryBuilder::new().ab_pair(ab_pair(
+            "matrix/l3",
+            || 0u64,
+            |n: u64| {
+                std::hint::black_box(n);
+            },
+            |n: u64| {
+                std::hint::black_box(n);
+            },
+        ));
+        let (benches, pairs) = plan(Some(builder));
+        let ids: Vec<&str> = benches.iter().map(|b| b.meta.id.as_str()).collect();
+        assert_eq!(ids, ["matrix/l3/candidate", "matrix/l3/baseline"]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].meta.id, "matrix/l3");
+        assert_eq!(pairs[0].candidate.id, "matrix/l3/candidate");
+        assert_eq!(pairs[0].baseline.id, "matrix/l3/baseline");
     }
 
     #[test]

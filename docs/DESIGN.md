@@ -146,6 +146,26 @@ Verdicts: `improved` / `regressed` / `unchanged` (CI inside the noise band) / `i
 
 Benchmarks must be deterministic in their inputs (documented requirement); both children then execute identical work. If a user's bench is not deterministic, pairing still cancels machine drift but not input variance — noted in docs. No seeded-state API in v1 (tango's `prepare_state(seed)` implies an input-generation framework we do not ship; revisit if users ask).
 
+### 5.5 Cross-implementation A/B pairs (in-process interleave)
+
+`--compare` pairs two builds of the same bench id. A/B pairs answer the other daily question — two different implementations of one workload (zstdx vs libzstd, pdqsort vs heapsort) measured alternately in the same process, same seconds, so drift cancels exactly as the replay interleave does across processes.
+
+Registration is programmatic; the attribute layer cannot express two bodies on one fn, and dynamic grids cannot be expressed by attributes at all:
+
+```rust
+builder.ab_pair(tourbillon::ab_pair("sort/l3/n64k", setup, candidate_routine, baseline_routine))
+```
+
+- `setup` builds the shared input once, lazily, outside every timing loop; the first of the pair's entries to start runs it and every entry clones the same built value, so identical input bytes are structural, not a convention. Both the input and the result pass through `black_box` at the boundary, mirroring `bench_with_setup`; the per-call clone cost is symmetric.
+- A pair expands into three plan entries: `<id>/candidate` and `<id>/baseline` are ordinary benches — solo-measured, cached, resumed, replay-compared across builds like any bench — plus the pair itself.
+- The pair verdict is a fresh interleaved measurement in every run: `compare_arms` probes each arm independently (asymmetric arms run at their own iteration counts), alternates request order per pair, and feeds per-iteration diffs into the same sequential stopping loop and verdict rules as comparisons (5.3). Cached arm results never stand in for the ratio.
+- Convention: the first routine is the candidate, the second the baseline; `regressed` means the candidate is slower, and swapping the two flips the sign and the verdict. Any `regressed` pair verdict exits 1.
+- Pairs run in solo and compare runs alike: the pairing question (arm vs arm within one build) is independent of the comparison question (build vs build). The pair record goes to the run document only (the `ab` array, 7.2); the arms persist their solo results, and the ratio is meaningless to resume.
+- Pair ids are not part of the recorded bench plan (`meta.json` bench_ids): the plan is the worker-addressable surface, which pairs never are. Their arm benches are.
+- Routines must be `Fn` (no captured mutable state): the same instance serves both arm entries and the interleaved pair. For stateful bodies, register two ordinary benches.
+
+Shape rationale: pairing two already-registered bench ids — a CLI `--ab` mode or an id-reference spec — needs a naming convention or N hand-written references per matrix cell and cannot structurally guarantee identical input. A pair owning both arms plus one shared setup does, and one registration per cell scales a shape × level × size grid without duplicating bodies. Attribute sugar (two named fns per pair) can land later without touching this contract.
+
 ## 6. Fingerprint and history (impl-output)
 
 ### 6.1 Fingerprint: normalized self-hash
@@ -220,9 +240,15 @@ sort/quick/n=1000              890.1 ns [885..896]     +1.2% [±0.4%]      regre
 
 `note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback). Group headers when ids form groups; long names truncated against terminal width, never wrapped. Under width pressure whole low-value columns drop rightmost first (`note`, then `samples`) so the id column truncates last, with an 8-column floor. Sorted by group then name; `--sort time|name` optional post-v1.
 
+A run with A/B pairs (section 5.5) appends a second table section, `A/B pairs — interleaved candidate vs baseline`, with one row per pair: the candidate arm's interleaved time/iter with its CI, the ratio against the baseline arm with a CI bracket, the verdict, and the pair count:
+
+```
+sort/n20000 │  174.1 µs  [170.0..178.1] │ -85.13% [±0.60%] │ improved │     4
+```
+
 ### 7.2 JSON
 
-One JSON document per run to `--json <path>` (or `stdout` with `--json -`): schema-versioned, containing run metadata (same fields as `meta.json`), the list of results (same shape as the per-benchmark files plus `cached`/`measured` provenance), and for compare runs the full comparison records. Stable field names; floats via serde_json. Machine-readability is a contract: field renames require a schema version bump.
+One JSON document per run to `--json <path>` (or `stdout` with `--json -`): schema-versioned, containing run metadata (same fields as `meta.json`), the list of results (same shape as the per-benchmark files plus `cached`/`measured` provenance), for compare runs the full comparison records, and for runs with A/B pairs an `ab` array with one record per pair (pair and arm ids, per-arm iteration counts, candidate mean and CI, diff/pct/CI, verdict, pair count, and the raw per-pair sample arrays — pairs persist nowhere else, section 5.5). The `ab` field is absent when no pairs ran, so pair-less documents keep their exact shape. Stable field names; floats via serde_json. Machine-readability is a contract: field renames require a schema version bump; additive fields do not.
 
 ## 8. Shared contract types (src/types.rs — frozen during parallel phase)
 
@@ -234,6 +260,7 @@ pub enum Note { None, Imprecise, TooFast, Cached }
 pub struct ComparisonOutcome { pub a: String, pub b: String, pub diff_mean: f64, pub pct: f64, pub ci: (f64, f64), pub confidence: f64, pub verdict: Verdict, pub mode: CompareMode, pub pairs: usize, pub iters: u64 }
 pub enum Verdict { Improved, Regressed, Unchanged, Inconclusive }
 pub enum CompareMode { ReplayInterleave, LoadedCrossSession }
+pub struct AbOutcome { pub id: String, pub candidate: String, pub baseline: String, pub cand_iters: u64, pub base_iters: u64, pub cand_mean: f64, pub cand_ci: (f64, f64), pub diff_mean: f64, pub pct: f64, pub ci: (f64, f64), pub confidence: f64, pub verdict: Verdict, pub pairs: usize, pub cand_samples: Vec<u64>, pub base_samples: Vec<u64> }   // in-process pair result (section 5.5); label fields filled by the dispatch layer
 pub struct MeasureConfig { pub slice_ns: u64, pub precision: f64, pub confidence: f64, pub max_time_ns: u64, pub noise_threshold: f64 }   // measurement-affecting; hashed into config_hash
 pub struct BenchMeta { pub id: String, pub group: Vec<String>, pub index: usize }
 ```
@@ -244,10 +271,11 @@ Engine API (impl-core provides):
 pub fn measure(meta: &BenchMeta, f: BenchFn, cfg: &MeasureConfig) -> BenchOutcome;
 pub fn compare_live(a_child: Worker, b_child: Worker, cfg: &MeasureConfig) -> Result<ComparisonOutcome, Error>;
 pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> ComparisonOutcome;
+pub fn compare_arms(a: BenchFn, b: BenchFn, cfg: &MeasureConfig) -> AbOutcome;   // in-process interleaved pair (section 5.5)
 pub fn worker_serve(reader: impl std::io::BufRead, writer: impl std::io::Write, bench_id: &str, f: BenchFn) -> Result<(), Error>;
 ```
 
-`worker_serve` is the child-side loop of the compare protocol: it reads line-JSON commands (`probe`, `run`) and executes them against `f`, so the worker loop stays inside the engine while dispatch (argument parsing, registry lookup) stays in `main()`. The `bench_id` parameter is the canonical id of the bench being served, verified in the `hello` handshake (section 5.1), so a parent addressing the wrong plan index is rejected instead of serving the wrong body. `compare_loaded` computes the cross-session fallback (Welch t-interval on stored vs fresh samples) and returns `mode: LoadedCrossSession`. `meta` in `measure` is used only for diagnostics/notes today but keeps the door open for per-bench config.
+`worker_serve` is the child-side loop of the compare protocol: it reads line-JSON commands (`probe`, `run`) and executes them against `f`, so the worker loop stays inside the engine while dispatch (argument parsing, registry lookup) stays in `main()`. The `bench_id` parameter is the canonical id of the bench being served, verified in the `hello` handshake (section 5.1), so a parent addressing the wrong plan index is rejected instead of serving the wrong body. `compare_loaded` computes the cross-session fallback (Welch t-interval on stored vs fresh samples) and returns `mode: LoadedCrossSession`. `compare_arms` is the in-process counterpart of `compare_live` for A/B pairs (section 5.5): independent per-arm probes, alternating pair order, the shared stopping loop; it is infallible. `meta` in `measure` is used only for diagnostics/notes today but keeps the door open for per-bench config.
 
 History consumption contract (impl-output provides, main loop consumes):
 
@@ -289,7 +317,7 @@ Registration: divan-style static registry — generated `static` entries pushed 
 
 Entry point: benches/main.rs with `fn main() { tourbillon::main() }`, plus exactly one `[[bench]] harness = false` stanza. For benches inside `src/` (private code): optional regular dependency + `#[cfg_attr(feature = "bench", tourbillon::bench)]`, documented with the empty-registry hint ("benches in src/? run with --features bench"). Programmatic escape hatch: `tourbillon::bench_fn("id", || ...)` registration functions for dynamic cases.
 
-Bench function contract: `FnMut()`, no arguments unless instantiated via `args`/`types`; the harness wraps inputs/outputs in `black_box` at the boundary (bench body runs inside the timing loop; anything allocated inside the body is measured — documented, no `iter_batched` zoo. For expensive setup, the programmatic API exposes an explicit `bench_with_setup(setup, routine)` pair where setup runs outside the timing loop).
+Bench function contract: `FnMut()`, no arguments unless instantiated via `args`/`types`; the harness wraps inputs/outputs in `black_box` at the boundary (bench body runs inside the timing loop; anything allocated inside the body is measured — documented, no `iter_batched` zoo. For expensive setup, the programmatic API exposes an explicit `bench_with_setup(setup, routine)` pair where setup runs outside the timing loop). For two implementations of one workload, the programmatic API exposes `ab_pair(id, setup, candidate, baseline)` (section 5.5): one shared input, two arms, an interleaved verdict; the arms register as ordinary benches under `<id>/candidate` and `<id>/baseline`.
 
 ## 11. Dependencies
 
@@ -308,6 +336,7 @@ Tests, few and sharp:
 - registry: attribute on private fn in src collected via the feature pattern (compile-test).
 - end-to-end smoke: a `too_fast` bench and a synthetic-slow bench through main() with a stubbed clock where determinism is needed; one real benchmark measured in the CI smoke job only, with wide `--precision` so CI noise cannot fail it.
 - comparison: paired stopping rules against synthetic sample streams.
+- A/B pairs: per-arm iteration normalization against synthetic streams; registration, shared-input, verdict, and exit-code plumbing end to end; a real dual-implementation workload at least once outside the tree (scratch crate, discarded).
 
 Benchmarks of the harness itself: deferred (gungraun) — not in v1.
 

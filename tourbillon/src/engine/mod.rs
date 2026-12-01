@@ -8,7 +8,9 @@
     clippy::cast_sign_loss
 )]
 
-pub use compare::{WORKER_ARG, Worker, WorkerEnv, compare_live, compare_loaded, worker_serve};
+pub use compare::{
+    WORKER_ARG, Worker, WorkerEnv, compare_arms, compare_live, compare_loaded, worker_serve,
+};
 
 mod compare;
 mod probe;

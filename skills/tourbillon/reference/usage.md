@@ -128,6 +128,8 @@ fn main() {
 - `bench_with_setup(id, setup, routine)`: `setup` runs once outside the timing loop; each timed call receives a `black_box`ed clone of its output, so the input type must be `Clone + 'static`.
 - Programmatic benches run after statically registered ones. The plan must be identical on every execution of the binary: comparison workers are spawned as child processes that re-run the same entry point, are addressed by plan index, and verify the served bench id in the handshake. Never make programmatic registration depend on environment state or randomness.
 
+For two implementations of one workload, use `ab_pair` — see [Cross-implementation A/B pairs](#cross-implementation-ab-pairs) below.
+
 ## Benching private code in `src/`
 
 Dev-dependencies do not resolve inside `src/`, so use the optional regular dependency pattern:
@@ -238,6 +240,70 @@ Exit codes: 0 for a normal run (unchanged verdicts included), 1 when any verdict
 
 `--worker-env KEY=VAL` (repeatable) sets environment variables in the candidate worker only, e.g. A/B a runtime config flag against the cached baseline that keeps the parent's environment: `--worker-env RAYON_NUM_THREADS=1`. `KEY=` with an empty value clears the variable. It has no effect in the loaded fallback, where the candidate side is the parent's own run.
 
+## Cross-implementation A/B pairs
+
+`--compare` answers "this build vs a stored build, same bench". A/B pairs answer the other daily question: "implementation A vs implementation B on identical input, right now" (zstdx vs libzstd, std sort vs a hand-rolled sort, two hash algorithms). A pair interleaves two callables alternately in the same process — same seconds, alternating order — so machine drift cancels exactly as the replay interleave does across processes.
+
+### Registering a pair
+
+```rust
+fn main() {
+    let mut builder = tourbillon::RegistryBuilder::new();
+    for n in [20_000usize, 80_000] {
+        builder = builder.ab_pair(tourbillon::ab_pair(
+            &format!("sort/n{n}"),
+            || corpus(n),                       // shared input, built once per pair
+            |data: Vec<u32>| { data.sort_unstable(); black_box(data); },
+            |data: Vec<u32>| { heapsort(&mut data); black_box(data); },
+        ));
+    }
+    tourbillon::main_with(builder);
+}
+```
+
+- `setup` builds the input once, lazily, outside every timing loop. The first of the pair's entries to start runs it; all entries clone the same built value, so both arms provably consume identical input bytes even when the setup is an expensive corpus build. Each routine receives a `black_box`ed clone per execution, mirroring `bench_with_setup`, so the clone cost is symmetric.
+- The first routine is the **candidate**, the second the **baseline**. `regressed` means the candidate is slower; swapping the two arguments flips the sign and the verdict. Verdict semantics (ratio/percent, CI, `--noise-threshold`, sequential stopping) are the comparison machinery, reused in-process.
+- The routines must be `Fn` (no captured mutable state): the same instance serves both arm benches and the interleaved pair. For stateful bodies, register two ordinary benches instead.
+
+### What a run measures
+
+One `ab_pair` registration expands into three things:
+
+1. `<id>/candidate` and `<id>/baseline` — ordinary solo benches: measured normally, persisted, resumed as `cached`, filterable, and comparable across builds with `--compare` like any bench.
+2. The pair itself — measured fresh in **every** run that selects it, solo or compare mode alike: each arm probes independently (asymmetric arms run at their own iteration counts), then the two bodies are sampled in lock-step, alternating order per pair. The verdict is an interleaved ratio, never a difference of cached arm results — `--no-resume` and `--rerun` do not apply to pairs, because pairs never resume.
+
+Filters select pairs by pair id (substring match, like benches): `cargo bench -- sort/n20000` runs the pair `sort/n20000` plus its two arm benches; `--skip` excludes the same way. `--list` prints pair ids next to their arms.
+
+Pair records go to the run document only (the `ab` array), including the raw per-pair sample arrays — the arms persist their own solo samples, and the ratio is always re-measured, so there is nothing to resume.
+
+### Output
+
+The human report appends a second table section after the solo or comparison table:
+
+```
+sort/n20000/baseline  │  1.166 ms  [1.163..1.169] │       4 │ cached
+sort/n20000/candidate │  172.2 µs  [170.5..174.0] │       4 │ cached
+
+A/B pairs — interleaved candidate vs baseline
+benchmark   │ time/iter  95% CI         │ Δ vs baseline    │ verdict  │ pairs
+────────────┼───────────────────────────┼──────────────────┼──────────┼──────
+sort/n20000 │  174.1 µs  [170.0..178.1] │ -85.13% [±0.60%] │ improved │     4
+```
+
+`time/iter` is the candidate arm's interleaved mean; `Δ vs baseline` is the drift-free ratio. Exit code: 0 normal, **1 when any pair's candidate regresses** (union with `--compare` verdicts), 2 usage/IO errors — so pairs are CI gates too.
+
+The JSON document gains a top-level `ab` array (absent when the run has no pairs):
+
+```json
+{"ab": [{"id": "sort/n20000", "candidate": "sort/n20000/candidate", "baseline": "sort/n20000/baseline",
+          "cand_iters": 29, "base_iters": 4, "cand_mean_ns": 173389.2, "cand_ci": [170743.6, 176034.9],
+          "diff_mean_ns": -989236.5, "pct": -85.09, "ci": [-995100.0, -983300.0],
+          "confidence_level": 0.95, "verdict": "improved", "pairs": 4,
+          "cand_samples": [5052296, 5049301, 4956062, 5055492], "base_samples": [4653155, 4668303, 4646302, 4634059]}]}
+```
+
+`cand_iters`/`base_iters` show the independent per-arm iteration counts of asymmetric arms. Pairs live in one binary, so the fingerprint covers both arms and arm caching works unchanged.
+
 ## Output
 
 The human table (suppressed by `--quiet`, or by `--json -`):
@@ -254,7 +320,7 @@ Compare runs insert `Δ vs <fp>` and a verdict column after time/iter. Colors: g
 
 On narrow terminals the table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80-column compare table with notes, the note column drops instead of the id column collapsing.
 
-Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, config, baseline), per-bench results with raw samples and provenance (`measured`/`cached`), and full comparison records. Field names are stable per schema version, so scripts can key on them.
+Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, config, baseline), per-bench results with raw samples and provenance (`measured`/`cached`), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
 
 ## Flag reference
 

@@ -16,6 +16,11 @@
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
 //!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`.
+//! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
+//!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
+//!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`,
+//!   `pairs`, `cand_samples`, `base_samples` (raw per-pair wall times; pairs persist nowhere else,
+//!   so the run document carries the raw data).
 
 use std::{
     io::{self, Write},
@@ -25,7 +30,10 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::types::{BenchOutcome, CompareMode, ComparisonOutcome, MeasureConfig, Note, Verdict};
+use crate::types::{
+    AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, MeasureConfig, Note,
+    Verdict,
+};
 
 /// Current run-document schema version.
 pub const SCHEMA_VERSION: u64 = 1;
@@ -53,13 +61,25 @@ pub struct ReportEntry<'a> {
 }
 
 /// Build the run document (DESIGN section 7.2).
+#[must_use]
 pub fn run_document(info: &RunInfo, entries: &[ReportEntry<'_>]) -> Value {
+    run_document_with_ab(info, entries, &[])
+}
+
+/// [`run_document`] with the A/B pair records of the run (DESIGN section
+/// 5.5). An empty `ab` list omits the field, so pair-less runs keep the
+/// exact document shape of previous versions.
+pub fn run_document_with_ab(
+    info: &RunInfo,
+    entries: &[ReportEntry<'_>],
+    ab: &[(BenchMeta, AbOutcome)],
+) -> Value {
     let session_start = info.session_start.map(|t| {
         t.duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default()
     });
-    json!({
+    let mut doc = json!({
         "schema_version": SCHEMA_VERSION,
         "session_start": session_start,
         "fingerprint": info.fingerprint,
@@ -72,7 +92,11 @@ pub fn run_document(info: &RunInfo, entries: &[ReportEntry<'_>]) -> Value {
             "noise_threshold": info.config.noise_threshold,
         },
         "results": entries.iter().map(result_value).collect::<Vec<_>>(),
-    })
+    });
+    if !ab.is_empty() {
+        doc["ab"] = Value::Array(ab.iter().map(|(_, outcome)| ab_value(outcome)).collect());
+    }
+    doc
 }
 
 /// One per-benchmark result object.
@@ -151,6 +175,30 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
     })
 }
 
+/// A/B pair record in the run document (DESIGN section 5.5). The raw
+/// per-pair sample arrays are included — unlike comparison records, the
+/// pair's raw data persists nowhere else (the arms store their own solo
+/// samples; the ratio is always re-measured).
+fn ab_value(outcome: &AbOutcome) -> Value {
+    json!({
+        "id": outcome.id,
+        "candidate": outcome.candidate,
+        "baseline": outcome.baseline,
+        "cand_iters": outcome.cand_iters,
+        "base_iters": outcome.base_iters,
+        "cand_mean_ns": outcome.cand_mean,
+        "cand_ci": [outcome.cand_ci.0, outcome.cand_ci.1],
+        "diff_mean_ns": outcome.diff_mean,
+        "pct": outcome.pct,
+        "ci": [outcome.ci.0, outcome.ci.1],
+        "confidence_level": outcome.confidence,
+        "verdict": verdict_value(outcome.verdict),
+        "pairs": outcome.pairs,
+        "cand_samples": outcome.cand_samples,
+        "base_samples": outcome.base_samples,
+    })
+}
+
 /// Write the run document to `path`: `"-"` writes compact JSON to stdout,
 /// any other path writes pretty JSON atomically (temp file, then
 /// remove-then-rename on Windows; DESIGN section 6.3).
@@ -211,8 +259,8 @@ pub fn read(path: &Path) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::types::{
-        BenchOutcome, CompareMode, ComparisonOutcome, Estimate, MeasureConfig, Note, SampleSet,
-        Verdict,
+        AbOutcome, BenchOutcome, CompareMode, ComparisonOutcome, Estimate, MeasureConfig, Note,
+        SampleSet, Verdict,
     };
 
     fn estimate() -> Estimate {
@@ -319,6 +367,80 @@ mod tests {
         assert_eq!(cmp["confidence"], "low");
         assert_eq!(cmp["confidence_level"], 0.95);
         assert_eq!(cmp["pairs"], 40);
+    }
+
+    #[test]
+    fn ab_records_carry_the_pairing_and_raw_samples() {
+        let ab = AbOutcome {
+            id: "sort/pdq_vs_insertion".to_owned(),
+            candidate: "sort/pdq_vs_insertion/candidate".to_owned(),
+            baseline: "sort/pdq_vs_insertion/baseline".to_owned(),
+            cand_iters: 120,
+            base_iters: 8,
+            cand_mean: 410.5,
+            cand_ci: (405.0, 416.0),
+            diff_mean: -3500.0,
+            pct: -89.5,
+            ci: (-3600.0, -3400.0),
+            confidence: 0.95,
+            verdict: Verdict::Improved,
+            pairs: 24,
+            cand_samples: vec![49_000; 24],
+            base_samples: vec![460_000; 24],
+        };
+        let rows = [(
+            BenchMeta {
+                id: ab.id.clone(),
+                group: vec!["sort".to_owned()],
+                index: 7,
+            },
+            ab,
+        )];
+        let entries = [ReportEntry {
+            id: "bench",
+            outcome: &outcome(Note::None),
+            comparison: None,
+        }];
+        let info = RunInfo {
+            session_start: None,
+            fingerprint: None,
+            config: config(),
+            compare_baseline: None,
+        };
+        let doc = run_document_with_ab(&info, &entries, &rows);
+        let ab = &doc["ab"];
+        assert_eq!(ab.as_array().expect("ab array").len(), 1);
+        let record = &ab[0];
+        assert_eq!(record["id"], "sort/pdq_vs_insertion");
+        assert_eq!(record["candidate"], "sort/pdq_vs_insertion/candidate");
+        assert_eq!(record["baseline"], "sort/pdq_vs_insertion/baseline");
+        assert_eq!(record["cand_iters"], 120);
+        assert_eq!(record["base_iters"], 8);
+        assert_eq!(record["cand_mean_ns"], 410.5);
+        assert_eq!(record["cand_ci"][0], 405.0);
+        assert_eq!(record["diff_mean_ns"], -3500.0);
+        assert_eq!(record["pct"], -89.5);
+        assert_eq!(record["verdict"], "improved");
+        assert_eq!(record["pairs"], 24);
+        assert_eq!(
+            record["cand_samples"]
+                .as_array()
+                .expect("raw samples")
+                .len(),
+            24
+        );
+        assert_eq!(
+            record["base_samples"]
+                .as_array()
+                .expect("raw samples")
+                .len(),
+            24
+        );
+
+        // The plain entry point keeps the pair-less document shape.
+        let plain = run_document(&info, &entries);
+        assert!(plain.get("ab").is_none(), "no ab field without pairs");
+        assert_eq!(plain["results"].as_array().expect("results").len(), 1);
     }
 
     #[test]

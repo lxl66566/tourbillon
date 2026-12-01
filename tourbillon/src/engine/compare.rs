@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use super::{probe, stats};
 use crate::{
     error::Error,
-    types::{BenchFn, CompareMode, ComparisonOutcome, MeasureConfig, SampleSet, Verdict},
+    types::{
+        AbOutcome, BenchFn, CompareMode, ComparisonOutcome, MeasureConfig, SampleSet, Verdict,
+    },
 };
 
 /// argv marker for worker mode: `<bench-binary> __tourbillon-worker <index>`
@@ -312,13 +314,7 @@ pub fn worker_serve(
     f: BenchFn<'_>,
 ) -> Result<(), Error> {
     // Timing closure around the erased body, mirroring the solo flow.
-    let mut measure = |iters: u64| {
-        let start = Instant::now();
-        for _ in 0..iters {
-            f();
-        }
-        start.elapsed().as_nanos() as u64
-    };
+    let mut measure = |iters: u64| time_n(iters, f);
     let mut line = String::new();
 
     // Version and bench-id handshake, both directions, before any
@@ -474,6 +470,34 @@ impl SampleClient for Worker {
     }
 }
 
+/// An in-process arm of a cross-implementation pair (DESIGN section
+/// 5.5): a plain callable timed in this process, the local counterpart
+/// of a [`Worker`]. Sampling cannot fail, so the type only adapts the
+/// infallible timing loop to the [`SampleClient`] seam.
+struct LocalBody<'a> {
+    f: BenchFn<'a>,
+}
+
+impl SampleClient for LocalBody<'_> {
+    fn sample(&mut self, iters: u64) -> Result<u64, Error> {
+        Ok(time_n(iters, self.f))
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Time `iters` executions of `f`, in ns: the timing loop shared by the
+/// solo flow, the worker serve loop, and the in-process arm pairing.
+fn time_n(iters: u64, f: BenchFn<'_>) -> u64 {
+    let start = Instant::now();
+    for _ in 0..iters {
+        f();
+    }
+    start.elapsed().as_nanos() as u64
+}
+
 /// One collected pair: both sides' sample times for `iters` executions.
 pub(super) struct Pair {
     /// Candidate-side sample, ns.
@@ -492,23 +516,26 @@ pub(super) trait PairSource {
 
 /// Live pair stream over two sample clients. The request order alternates
 /// every pair (candidate, baseline then baseline, candidate, ...) so order
-/// asymmetry cancels over the run (DESIGN section 5.2).
+/// asymmetry cancels over the run (DESIGN section 5.2). The two sides may
+/// run at different iteration counts: each side's `sample` call passes
+/// its own count, so asymmetric arms pair without forcing a shared one.
 pub(super) struct AlternatingPairs<A, B> {
     cand: A,
     base: B,
-    iters: u64,
+    cand_iters: u64,
+    base_iters: u64,
     pair_index: usize,
 }
 
 impl<A: SampleClient, B: SampleClient> PairSource for AlternatingPairs<A, B> {
     fn next_pair(&mut self) -> Result<Option<Pair>, Error> {
         let (cand_ns, base_ns) = if self.pair_index % 2 == 0 {
-            let c = self.cand.sample(self.iters)?;
-            let b = self.base.sample(self.iters)?;
+            let c = self.cand.sample(self.cand_iters)?;
+            let b = self.base.sample(self.base_iters)?;
             (c, b)
         } else {
-            let b = self.base.sample(self.iters)?;
-            let c = self.cand.sample(self.iters)?;
+            let b = self.base.sample(self.base_iters)?;
+            let c = self.cand.sample(self.cand_iters)?;
             (c, b)
         };
         self.pair_index += 1;
@@ -553,15 +580,93 @@ pub fn compare_live(
     let mut pairs = AlternatingPairs {
         cand: a_child,
         base: b_child,
-        iters,
+        cand_iters: iters,
+        base_iters: iters,
         pair_index: 0,
     };
-    let outcome = pair_loop(&mut pairs, iters, cfg);
+    let outcome = pair_loop(&mut pairs, iters, iters, cfg);
     // Graceful shutdown; the outcome stands even if a side already died,
     // and Drop still kills both children.
     let _ = pairs.cand.finish();
     let _ = pairs.base.finish();
-    outcome
+    outcome.map(|stats| ComparisonOutcome {
+        a: String::new(),
+        b: String::new(),
+        diff_mean: stats.diff_mean,
+        pct: percent(stats.diff_mean, stats.base_mean),
+        ci: stats.ci,
+        confidence: cfg.confidence,
+        verdict: stats.verdict,
+        mode: CompareMode::ReplayInterleave,
+        pairs: stats.pairs,
+        iters,
+        a_samples: stats.cand_ns,
+        b_samples: stats.base_ns,
+    })
+}
+
+/// Interleaved paired measurement of two in-process callables (DESIGN
+/// section 5.5): the cross-implementation A/B primitive. Both arms probe
+/// their own bodies independently, so asymmetric arms run at their own
+/// iteration counts; per-pair diffs are per-iteration normalized, so
+/// drift cancels exactly as in the worker-based replay interleave. The
+/// pair alternates request order per pair and stops under the same
+/// sequential rules as a comparison.
+///
+/// `a` is the candidate and `b` the baseline of the pair; the diff sign
+/// convention matches `compare_live` (negative diff means the candidate
+/// is faster). Label fields are left empty; the dispatch layer fills the
+/// pair and arm ids.
+#[must_use]
+pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOutcome {
+    let cand_iters = probe::probe(&mut |iters| time_n(iters, a), cfg.slice_ns);
+    let base_iters = probe::probe(&mut |iters| time_n(iters, b), cfg.slice_ns);
+    let mut pairs = AlternatingPairs {
+        cand: LocalBody { f: a },
+        base: LocalBody { f: b },
+        cand_iters,
+        base_iters,
+        pair_index: 0,
+    };
+    // In-process pair sampling has no failure mode: the source error path
+    // belongs to worker children. An internal invariant may assert.
+    let stats =
+        pair_loop(&mut pairs, cand_iters, base_iters, cfg).expect("in-process pairs cannot fail");
+    let mut cand_acc = stats::Welford::new();
+    cand_acc.extend(
+        &stats
+            .cand_ns
+            .iter()
+            .map(|&ns| ns as f64 / cand_iters as f64)
+            .collect::<Vec<f64>>(),
+    );
+    let cand_mean = cand_acc.mean();
+    let cand_ci = match stats::t_interval(
+        cand_mean,
+        cand_acc.variance(),
+        cand_acc.count(),
+        cfg.confidence,
+    ) {
+        Ok(ci) => ci,
+        Err(_) => (cand_mean, cand_mean),
+    };
+    AbOutcome {
+        id: String::new(),
+        candidate: String::new(),
+        baseline: String::new(),
+        cand_iters,
+        base_iters,
+        cand_mean,
+        cand_ci,
+        diff_mean: stats.diff_mean,
+        pct: percent(stats.diff_mean, stats.base_mean),
+        ci: stats.ci,
+        confidence: cfg.confidence,
+        verdict: stats.verdict,
+        pairs: stats.pairs,
+        cand_samples: stats.cand_ns,
+        base_samples: stats.base_ns,
+    }
 }
 
 /// Cross-session fallback comparison (DESIGN section 5, loaded mode):
@@ -618,10 +723,30 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
     }
 }
 
+/// Collected result of a sequential pair loop: the shared statistics of
+/// both interleaved measurement paths, before the caller wraps them into
+/// a `ComparisonOutcome` (worker pairs) or an `AbOutcome` (in-process
+/// pairs). `cand_ns`/`base_ns` are the raw wall times per pair.
+#[derive(Debug)]
+pub(super) struct PairStats {
+    pub verdict: Verdict,
+    /// Mean per-iteration diff (candidate minus baseline), ns.
+    pub diff_mean: f64,
+    pub ci: (f64, f64),
+    /// Baseline per-iteration mean over the pairs, ns.
+    pub base_mean: f64,
+    pub pairs: usize,
+    pub cand_ns: Vec<u64>,
+    pub base_ns: Vec<u64>,
+}
+
 /// Sequential pair loop over an injected source (DESIGN sections
 /// 5.2-5.3): collect one batch of pairs, then check the stopping rules
-/// against the t-CI on the per-iteration diffs. Stopping rules, in DESIGN
-/// order:
+/// against the t-CI on the per-iteration diffs. Each side's sample is
+/// normalized by its own iteration count (`cand_iters`/`base_iters`,
+/// equal in the worker path, independent for cross-implementation
+/// pairs), so asymmetric arms pair per-iteration. Stopping rules, in
+/// DESIGN order:
 ///
 /// 1. Precision reached (CI half-width under the target relative to the baseline mean) or early
 ///    verdict (CI entirely outside the noise band): stop with the verdict implied by the CI
@@ -636,9 +761,11 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
 /// the loop.
 fn pair_loop(
     src: &mut dyn PairSource,
-    iters: u64,
+    cand_iters: u64,
+    base_iters: u64,
     cfg: &MeasureConfig,
-) -> Result<ComparisonOutcome, Error> {
+) -> Result<PairStats, Error> {
+    let (div_cand, div_base) = (cand_iters.max(1) as f64, base_iters.max(1) as f64);
     let mut d: Vec<f64> = Vec::new();
     let mut a_ns: Vec<u64> = Vec::new();
     let mut b_ns: Vec<u64> = Vec::new();
@@ -653,12 +780,11 @@ fn pair_loop(
                     .0
                     .unwrap_or(Verdict::Inconclusive);
             };
-            let div = iters as f64;
-            d.push((pair.cand_ns as f64 - pair.base_ns as f64) / div);
+            d.push(pair.cand_ns as f64 / div_cand - pair.base_ns as f64 / div_base);
             a_ns.push(pair.cand_ns);
             b_ns.push(pair.base_ns);
-            cand_acc.push(pair.cand_ns as f64 / div);
-            base_acc.push(pair.base_ns as f64 / div);
+            cand_acc.push(pair.cand_ns as f64 / div_cand);
+            base_acc.push(pair.base_ns as f64 / div_base);
             elapsed_ns = elapsed_ns
                 .saturating_add(pair.cand_ns)
                 .saturating_add(pair.base_ns);
@@ -676,20 +802,14 @@ fn pair_loop(
         }
     };
     let (diff_mean, ci) = diff_estimate(&d, cfg.confidence);
-    let base_mean = base_acc.mean();
-    Ok(ComparisonOutcome {
-        a: String::new(),
-        b: String::new(),
-        diff_mean,
-        pct: percent(diff_mean, base_mean),
-        ci,
-        confidence: cfg.confidence,
+    Ok(PairStats {
         verdict,
-        mode: CompareMode::ReplayInterleave,
+        diff_mean,
+        ci,
+        base_mean: base_acc.mean(),
         pairs: d.len(),
-        iters,
-        a_samples: a_ns,
-        b_samples: b_ns,
+        cand_ns: a_ns,
+        base_ns: b_ns,
     })
 }
 
@@ -965,19 +1085,15 @@ mod tests {
             pairs: vec![(800, 1000); 1000],
             pos: 0,
         };
-        let out = pair_loop(&mut src, 1, &cfg(u64::MAX)).unwrap();
+        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.pairs, 4);
         assert_eq!(out.verdict, Verdict::Improved);
-        assert_eq!(out.mode, CompareMode::ReplayInterleave);
-        assert_eq!(out.iters, 1);
-        assert_eq!(out.a, "");
-        assert_eq!(out.b, "");
         // Raw paired samples, in pair order.
-        assert_eq!(out.a_samples, vec![800; 4]);
-        assert_eq!(out.b_samples, vec![1000; 4]);
+        assert_eq!(out.cand_ns, vec![800; 4]);
+        assert_eq!(out.base_ns, vec![1000; 4]);
         // Sign convention: candidate - baseline, negative = faster.
         assert_close(out.diff_mean, -200.0, 1e-12);
-        assert_close(out.pct, -20.0, 1e-12);
+        assert_close(percent(out.diff_mean, out.base_mean), -20.0, 1e-12);
         assert!(out.ci.1 < -10.0, "CI {out:?}");
     }
 
@@ -990,11 +1106,11 @@ mod tests {
             pairs: vec![(1001, 1000), (999, 1000), (1002, 1000), (998, 1000)],
             pos: 0,
         };
-        let out = pair_loop(&mut src, 1, &cfg(u64::MAX)).unwrap();
+        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Unchanged);
         assert_eq!(out.pairs, 4);
         assert_close(out.diff_mean, 0.0, 1e-12);
-        assert_close(out.pct, 0.0, 1e-12);
+        assert_close(percent(out.diff_mean, out.base_mean), 0.0, 1e-12);
     }
 
     #[test]
@@ -1005,7 +1121,7 @@ mod tests {
         let mut pairs = vec![(970, 1000), (1030, 1000), (970, 1000), (1030, 1000)];
         pairs.extend(std::iter::repeat_n((1000, 1000), 96));
         let mut src = MockSource { pairs, pos: 0 };
-        let out = pair_loop(&mut src, 1, &cfg(u64::MAX)).unwrap();
+        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Unchanged);
         assert_eq!(out.pairs, 16);
         assert_close(out.diff_mean, 0.0, 1e-12);
@@ -1020,10 +1136,91 @@ mod tests {
             pairs: vec![(0, 1000), (2000, 1000), (0, 1000), (2000, 1000)],
             pos: 0,
         };
-        let out = pair_loop(&mut src, 1, &cfg(7_999)).unwrap();
+        let out = pair_loop(&mut src, 1, 1, &cfg(7_999)).unwrap();
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert_eq!(out.pairs, 4);
         assert_close(out.diff_mean, 0.0, 1e-12);
+    }
+
+    #[test]
+    fn asymmetric_iteration_counts_normalize_per_side() {
+        // The candidate runs 10 iterations per sample, the baseline 20:
+        // equal per-iteration work (1000 ns) must pair to a zero diff
+        // despite the different raw sample scales.
+        let mut src = MockSource {
+            pairs: vec![(10_000, 20_000); 1000],
+            pos: 0,
+        };
+        let out = pair_loop(&mut src, 10, 20, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Unchanged);
+        assert_close(out.diff_mean, 0.0, 1e-12);
+        assert_close(percent(out.diff_mean, out.base_mean), 0.0, 1e-12);
+        assert_eq!(out.cand_ns, vec![10_000; 4]);
+        assert_eq!(out.base_ns, vec![20_000; 4]);
+
+        // A genuinely slower candidate (1200 vs 1000 ns/iter) regresses
+        // even across the asymmetric iteration counts.
+        let mut src = MockSource {
+            pairs: vec![(12_000, 20_000); 1000],
+            pos: 0,
+        };
+        let out = pair_loop(&mut src, 10, 20, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Regressed);
+        assert_close(out.diff_mean, 200.0, 1e-12);
+        assert_close(percent(out.diff_mean, out.base_mean), 20.0, 1e-12);
+    }
+
+    #[test]
+    fn compare_arms_probes_and_verdicts_real_bodies() {
+        // Two genuinely different implementations timed for real in this
+        // process: the candidate spins ~60 µs per call, the baseline
+        // ~150 µs. Each arm probes independently, so the iteration
+        // counts differ, and the verdict sign follows the
+        // candidate/baseline convention; swapping the arms flips it.
+        let spin = |micros: u64| {
+            move || {
+                let deadline = Instant::now() + Duration::from_micros(micros);
+                while Instant::now() < deadline {}
+                std::hint::black_box(0u64);
+            }
+        };
+        let arms_cfg = MeasureConfig {
+            slice_ns: 1_000_000,
+            precision: 0.02,
+            confidence: 0.95,
+            max_time_ns: 5_000_000,
+            noise_threshold: 0.25,
+        };
+        let mut cand = spin(60);
+        let mut base = spin(150);
+        let out = compare_arms(&mut cand, &mut base, &arms_cfg);
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.pairs, 4, "a 2.5x difference settles in one batch");
+        assert!(out.cand_iters > 1, "probe collapsed: {}", out.cand_iters);
+        assert!(out.base_iters > 1, "probe collapsed: {}", out.base_iters);
+        assert!(
+            out.cand_iters > out.base_iters,
+            "the slower arm must probe to fewer iterations: {}",
+            out.base_iters
+        );
+        // diff = candidate - baseline, so the implied baseline mean is
+        // cand_mean - diff; the candidate must be the faster arm.
+        assert!(
+            out.cand_mean < out.cand_mean - out.diff_mean,
+            "candidate {} vs implied baseline {}",
+            out.cand_mean,
+            out.cand_mean - out.diff_mean
+        );
+        assert_eq!(out.cand_samples.len(), out.pairs);
+        assert_eq!(out.base_samples.len(), out.pairs);
+        assert!(out.pct < -50.0, "pct {}", out.pct);
+        assert_eq!(out.id, "", "labels are filled by the dispatch layer");
+        // Swapping the arms flips the sign and the verdict.
+        let mut cand = spin(150);
+        let mut base = spin(60);
+        let swapped = compare_arms(&mut cand, &mut base, &arms_cfg);
+        assert_eq!(swapped.verdict, Verdict::Regressed);
+        assert!(swapped.pct > 50.0, "pct {}", swapped.pct);
     }
 
     #[test]
@@ -1041,7 +1238,7 @@ mod tests {
             ],
             pos: 0,
         };
-        let out = pair_loop(&mut src, 1, &cfg(u64::MAX)).unwrap();
+        let out = pair_loop(&mut src, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.pairs, 6);
         assert_eq!(out.verdict, Verdict::Inconclusive);
     }
@@ -1062,7 +1259,8 @@ mod tests {
                 ns: 1000,
                 log: Rc::clone(&log),
             },
-            iters: 1,
+            cand_iters: 1,
+            base_iters: 1,
             pair_index: 0,
         };
         let mut pairs = pairs;

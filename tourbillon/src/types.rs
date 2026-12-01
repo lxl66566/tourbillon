@@ -96,6 +96,43 @@ pub enum CompareMode {
     LoadedCrossSession,
 }
 
+/// Result of an interleaved A/B measurement of two implementations in
+/// one process (DESIGN section 5.5). Unlike [`ComparisonOutcome`], the
+/// two sides run at independent per-arm iteration counts, so the raw
+/// samples are normalized by their own arm's count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbOutcome {
+    /// A/B pair id; filled by the dispatch layer.
+    pub id: String,
+    /// Candidate arm bench id; filled by the dispatch layer.
+    pub candidate: String,
+    /// Baseline arm bench id; filled by the dispatch layer.
+    pub baseline: String,
+    /// Fixed iteration count of the candidate arm's samples.
+    pub cand_iters: u64,
+    /// Fixed iteration count of the baseline arm's samples.
+    pub base_iters: u64,
+    /// Candidate per-iteration mean over the interleaved samples, ns.
+    pub cand_mean: f64,
+    /// t-interval on `cand_mean`, `(lo, hi)`.
+    pub cand_ci: (f64, f64),
+    /// Mean per-iteration difference (candidate minus baseline), in ns.
+    pub diff_mean: f64,
+    /// Percent effect relative to the baseline mean.
+    pub pct: f64,
+    /// Confidence interval on `diff_mean`, `(lo, hi)`.
+    pub ci: (f64, f64),
+    /// Confidence level in `[0, 1]`.
+    pub confidence: f64,
+    pub verdict: Verdict,
+    /// Number of collected pairs.
+    pub pairs: usize,
+    /// Raw candidate-side wall time per pair, in ns, in pair order.
+    pub cand_samples: Vec<u64>,
+    /// Raw baseline-side wall time per pair, in ns, in pair order.
+    pub base_samples: Vec<u64>,
+}
+
 /// Measurement-affecting knobs; hashed into `config_hash` (DESIGN section 6.2).
 /// Analysis-only knobs (color, verbosity, output paths) are excluded.
 #[derive(Debug, Clone, Copy, PartialEq)]
