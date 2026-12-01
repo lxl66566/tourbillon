@@ -47,12 +47,11 @@ fn terminal_width() -> usize {
     if let Some((w, _)) = terminal_size::terminal_size() {
         return w.0 as usize;
     }
-    if let Some(cols) = std::env::var_os("COLUMNS") {
-        if let Ok(n) = cols.to_string_lossy().parse::<usize>()
-            && n > 0
-        {
-            return n;
-        }
+    if let Some(cols) = std::env::var_os("COLUMNS")
+        && let Ok(n) = cols.to_string_lossy().parse::<usize>()
+        && n > 0
+    {
+        return n;
     }
     80
 }

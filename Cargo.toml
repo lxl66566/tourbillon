@@ -4,7 +4,7 @@ members  = ["tourbillon", "tourbillon-macros"]
 
 [workspace.package]
 edition      = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 repository   = "https://github.com/lxl66566/tourbillon"
 license      = "MIT OR Apache-2.0"
 keywords     = ["benchmark", "benchmarking", "measurement", "performance", "statistics"]

@@ -410,10 +410,10 @@ fn linked_worktree_main_root(workspace: &Path) -> Option<PathBuf> {
 /// Platform user cache directory: `LOCALAPPDATA` on Windows, else
 /// `XDG_CACHE_HOME`, else `~/.cache`.
 fn user_cache_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            return Some(PathBuf::from(dir));
-        }
+    if cfg!(windows)
+        && let Some(dir) = std::env::var_os("LOCALAPPDATA")
+    {
+        return Some(PathBuf::from(dir));
     }
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
         return Some(PathBuf::from(dir));
