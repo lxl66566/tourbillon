@@ -3,7 +3,6 @@ resolver = "3"
 members  = ["tourbillon", "tourbillon-macros"]
 
 [workspace.package]
-version      = "0.1.0"
 edition      = "2024"
 rust-version = "1.85"
 repository   = "https://github.com/lxl66566/tourbillon"

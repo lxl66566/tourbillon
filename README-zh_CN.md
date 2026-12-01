@@ -17,7 +17,7 @@
 
 ```toml
 [dev-dependencies]
-tourbillon = "0.1"
+tourbillon = "0.2"
 
 [[bench]]
 name = "example"
@@ -137,7 +137,7 @@ fn main() {
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.1", optional = true }
+tourbillon = { version = "0.2", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]

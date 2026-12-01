@@ -24,7 +24,7 @@ One `[[bench]]` stanza per bench binary, with the harness disabled:
 
 ```toml
 [dev-dependencies]
-tourbillon = "0.1"
+tourbillon = "0.2"
 
 [[bench]]
 name = "example"
@@ -139,7 +139,7 @@ Dev-dependencies do not resolve inside `src/`, so use the optional regular depen
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.1", optional = true }
+tourbillon = { version = "0.2", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]

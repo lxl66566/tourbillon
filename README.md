@@ -17,7 +17,7 @@ Add `tourbillon` to `Cargo.toml` and disable the default test harness for your b
 
 ```toml
 [dev-dependencies]
-tourbillon = "0.1"
+tourbillon = "0.2"
 
 [[bench]]
 name = "example"
@@ -139,7 +139,7 @@ Dev-dependencies are not visible inside `src/`. Use an optional dependency behin
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.1", optional = true }
+tourbillon = { version = "0.2", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]

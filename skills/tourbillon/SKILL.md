@@ -38,7 +38,7 @@ Dev-dependencies do not resolve in `src/`, so use the optional-dep pattern:
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.1", optional = true }
+tourbillon = { version = "0.2", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]
