@@ -133,6 +133,22 @@ fn main() {
 
 The first routine is the candidate, the second the baseline; the report carries a dedicated A/B table with the interleaved ratio and verdict, and pairs gate `cargo bench` with exit 1 on regression. As with the setup forms, pick the pair form by input mutability: `ab_pair` for read-only bodies, `ab_pair_mut` for bodies that modify their input.
 
+### Throughput
+
+Attach per-iteration work volume to display a `throughput` column (SI 1000-based: `B/s`..`PB/s` or `elem/s`..`Pelem/s`) in the table and a `throughput` object (`unit`, `count`, `per_sec`) in JSON output. The column appears only when at least one bench declares throughput.
+
+```rust
+// Attribute form: `bytes` or `elements` (mutually exclusive, const u64 expression).
+#[tourbillon::bench(bytes = 8192 * 8)]
+fn sum_u64s() {
+    /* ... */
+}
+
+// Programmatic form: chain `.throughput(...)` on `BenchSpec` or `AbPairSpec`.
+let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
+    .throughput(tourbillon::Throughput::Elements(65_536));
+```
+
 ### Benching private functions in `src/`
 
 Dev-dependencies are not visible inside `src/`. Use an optional dependency behind a feature flag instead:

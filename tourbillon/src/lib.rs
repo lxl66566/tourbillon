@@ -93,7 +93,7 @@ pub use crate::{
     error::Error,
     types::{
         AbOutcome, BenchFn, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Estimate,
-        MeasureConfig, Note, SampleSet, Verdict,
+        MeasureConfig, Note, SampleSet, Throughput, Verdict,
     },
 };
 
@@ -113,6 +113,8 @@ pub struct BenchSpec {
     pub group: Vec<String>,
     /// Tags reserved for filtering (no v1 CLI effect).
     pub tags: Vec<String>,
+    /// Optional per-iteration work volume for throughput reporting.
+    pub throughput: Option<Throughput>,
     runner: Box<dyn FnOnce() -> Body>,
     /// Clone probe of a cloning shared-input entry (DESIGN section 4.4):
     /// the start thunk joins the built input, and one call of the
@@ -127,9 +129,17 @@ impl BenchSpec {
             id: id.to_owned(),
             group: Vec::new(),
             tags: Vec::new(),
+            throughput: None,
             runner,
             clone_probe: None,
         }
+    }
+
+    /// Attach per-iteration throughput volume to this benchmark.
+    #[must_use]
+    pub fn throughput(mut self, throughput: Throughput) -> Self {
+        self.throughput = Some(throughput);
+        self
     }
 }
 
@@ -197,6 +207,7 @@ where
         id: id.to_owned(),
         group: Vec::new(),
         tags: Vec::new(),
+        throughput: None,
         runner: Box::new(move || {
             input.get();
             Box::new(move || routine(std::hint::black_box(input.get()))) as Body
@@ -291,6 +302,9 @@ pub struct AbPairSpec {
     pub id: String,
     /// Group path of the pair and both arms.
     pub group: Vec<String>,
+    /// Optional per-iteration work volume for throughput reporting (applies to
+    /// the pair and both arms).
+    pub throughput: Option<Throughput>,
     candidate: StartBody,
     baseline: StartBody,
     /// Clone probes of the two arms (DESIGN section 4.4). Both arms
@@ -300,6 +314,15 @@ pub struct AbPairSpec {
     candidate_probe: Option<StartBody>,
     baseline_probe: Option<StartBody>,
     pair: StartPair,
+}
+
+impl AbPairSpec {
+    /// Attach per-iteration throughput volume to this A/B pair and both arms.
+    #[must_use]
+    pub fn throughput(mut self, throughput: Throughput) -> Self {
+        self.throughput = Some(throughput);
+        self
+    }
 }
 
 /// Start thunk of one arm: build (or join) the shared input once at entry
@@ -394,6 +417,7 @@ where
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
+        throughput: None,
         candidate: arm_start(Arc::clone(&input), cand),
         baseline: arm_start(Arc::clone(&input), base),
         candidate_probe: None,
@@ -437,6 +461,7 @@ where
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
+        throughput: None,
         candidate: arm_start_mut(Arc::clone(&input), Arc::clone(&cand)),
         baseline: arm_start_mut(Arc::clone(&input), Arc::clone(&base)),
         candidate_probe: Some(clone_probe_start(Arc::clone(&input))),
@@ -588,11 +613,17 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 id,
                 group,
                 tags: _,
+                throughput,
                 runner,
                 clone_probe,
             } = spec;
             benches.push(PlannedBench {
-                meta: BenchMeta { id, group, index },
+                meta: BenchMeta {
+                    id,
+                    group,
+                    index,
+                    throughput,
+                },
                 start: runner,
                 clone_probe,
             });
@@ -611,6 +642,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     id: format!("{}/{}", spec.id, suffix),
                     group: spec.group.clone(),
                     index: __private::next_index(),
+                    throughput: spec.throughput,
                 };
                 let candidate = arm("candidate");
                 let baseline = arm("baseline");
@@ -627,6 +659,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 let AbPairSpec {
                     id,
                     group,
+                    throughput,
                     candidate: _,
                     baseline: _,
                     candidate_probe: _,
@@ -638,6 +671,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                         id,
                         group,
                         index: 0,
+                        throughput,
                     },
                     candidate,
                     baseline,
@@ -886,6 +920,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 id: meta.id.as_str(),
                 outcome,
                 comparison: comparison.as_ref(),
+                throughput: meta.throughput,
             })
             .collect();
         let doc = json::run_document_with_ab(&info, &entries, &ab_rows);

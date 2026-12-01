@@ -23,6 +23,8 @@ use syn::{
 /// Options:
 /// - `name = "x"`: bench name (default: the fn name)
 /// - `tags = ["a", "b"]`: stored, reserved for filtering (no v1 CLI effect)
+/// - `bytes = <const u64 expr>`: bytes processed per iteration for throughput reporting
+/// - `elements = <const u64 expr>`: elements processed per iteration for throughput reporting
 /// - `args = [expr, ...]`: one entry per value; each call receives the value as its sole argument,
 ///   entry ids get a `/expr` suffix. Values are built once (lazily, on first use) and cloned per
 ///   execution, so the value type must be `Clone + 'static`
@@ -30,7 +32,7 @@ use syn::{
 ///   fn takes no runtime parameters, so values it needs are created inside its body (e.g.
 ///   `T::default()`)
 ///
-/// `args` and `types` are mutually exclusive.
+/// `args` and `types` are mutually exclusive; `bytes` and `elements` are mutually exclusive.
 #[proc_macro_attribute]
 pub fn bench(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_bench(attr.into(), item.into())
@@ -53,12 +55,19 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
         .map_or_else(|err| err.to_compile_error().into(), Into::into)
 }
 
+/// Parsed `#[bench]` throughput option.
+enum ThroughputOption {
+    Bytes(Expr),
+    Elements(Expr),
+}
+
 /// Parsed `#[bench]` options.
 struct BenchOptions {
     name: Option<LitStr>,
     tags: Vec<LitStr>,
     args: Option<Vec<Expr>>,
     types: Option<Vec<Type>>,
+    throughput: Option<ThroughputOption>,
 }
 
 /// Parsed `#[bench_group]` options.
@@ -76,6 +85,7 @@ impl BenchOptions {
             tags: Vec::new(),
             args: None,
             types: None,
+            throughput: None,
         };
         for meta in metas {
             let Meta::NameValue(nv) = &meta else {
@@ -132,10 +142,31 @@ impl BenchOptions {
                     }
                     options.types = Some(types);
                 },
+                "bytes" => {
+                    if options.throughput.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            meta,
+                            "`bytes` and `elements` are mutually exclusive and may only be \
+                             specified once",
+                        ));
+                    }
+                    options.throughput = Some(ThroughputOption::Bytes(nv.value.clone()));
+                },
+                "elements" => {
+                    if options.throughput.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            meta,
+                            "`bytes` and `elements` are mutually exclusive and may only be \
+                             specified once",
+                        ));
+                    }
+                    options.throughput = Some(ThroughputOption::Elements(nv.value.clone()));
+                },
                 _ => {
                     return Err(syn::Error::new_spanned(
                         meta,
-                        "unknown bench option; expected `name`, `tags`, `args`, or `types`",
+                        "unknown bench option; expected `name`, `tags`, `args`, `types`, `bytes`, \
+                         or `elements`",
                     ));
                 },
             }
@@ -357,6 +388,15 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
     };
 
     let tags = tags_expr(&options.tags);
+    let throughput = match &options.throughput {
+        Some(ThroughputOption::Bytes(expr)) => {
+            quote!(::core::option::Option::Some(::tourbillon::Throughput::Bytes(#expr)))
+        },
+        Some(ThroughputOption::Elements(expr)) => {
+            quote!(::core::option::Option::Some(::tourbillon::Throughput::Elements(#expr)))
+        },
+        None => quote!(::core::option::Option::None),
+    };
     let mut fns = Vec::with_capacity(entries.len());
     let mut registers = Vec::with_capacity(entries.len());
     for entry in &entries {
@@ -368,6 +408,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                 module_path: ::core::module_path!(),
                 name: #id,
                 tags: #tags,
+                throughput: #throughput,
                 f: #name,
             }
         });

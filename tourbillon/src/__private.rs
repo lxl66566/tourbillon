@@ -18,6 +18,8 @@ pub struct RawBench {
     pub name: &'static str,
     /// Tags declared on the bench.
     pub tags: &'static [&'static str],
+    /// Optional per-iteration work volume for throughput reporting.
+    pub throughput: Option<crate::types::Throughput>,
     /// Erased entry point; see `RegistryEntry::f` for the calling convention.
     pub f: fn(&mut dyn FnMut()),
 }
@@ -157,12 +159,20 @@ pub fn next_index() -> usize {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __tourbillon_register_bench {
-    (module_path: $module_path:expr,name: $name:expr,tags: $tags:expr,f: $f:expr $(,)?) => {
+    (
+        module_path:
+        $module_path:expr,name:
+        $name:expr,tags:
+        $tags:expr,throughput:
+        $throughput:expr,f:
+        $f:expr $(,)?
+    ) => {
         const _: () = {
             static RAW: $crate::__private::RawBench = $crate::__private::RawBench {
                 module_path: $module_path,
                 name: $name,
                 tags: $tags,
+                throughput: $throughput,
                 f: $f,
             };
 

@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 
 use crate::types::{
     AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, MeasureConfig, Note,
-    Verdict,
+    Throughput, Verdict,
 };
 
 /// Current run-document schema version.
@@ -59,6 +59,8 @@ pub struct ReportEntry<'a> {
     pub id: &'a str,
     pub outcome: &'a BenchOutcome,
     pub comparison: Option<&'a ComparisonOutcome>,
+    /// Optional per-iteration work volume for throughput reporting.
+    pub throughput: Option<Throughput>,
 }
 
 /// Build the run document (DESIGN section 7.2).
@@ -95,7 +97,11 @@ pub fn run_document_with_ab(
         "results": entries.iter().map(result_value).collect::<Vec<_>>(),
     });
     if !ab.is_empty() {
-        doc["ab"] = Value::Array(ab.iter().map(|(_, outcome)| ab_value(outcome)).collect());
+        doc["ab"] = Value::Array(
+            ab.iter()
+                .map(|(meta, outcome)| ab_value(meta.throughput, outcome))
+                .collect(),
+        );
     }
     doc
 }
@@ -121,6 +127,10 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         },
         "note": note_value(outcome.note),
     });
+    if let Some(tp) = entry.throughput {
+        let per_sec = if outcome.note == Note::TooFast { None } else { tp.per_sec(estimate.mean) };
+        value["throughput"] = throughput_value(tp, per_sec);
+    }
     if let Some(share) = outcome.clone_share {
         // Percent units, matching the document's `pct` fields; the
         // persisted record stores the fraction (DESIGN section 4.4).
@@ -181,12 +191,24 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
     })
 }
 
+fn throughput_value(tp: Throughput, per_sec: Option<f64>) -> Value {
+    let (unit, count) = match tp {
+        Throughput::Bytes(n) => ("bytes", n),
+        Throughput::Elements(n) => ("elements", n),
+    };
+    json!({
+        "unit": unit,
+        "count": count,
+        "per_sec": per_sec,
+    })
+}
+
 /// A/B pair record in the run document (DESIGN section 5.5). The raw
 /// per-pair sample arrays are included — unlike comparison records, the
 /// pair's raw data persists nowhere else (the arms store their own solo
 /// samples; the ratio is always re-measured).
-fn ab_value(outcome: &AbOutcome) -> Value {
-    json!({
+fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
+    let mut value = json!({
         "id": outcome.id,
         "candidate": outcome.candidate,
         "baseline": outcome.baseline,
@@ -202,7 +224,11 @@ fn ab_value(outcome: &AbOutcome) -> Value {
         "pairs": outcome.pairs,
         "cand_samples": outcome.cand_samples,
         "base_samples": outcome.base_samples,
-    })
+    });
+    if let Some(tp) = throughput {
+        value["throughput"] = throughput_value(tp, tp.per_sec(outcome.cand_mean));
+    }
+    value
 }
 
 /// Write the run document to `path`: `"-"` writes compact JSON to stdout,
@@ -327,11 +353,13 @@ mod tests {
                 id: "sort/quick",
                 outcome: &outcome(Note::Imprecise),
                 comparison: None,
+                throughput: None,
             },
             ReportEntry {
                 id: "sort/insertion",
                 outcome: &outcome(Note::Cached),
                 comparison: Some(&comparison),
+                throughput: None,
             },
         ];
         let info = RunInfo {
@@ -400,6 +428,7 @@ mod tests {
                 id: ab.id.clone(),
                 group: vec!["sort".to_owned()],
                 index: 7,
+                throughput: None,
             },
             ab,
         )];
@@ -407,6 +436,7 @@ mod tests {
             id: "bench",
             outcome: &outcome(Note::None),
             comparison: None,
+            throughput: None,
         }];
         let info = RunInfo {
             session_start: None,
@@ -459,11 +489,13 @@ mod tests {
                 id: "setup/heavy",
                 outcome: &shared,
                 comparison: None,
+                throughput: None,
             },
             ReportEntry {
                 id: "plain",
                 outcome: &outcome(Note::None),
                 comparison: None,
+                throughput: None,
             },
         ];
         let info = RunInfo {
@@ -490,6 +522,7 @@ mod tests {
             id: "bench",
             outcome: &outcome(Note::None),
             comparison: None,
+            throughput: None,
         }];
         let info = RunInfo {
             session_start: None,
@@ -508,6 +541,47 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throughput_is_optional_and_carries_unit_count_and_rate() {
+        let mut out = outcome(Note::None);
+        out.estimate.mean = 1000.0; // 1 µs/iter
+        let entries = [
+            ReportEntry {
+                id: "hash/bytes",
+                outcome: &out,
+                comparison: None,
+                throughput: Some(Throughput::Bytes(4096)),
+            },
+            ReportEntry {
+                id: "hash/elems",
+                outcome: &out,
+                comparison: None,
+                throughput: Some(Throughput::Elements(100)),
+            },
+            ReportEntry {
+                id: "plain",
+                outcome: &out,
+                comparison: None,
+                throughput: None,
+            },
+        ];
+        let info = RunInfo {
+            session_start: None,
+            fingerprint: None,
+            config: config(),
+            compare_baseline: None,
+        };
+        let doc = run_document(&info, &entries);
+        let results = doc["results"].as_array().expect("results");
+        assert_eq!(results[0]["throughput"]["unit"], "bytes");
+        assert_eq!(results[0]["throughput"]["count"], 4096);
+        assert_eq!(results[0]["throughput"]["per_sec"], 4_096_000_000.0);
+        assert_eq!(results[1]["throughput"]["unit"], "elements");
+        assert_eq!(results[1]["throughput"]["count"], 100);
+        assert_eq!(results[1]["throughput"]["per_sec"], 100_000_000.0);
+        assert!(results[2].get("throughput").is_none());
     }
 
     #[test]

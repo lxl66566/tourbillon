@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use crate::{
     __private::{bench_raws, group_raws},
-    types::BenchMeta,
+    types::{BenchMeta, Throughput},
 };
 
 /// One collected benchmark.
@@ -24,6 +24,8 @@ pub struct RegistryEntry {
     /// Tags declared on the bench and its enclosing groups; stored, reserved
     /// for filtering, no CLI effect in v1.
     pub tags: Vec<String>,
+    /// Optional per-iteration work volume for throughput reporting.
+    pub throughput: Option<Throughput>,
     /// Erased entry point; one call performs one execution of the bench
     /// body.
     ///
@@ -47,6 +49,7 @@ impl RegistryEntry {
             id: self.id.clone(),
             group: self.group.clone(),
             index: self.index,
+            throughput: self.throughput,
         }
     }
 
@@ -120,6 +123,7 @@ fn compose() -> Vec<RegistryEntry> {
                 id,
                 group,
                 tags,
+                throughput: bench.raw.throughput,
                 f: bench.raw.f,
                 index: bench.index,
             }

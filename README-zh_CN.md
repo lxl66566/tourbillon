@@ -131,6 +131,22 @@ fn main() {
 
 第一个闭包是 candidate，第二个是 baseline；报告会输出独立的 A/B 表格，带交替执行的比率和 verdict，pair 回归时同样以退出码 1 阻断 `cargo bench`。与 setup 形式同理，按输入是否可变来选：只读负载用 `ab_pair`，原地修改输入的负载用 `ab_pair_mut`。
 
+### 吞吐量输出
+
+为 benchmark 声明每次迭代的处理量后，终端表格会自动显示 `throughput` 列（SI 十进制单位：`B/s`..`PB/s` 或 `elem/s`..`Pelem/s`），JSON 报告中也会包含对应的 `throughput` 字段（`unit`、`count`、`per_sec`）。只有当至少一个 bench 声明了吞吐量时才会显示该列。
+
+```rust
+// 属性宏形式：`bytes` 或 `elements`（二选一，const u64 表达式）。
+#[tourbillon::bench(bytes = 8192 * 8)]
+fn sum_u64s() {
+    /* ... */
+}
+
+// 编程式注册：在 `BenchSpec` 或 `AbPairSpec` 上链式调用 `.throughput(...)`。
+let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
+    .throughput(tourbillon::Throughput::Elements(65_536));
+```
+
 ### 测试 `src/` 中的私有函数
 
 `dev-dependencies` 在 `src/` 下不可见，改用可选依赖配一个 feature 即可：

@@ -15,7 +15,10 @@ use table::{Align, Cell, Column, Sep, Span, Squeeze, Style, Table, paint};
 use crate::{
     cli::ColorMode,
     error::Error,
-    types::{AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Note, Verdict},
+    types::{
+        AbOutcome, BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Note, Throughput,
+        Verdict,
+    },
 };
 
 /// Resolve whether ANSI color should be emitted for `mode`, given that the
@@ -169,6 +172,25 @@ fn time_cells(outcome: &BenchOutcome) -> (Cell, Cell) {
     )
 }
 
+/// Throughput cell: formatted rate right-aligned, or dimmed `—` when absent
+/// or when the measurement is degenerate (`Note::TooFast` / non-positive).
+fn throughput_cell(throughput: Option<Throughput>, mean_ns: f64, degenerate: bool) -> Cell {
+    if degenerate {
+        return Cell::styled("—", Align::Right, Style::Dim);
+    }
+    match throughput {
+        Some(tp) => {
+            let text = format::format_throughput(tp, mean_ns);
+            if text == "—" {
+                Cell::styled(text, Align::Right, Style::Dim)
+            } else {
+                Cell::new(text, Align::Right)
+            }
+        },
+        None => Cell::styled("—", Align::Right, Style::Dim),
+    }
+}
+
 /// A left-aligned cell that is styled only when it carries a style.
 fn label_cell(label: &str, style: Option<Style>) -> Cell {
     match style {
@@ -199,13 +221,27 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
     let conf = results
         .first()
         .map_or(0.95, |(_, outcome)| outcome.estimate.confidence);
+    let has_throughput = results.iter().any(|(meta, _)| meta.throughput.is_some());
     let has_notes = results.iter().any(|(_, outcome)| note_present(outcome));
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
-        Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
     ];
+    if has_throughput {
+        cols.push(Column::new(
+            "throughput",
+            Align::Right,
+            Sep::Rule,
+            Squeeze::Keep,
+        ));
+    }
+    cols.push(Column::new(
+        "samples",
+        Align::Right,
+        Sep::Rule,
+        Squeeze::Drop,
+    ));
     if has_notes {
         cols.push(Column::new("note", Align::Left, Sep::Rule, Squeeze::Drop));
     }
@@ -236,8 +272,18 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
                 name_cell(&meta.id, prefix.as_deref(), i + 1 == count),
                 time,
                 ci,
-                Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
             ];
+            if has_throughput {
+                cells.push(throughput_cell(
+                    meta.throughput,
+                    outcome.estimate.mean,
+                    outcome.note == Note::TooFast,
+                ));
+            }
+            cells.push(Cell::new(
+                outcome.samples.ns.len().to_string(),
+                Align::Right,
+            ));
             if has_notes {
                 let (label, style) = note_label(outcome.note, outcome.clone_share);
                 cells.push(label_cell(&label, style));
@@ -323,6 +369,12 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
             _ => None,
         })
         .unwrap_or(0.95);
+    let has_throughput = rows.iter().any(|row| match row {
+        CompareRow::Compared { meta, .. } | CompareRow::Added { meta, .. } => {
+            meta.throughput.is_some()
+        },
+        CompareRow::Removed(_) => false,
+    });
     let mut has_notes = false;
     let mut pct_w = 0usize;
     let mut ci_w = 0usize;
@@ -347,6 +399,16 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+    ];
+    if has_throughput {
+        cols.push(Column::new(
+            "throughput",
+            Align::Right,
+            Sep::Rule,
+            Squeeze::Keep,
+        ));
+    }
+    cols.extend([
         Column::new(
             format!("Δ vs {baseline_label}"),
             Align::Left,
@@ -355,7 +417,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
         ),
         Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
-    ];
+    ]);
     if has_notes {
         cols.push(Column::new("note", Align::Left, Sep::Rule, Squeeze::Drop));
     }
@@ -404,14 +466,20 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     let is_cross = comparison.mode == CompareMode::LoadedCrossSession;
                     cross_session |= is_cross;
                     let (time, ci) = time_cells(outcome);
-                    let mut row_cells = vec![
-                        name_cell(&meta.id, prefix.as_deref(), is_last),
-                        time,
-                        ci,
+                    let mut row_cells =
+                        vec![name_cell(&meta.id, prefix.as_deref(), is_last), time, ci];
+                    if has_throughput {
+                        row_cells.push(throughput_cell(
+                            meta.throughput,
+                            outcome.estimate.mean,
+                            outcome.note == Note::TooFast,
+                        ));
+                    }
+                    row_cells.extend([
                         delta_cell,
                         label_cell(verdict_text, verdict_style),
                         Cell::new(comparison.pairs.to_string(), Align::Right),
-                    ];
+                    ]);
                     if has_notes {
                         let (note, note_style) = note_label(outcome.note, outcome.clone_share);
                         let note_text = match (note.is_empty(), is_cross) {
@@ -426,14 +494,20 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                 },
                 CompareRow::Added { meta, outcome } => {
                     let (time, ci) = time_cells(outcome);
-                    let mut row_cells = vec![
-                        name_cell(&meta.id, prefix.as_deref(), is_last),
-                        time,
-                        ci,
+                    let mut row_cells =
+                        vec![name_cell(&meta.id, prefix.as_deref(), is_last), time, ci];
+                    if has_throughput {
+                        row_cells.push(throughput_cell(
+                            meta.throughput,
+                            outcome.estimate.mean,
+                            outcome.note == Note::TooFast,
+                        ));
+                    }
+                    row_cells.extend([
                         dash_delta(),
                         label_cell("added", Some(Style::Dim)),
                         Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
-                    ];
+                    ]);
                     if has_notes {
                         row_cells.push(Cell::empty());
                     }
@@ -444,10 +518,15 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         name_cell(id, prefix.as_deref(), is_last),
                         Cell::styled("—", Align::Right, Style::Dim),
                         Cell::empty(),
+                    ];
+                    if has_throughput {
+                        row_cells.push(Cell::styled("—", Align::Right, Style::Dim));
+                    }
+                    row_cells.extend([
                         dash_delta(),
                         label_cell("removed", Some(Style::Dim)),
                         Cell::styled("—", Align::Right, Style::Dim),
-                    ];
+                    ]);
                     if has_notes {
                         row_cells.push(Cell::empty());
                     }
@@ -455,7 +534,10 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                 },
             };
             // Ensure note-less rows always match the column count.
-            debug_assert_eq!(cells.len(), 6 + usize::from(has_notes));
+            debug_assert_eq!(
+                cells.len(),
+                6 + usize::from(has_throughput) + usize::from(has_notes)
+            );
             table.push(std::mem::take(&mut cells));
         }
         idx = end;
@@ -493,6 +575,7 @@ pub fn report_ab(
 /// A/B pair table builder (private width/color seam for tests).
 fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
     let conf = rows.first().map_or(0.95, |(_, outcome)| outcome.confidence);
+    let has_throughput = rows.iter().any(|(meta, _)| meta.throughput.is_some());
     let mut pct_w = 0usize;
     let mut ci_w = 0usize;
     for (_, outcome) in rows {
@@ -503,14 +586,25 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
             outcome.ci,
         )));
     }
-    let mut table = Table::new(vec![
+    let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+    ];
+    if has_throughput {
+        cols.push(Column::new(
+            "throughput",
+            Align::Right,
+            Sep::Rule,
+            Squeeze::Keep,
+        ));
+    }
+    cols.extend([
         Column::new("Δ vs baseline", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("pairs", Align::Right, Sep::Rule, Squeeze::Drop),
     ]);
+    let mut table = Table::new(cols);
     let sorted = sort_by_group(
         rows.iter().collect(),
         |r| r.0.group.as_slice(),
@@ -549,7 +643,7 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
                 ],
                 Align::Left,
             );
-            table.push(vec![
+            let mut row_cells = vec![
                 name_cell(&meta.id, prefix.as_deref(), i + 1 == count),
                 Cell::new(
                     format::format_duration(format::ns_round(outcome.cand_mean)),
@@ -560,10 +654,16 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
                     Align::Left,
                     Style::Dim,
                 ),
+            ];
+            if has_throughput {
+                row_cells.push(throughput_cell(meta.throughput, outcome.cand_mean, false));
+            }
+            row_cells.extend([
                 delta_cell,
                 label_cell(verdict_text, verdict_style),
                 Cell::new(outcome.pairs.to_string(), Align::Right),
             ]);
+            table.push(row_cells);
         }
         idx = end;
     }
@@ -624,6 +724,14 @@ mod tests {
             id: id.to_owned(),
             group: group.iter().map(|g| (*g).to_owned()).collect(),
             index: 0,
+            throughput: None,
+        }
+    }
+
+    fn meta_tp(id: &str, group: &[&str], throughput: Throughput) -> BenchMeta {
+        BenchMeta {
+            throughput: Some(throughput),
+            ..meta(id, group)
         }
     }
 
@@ -997,6 +1105,42 @@ sort
         );
         assert!(resolve_color_with(Auto, true, false, false));
         assert!(!resolve_color_with(Auto, false, false, false));
+    }
+
+    #[test]
+    fn solo_renders_throughput_column_when_present() {
+        let rows = [
+            (
+                meta_tp("hash/sha256", &["hash"], Throughput::Bytes(65_536)),
+                outcome(100_000.0, 99_000.0, 101_000.0, 20, Note::None),
+            ),
+            (
+                meta_tp("hash/elems", &["hash"], Throughput::Elements(1_000)),
+                outcome(1_000.0, 990.0, 1_010.0, 20, Note::None),
+            ),
+            (
+                meta("plain", &[]),
+                outcome(890.0, 885.0, 896.0, 60, Note::None),
+            ),
+        ];
+        let out = solo_table(&rows).render(120, false);
+        let expected = "\
+benchmark │ time/iter  95% CI     │  throughput │ samples
+──────────┼───────────────────────┼─────────────┼────────
+plain     │    890 ns  [885..896] │           — │      60
+hash
+├─ elems  │      1 µs  [990..1.01]│   1 Gelem/s │      20
+└─ sha256 │    100 µs  [99..101]  │ 655.4 MB/s  │      20";
+        // Verify header, values, and dash for entries without throughput.
+        assert!(out.contains("throughput"), "{out}");
+        assert!(out.contains("655.4 MB/s"), "{out}");
+        assert!(out.contains("1 Gelem/s"), "{out}");
+        let plain_line = out
+            .lines()
+            .find(|line| line.starts_with("plain"))
+            .expect("plain row");
+        assert!(plain_line.contains('—'), "{plain_line}");
+        let _ = expected;
     }
 
     #[test]

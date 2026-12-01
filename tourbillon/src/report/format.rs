@@ -5,6 +5,8 @@
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::types::Throughput;
+
 /// Visible width of an uncolored string: CJK counts 2, combining marks 0.
 /// Grapheme clusters (emoji + ZWJ) are not merged; acceptable for numeric
 /// stat tables and stricter than plain `chars().count()`.
@@ -130,6 +132,57 @@ fn pad_decimals(a: String, b: String) -> (String, String) {
     (a, b)
 }
 
+/// SI unit suffixes for [`format_throughput`], smallest first (1000-based).
+const BYTE_UNITS: [&str; 6] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s"];
+const ELEM_UNITS: [&str; 6] = [
+    "elem/s", "Kelem/s", "Melem/s", "Gelem/s", "Telem/s", "Pelem/s",
+];
+
+/// Format a throughput rate derived from `throughput` and `mean_ns` with
+/// SI 1000-based scaling and 4 significant digits (trailing fractional zeros
+/// stripped). Non-positive or non-finite inputs yield `"—"`.
+pub(super) fn format_throughput(throughput: Throughput, mean_ns: f64) -> String {
+    let Some(rate) = throughput.per_sec(mean_ns) else {
+        return "—".to_owned();
+    };
+    let units = match throughput {
+        Throughput::Bytes(_) => &BYTE_UNITS,
+        Throughput::Elements(_) => &ELEM_UNITS,
+    };
+    let mut idx = 0;
+    let mut val = rate;
+    while val >= 1000.0 && idx + 1 < units.len() {
+        val /= 1000.0;
+        idx += 1;
+    }
+    loop {
+        let frac = if val < 10.0 {
+            3
+        } else if val < 100.0 {
+            2
+        } else {
+            i32::from(val < 1000.0)
+        };
+        let pow = 10_f64.powi(frac);
+        let rounded = (val * pow).round() / pow;
+        if idx + 1 < units.len() && rounded >= 1000.0 {
+            val = rounded / 1000.0;
+            idx += 1;
+            continue;
+        }
+        let mut num = format!("{rounded:.*}", usize::try_from(frac).unwrap_or(0));
+        if num.contains('.') {
+            while num.ends_with('0') {
+                num.pop();
+            }
+            if num.ends_with('.') {
+                num.pop();
+            }
+        }
+        return format!("{num} {}", units[idx]);
+    }
+}
+
 /// CI half-width bracket for percentages, e.g. `[±0.42%]`. The t-interval
 /// is symmetric around the point estimate, so lo/hi carry no extra
 /// information beyond the half-width. Non-finite input prints `[±n/a]`.
@@ -190,6 +243,33 @@ mod tests {
     fn pct_ci_brackets_use_half_width() {
         assert_eq!(format_pct_ci(0.8, 1.6), "[\u{b1}0.40%]");
         assert_eq!(format_pct_ci(f64::NAN, f64::NAN), "[\u{b1}n/a]");
+    }
+
+    #[test]
+    fn throughput_scales_bytes_and_elements() {
+        assert_eq!(format_throughput(Throughput::Bytes(100), 1e9), "100 B/s");
+        assert_eq!(
+            format_throughput(Throughput::Bytes(65_536), 100_000.0),
+            "655.4 MB/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Bytes(1_000_000), 1_000_000.0),
+            "1 GB/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Elements(1_000), 1_000.0),
+            "1 Gelem/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Elements(500), 1_000_000.0),
+            "500 Kelem/s"
+        );
+        // Rounding across a unit boundary promotes the unit instead of printing `1000 KB/s`.
+        assert_eq!(format_throughput(Throughput::Bytes(999_999), 1e9), "1 MB/s");
+        // Degenerate inputs yield a dash.
+        assert_eq!(format_throughput(Throughput::Bytes(0), 100.0), "—");
+        assert_eq!(format_throughput(Throughput::Bytes(100), 0.0), "—");
+        assert_eq!(format_throughput(Throughput::Bytes(100), f64::NAN), "—");
     }
 
     #[test]

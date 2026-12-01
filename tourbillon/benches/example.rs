@@ -19,7 +19,7 @@ fn popcount() {
     black_box(black_box(0xdead_beef_u64).count_ones());
 }
 
-#[tourbillon::bench]
+#[tourbillon::bench(bytes = 8192 * 8)]
 fn sum_u64s() {
     static DATA: LazyLock<Vec<u64>> = LazyLock::new(|| (0..8192u64).map(|i| i * 2 / 3).collect());
     black_box(DATA.iter().sum::<u64>());
@@ -89,13 +89,16 @@ fn main() {
     // loop, the body borrows the input per execution (read-only bodies
     // take a reference; nothing is cloned inside the timing loop).
     let programmatic = tourbillon::RegistryBuilder::new()
-        .bench(tourbillon::bench_with_setup(
-            "setup_sum",
-            || (0..65_536u32).map(u64::from).collect::<Vec<u64>>(),
-            |data: &Vec<u64>| {
-                black_box(data.iter().sum::<u64>());
-            },
-        ))
+        .bench(
+            tourbillon::bench_with_setup(
+                "setup_sum",
+                || (0..65_536u32).map(u64::from).collect::<Vec<u64>>(),
+                |data: &Vec<u64>| {
+                    black_box(data.iter().sum::<u64>());
+                },
+            )
+            .throughput(tourbillon::Throughput::Elements(65_536)),
+        )
         // A/B pair of two implementations of the same read-only workload
         // (`sum`'s loop vs the iterator sum): routines take a reference
         // to one shared input, so the clone cost never enters the

@@ -157,6 +157,41 @@ pub struct MeasureConfig {
     pub noise_threshold: f64,
 }
 
+/// Per-iteration work volume used to derive throughput from the measured
+/// time/iter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Throughput {
+    /// Bytes processed per iteration (SI 1000-based: B/s, KB/s, MB/s, GB/s, TB/s).
+    Bytes(u64),
+    /// Elements processed per iteration (SI 1000-based: elem/s, Kelem/s, Melem/s, Gelem/s,
+    /// Telem/s).
+    Elements(u64),
+}
+
+impl Throughput {
+    /// Work volume per iteration.
+    #[must_use]
+    pub const fn count(self) -> u64 {
+        match self {
+            Self::Bytes(n) | Self::Elements(n) => n,
+        }
+    }
+
+    /// Throughput rate (units per second) for a per-iteration mean in
+    /// nanoseconds. Returns `None` when the count is zero or `mean_ns` is
+    /// non-positive or non-finite.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn per_sec(self, mean_ns: f64) -> Option<f64> {
+        let count = self.count();
+        if count == 0 || !mean_ns.is_finite() || mean_ns <= 0.0 {
+            return None;
+        }
+        let rate = count as f64 * 1e9 / mean_ns;
+        rate.is_finite().then_some(rate)
+    }
+}
+
 /// Identity of one benchmark within a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchMeta {
@@ -166,6 +201,8 @@ pub struct BenchMeta {
     pub group: Vec<String>,
     /// Registration order within the binary.
     pub index: usize,
+    /// Optional per-iteration work volume for throughput reporting.
+    pub throughput: Option<Throughput>,
 }
 
 /// Erased benchmark body passed to the engine as a plain mutable callable.

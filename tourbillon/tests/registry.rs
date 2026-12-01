@@ -7,10 +7,19 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use tourbillon::registry::{self, RegistryEntry};
+use tourbillon::{
+    Throughput,
+    registry::{self, RegistryEntry},
+};
 
 #[tourbillon::bench]
 fn plain() {}
+
+#[tourbillon::bench(bytes = 4096)]
+fn with_bytes() {}
+
+#[tourbillon::bench(elements = 1024)]
+fn with_elements() {}
 
 #[tourbillon::bench(name = "renamed", tags = ["slow", "nightly"])]
 fn named() {}
@@ -61,6 +70,8 @@ fn registers_every_attribute_entry() {
     let ids: Vec<&str> = registry::entries().map(|entry| entry.id.as_str()).collect();
     for expected in [
         "plain",
+        "with_bytes",
+        "with_elements",
         "renamed",
         "takes_value/10",
         "takes_value/100",
@@ -73,7 +84,21 @@ fn registers_every_attribute_entry() {
     ] {
         assert!(ids.contains(&expected), "missing `{expected}` in {ids:?}");
     }
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 12);
+}
+
+#[test]
+fn throughput_attributes_attach_to_entries() {
+    assert_eq!(find("plain").throughput, None);
+    assert_eq!(find("with_bytes").throughput, Some(Throughput::Bytes(4096)));
+    assert_eq!(
+        find("with_elements").throughput,
+        Some(Throughput::Elements(1024))
+    );
+    assert_eq!(
+        find("with_bytes").meta().throughput,
+        Some(Throughput::Bytes(4096))
+    );
 }
 
 #[test]
