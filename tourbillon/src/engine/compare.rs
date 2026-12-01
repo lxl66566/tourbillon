@@ -818,11 +818,11 @@ mod tests {
             }
         };
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":1}\n",
+            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"lazy\"}\n",
             "{\"type\":\"probe\",\"slice_ns\":1000000}\n",
             "{\"type\":\"done\"}\n",
         );
-        let (replies, result) = serve(script, &mut body);
+        let (replies, result) = serve(script, "lazy", &mut body);
         result.expect("serve ended cleanly on done");
         assert_eq!(replies.len(), 2);
         assert_eq!(kind(&replies[1]), "probe_result");
