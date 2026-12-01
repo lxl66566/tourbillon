@@ -252,6 +252,8 @@ sort
 
 Compare runs insert `Δ vs <fp>` and a verdict column after time/iter. Colors: green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color never` disables, `auto` follows the terminal. The note column appears only when at least one bench has one, and carries `imprecise` (cap hit), `too fast`, `cached`, and `†cross-session` (with a footer explaining the low-confidence caveat).
 
+On narrow terminals the table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80-column compare table with notes, the note column drops instead of the id column collapsing.
+
 Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, config, baseline), per-bench results with raw samples and provenance (`measured`/`cached`), and full comparison records. Field names are stable per schema version, so scripts can key on them.
 
 ## Flag reference

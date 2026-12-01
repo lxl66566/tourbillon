@@ -218,7 +218,7 @@ benchmark                      time/iter (95% CI)      Δ vs <fp-prefix>   verdi
 sort/quick/n=1000              890.1 ns [885..896]     +1.2% [±0.4%]      regressed  40
 ```
 
-`note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback). Group headers when ids form groups; long names truncated against terminal width, never wrapped. Sorted by group then name; `--sort time|name` optional post-v1.
+`note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback). Group headers when ids form groups; long names truncated against terminal width, never wrapped. Under width pressure whole low-value columns drop rightmost first (`note`, then `samples`) so the id column truncates last, with an 8-column floor. Sorted by group then name; `--sort time|name` optional post-v1.
 
 ### 7.2 JSON
 

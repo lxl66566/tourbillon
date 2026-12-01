@@ -10,7 +10,7 @@ mod table;
 
 use std::io::{self, IsTerminal, Write};
 
-use table::{Align, Cell, Column, Sep, Span, Style, Table, paint};
+use table::{Align, Cell, Column, Sep, Span, Squeeze, Style, Table, paint};
 
 use crate::{
     cli::ColorMode,
@@ -168,13 +168,13 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
         .iter()
         .any(|(_, outcome)| outcome.note != Note::None);
     let mut cols = vec![
-        Column::new("benchmark", Align::Left, Sep::Rule),
-        Column::new("time/iter", Align::Right, Sep::Rule),
-        Column::new(ci_header(conf), Align::Left, Sep::Gap),
-        Column::new("samples", Align::Right, Sep::Rule),
+        Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+        Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+        Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
     ];
     if has_notes {
-        cols.push(Column::new("note", Align::Left, Sep::Rule));
+        cols.push(Column::new("note", Align::Left, Sep::Rule, Squeeze::Drop));
     }
     let mut table = Table::new(cols);
     let rows = sort_by_group(
@@ -311,15 +311,20 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
     }
 
     let mut cols = vec![
-        Column::new("benchmark", Align::Left, Sep::Rule),
-        Column::new("time/iter", Align::Right, Sep::Rule),
-        Column::new(ci_header(conf), Align::Left, Sep::Gap),
-        Column::new(format!("Δ vs {baseline_label}"), Align::Left, Sep::Rule),
-        Column::new("verdict", Align::Left, Sep::Rule),
-        Column::new("samples", Align::Right, Sep::Rule),
+        Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+        Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+        Column::new(
+            format!("Δ vs {baseline_label}"),
+            Align::Left,
+            Sep::Rule,
+            Squeeze::Keep,
+        ),
+        Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
+        Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
     ];
     if has_notes {
-        cols.push(Column::new("note", Align::Left, Sep::Rule));
+        cols.push(Column::new("note", Align::Left, Sep::Rule, Squeeze::Drop));
     }
     let mut table = Table::new(cols);
     let sorted = sort_by_group(rows.iter().collect(), |r| r.keys().1, |r| r.keys().0);
@@ -472,6 +477,7 @@ pub fn report_error(out: &mut dyn Write, err: &Error, color: ColorMode) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::format::visible_width;
 
     fn meta(id: &str, group: &[&str]) -> BenchMeta {
         BenchMeta {
@@ -566,6 +572,53 @@ sort
     }
 
     #[test]
+    fn narrow_width_drops_note_then_samples_before_truncating_ids() {
+        let rows = [
+            (
+                meta("sort/quick/n=1000", &["sort"]),
+                outcome(890.0, 885.0, 896.0, 60, Note::None),
+            ),
+            (
+                meta("sort/insertion/n=1000", &["sort"]),
+                outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise),
+            ),
+            (
+                meta("plain_bench", &[]),
+                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::Cached),
+            ),
+        ];
+        // 60 columns: the note column drops, everything else stays.
+        let out = solo_table(&rows).render(60, false);
+        assert!(
+            out.contains("samples"),
+            "samples dropped before note:\n{out}"
+        );
+        assert!(
+            !out.contains("imprecise") && !out.contains("cached"),
+            "note column kept:\n{out}"
+        );
+        assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
+        // 50 columns: samples drop too, ids still intact.
+        let out = solo_table(&rows).render(50, false);
+        assert!(!out.contains("samples"), "samples kept:\n{out}");
+        assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
+        // 40 columns: only keep-columns remain, ids truncate last.
+        let out = solo_table(&rows).render(40, false);
+        assert!(
+            out.contains("├─ insertio…"),
+            "id column not truncated:\n{out}"
+        );
+        assert!(out.contains("benchmark"), "id header truncated:\n{out}");
+        for line in out.lines() {
+            assert!(
+                visible_width(line) <= 40,
+                "line exceeds terminal width ({}): {line:?}",
+                visible_width(line)
+            );
+        }
+    }
+
+    #[test]
     fn compare_marks_cross_session_and_verdicts() {
         let rows = [
             CompareRow::Compared {
@@ -589,6 +642,41 @@ sort
 └─ quick     │    890 ns  [885..896]     │ +1.23% [±0.40%] │ regressed │      40 │";
         assert_eq!(out, expected);
         assert!(cross, "footer requested");
+    }
+
+    #[test]
+    fn compare_on_80_columns_drops_note_and_keeps_ids() {
+        let rows = [
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+            CompareRow::Compared {
+                meta: meta("sort/insertion", &["sort"]),
+                outcome: outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::None),
+                comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
+            },
+        ];
+        let (table, cross) = compare_table(&rows, "abc123");
+        // Content width is 97 with the note column: at 80 the note column
+        // drops instead of the id header collapsing to `benchma…`.
+        let out = table.render(80, false);
+        assert!(out.contains("benchmark"), "id header truncated:\n{out}");
+        assert!(out.contains("└─ quick"), "id truncated:\n{out}");
+        assert!(
+            out.contains("samples"),
+            "samples dropped before note:\n{out}"
+        );
+        assert!(!out.contains("†cross-session"), "note column kept:\n{out}");
+        for line in out.lines() {
+            assert!(
+                visible_width(line) <= 80,
+                "line exceeds terminal width ({}): {line:?}",
+                visible_width(line)
+            );
+        }
+        assert!(cross, "footer still fires without the note column");
     }
 
     #[test]

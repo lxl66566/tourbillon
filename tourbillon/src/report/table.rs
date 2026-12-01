@@ -11,8 +11,9 @@
 //! two-space gap (`  `). Group headings span the row without empty pipe
 //! cells. Every box-drawing glyph comes from the single U+2500 light
 //! group so monospaced fonts align consistently. Columns size to their
-//! content; the first column shrinks only when the table would exceed
-//! the terminal width.
+//! content; under width pressure droppable columns ([`Squeeze::Drop`])
+//! are removed rightmost first, and only then does column 0 truncate
+//! with `…`.
 
 use unicode_width::UnicodeWidthChar;
 
@@ -58,21 +59,32 @@ impl Style {
 
 const RESET: &str = "\x1b[0m";
 
-/// Column specification: header label, default alignment, and leading
-/// separator.
+/// Width-pressure policy. When the content-sized table exceeds the
+/// terminal, `Drop` columns are removed whole (rightmost first) before
+/// the id column truncates; `Keep` columns never drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Squeeze {
+    Keep,
+    Drop,
+}
+
+/// Column specification: header label, default alignment, leading
+/// separator, and width-pressure policy.
 #[derive(Clone, Debug)]
 pub(super) struct Column {
     header: String,
     align: Align,
     sep: Sep,
+    squeeze: Squeeze,
 }
 
 impl Column {
-    pub(super) fn new(header: impl Into<String>, align: Align, sep: Sep) -> Self {
+    pub(super) fn new(header: impl Into<String>, align: Align, sep: Sep, squeeze: Squeeze) -> Self {
         Self {
             header: header.into(),
             align,
             sep,
+            squeeze,
         }
     }
 }
@@ -251,11 +263,12 @@ impl Table {
         self.rows.push(Row::Data(cells));
     }
 
-    /// Render sized to content, shrinking column 0 with `…` only when the
-    /// table exceeds `term_width`. On very narrow terminals column 0 keeps
-    /// an 8-column floor rather than mangling the fixed stat columns.
+    /// Render sized to content. Under width pressure, `Squeeze::Drop`
+    /// columns are removed whole, rightmost first, while even the full id
+    /// column cannot fit; only then does column 0 truncate with `…`. On
+    /// very narrow terminals column 0 keeps an 8-column floor rather than
+    /// mangling the fixed stat columns.
     pub(super) fn render(&self, term_width: usize, color: bool) -> String {
-        let n = self.columns.len();
         let mut widths: Vec<usize> = self
             .columns
             .iter()
@@ -269,20 +282,27 @@ impl Table {
             }
         }
 
-        let overhead: usize = self.columns[1..]
-            .iter()
-            .map(|c| match c.sep {
-                Sep::Rule => 3,
-                Sep::Gap => 2,
-            })
-            .sum();
-        let fixed: usize = widths[1..].iter().sum();
+        let sep_w = |i: usize| match self.columns[i].sep {
+            Sep::Rule => 3,
+            Sep::Gap => 2,
+        };
+        let mut end = self.columns.len();
+        while end > 1
+            && self.columns[end - 1].squeeze == Squeeze::Drop
+            && (1..end).map(sep_w).sum::<usize>() + widths[1..end].iter().sum::<usize>() + widths[0]
+                > term_width
+        {
+            end -= 1;
+        }
+        let overhead: usize = (1..end).map(sep_w).sum();
+        let fixed: usize = widths[1..end].iter().sum();
         let avail = term_width.saturating_sub(overhead + fixed);
         widths[0] = widths[0].min(avail.max(8));
+        widths.truncate(end);
         let total = overhead + widths.iter().sum::<usize>();
 
-        let header_cells: Vec<Cell> = self
-            .columns
+        let columns = &self.columns[..end];
+        let header_cells: Vec<Cell> = columns
             .iter()
             .enumerate()
             .map(|(i, col)| {
@@ -292,9 +312,9 @@ impl Table {
             .collect();
 
         let mut out = String::new();
-        out.push_str(&render_row(&self.columns, &widths, &header_cells, color));
+        out.push_str(&render_row(columns, &widths, &header_cells, color));
         out.push('\n');
-        out.push_str(&render_rule(&self.columns, &widths, color));
+        out.push_str(&render_rule(columns, &widths, color));
 
         for row in &self.rows {
             out.push('\n');
@@ -304,14 +324,13 @@ impl Table {
                     out.push_str(&heading.render(total, color, true));
                 },
                 Row::Data(cells) => {
-                    let mut cells = cells.clone();
+                    let mut cells = cells[..end].to_vec();
                     cells[0] = cells[0].truncate(widths[0]);
-                    out.push_str(&render_row(&self.columns, &widths, &cells, color));
+                    out.push_str(&render_row(columns, &widths, &cells, color));
                 },
             }
         }
 
-        debug_assert_eq!(widths.len(), n);
         out
     }
 }
@@ -379,10 +398,10 @@ mod tests {
 
     fn table() -> Table {
         let mut t = Table::new(vec![
-            Column::new("benchmark", Align::Left, Sep::Rule),
-            Column::new("time/iter", Align::Right, Sep::Rule),
-            Column::new("95% CI", Align::Left, Sep::Gap),
-            Column::new("samples", Align::Right, Sep::Rule),
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
+            Column::new("95% CI", Align::Left, Sep::Gap, Squeeze::Keep),
+            Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
         ]);
         t.group("sorting");
         t.push(vec![
@@ -453,10 +472,12 @@ sorting
     }
 
     #[test]
-    fn narrow_terminals_truncate_names_with_ellipsis() {
+    fn narrow_terminals_drop_low_value_columns_before_truncating() {
+        // Widths: id 12, time/iter 9, CI 14, samples 7, overhead 8 → 50.
+        // At 47 the samples column drops, keeping every full name.
         let out = table().render(47, false);
-        assert!(out.contains("└─ inser…"), "long name truncated:\n{out}");
-        assert!(!out.contains("insertion"));
+        assert!(!out.contains("samples"), "droppable column kept:\n{out}");
+        assert!(out.contains("└─ insertion"), "name truncated:\n{out}");
         for line in out.lines() {
             assert!(
                 visible_width(line) <= 47,
@@ -464,13 +485,51 @@ sorting
                 visible_width(line)
             );
         }
+        // At 39 even the dropped-column layout cannot fit the widest
+        // name, so the id column truncates with `…` last.
+        let out = table().render(39, false);
+        assert!(!out.contains("samples"), "droppable column kept:\n{out}");
+        assert!(out.contains("└─ inserti…"), "id column truncated:\n{out}");
+        assert!(!out.contains("insertion"), "full name leaked:\n{out}");
+        for line in out.lines() {
+            assert!(
+                visible_width(line) <= 39,
+                "line exceeds terminal width ({}): {line:?}",
+                visible_width(line)
+            );
+        }
+    }
+
+    #[test]
+    fn droppable_columns_drop_rightmost_first() {
+        let mut t = Table::new(vec![
+            Column::new("name", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time", Align::Right, Sep::Rule, Squeeze::Keep),
+            Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
+            Column::new("note", Align::Left, Sep::Rule, Squeeze::Drop),
+        ]);
+        t.push(vec![
+            Cell::new("insertion", Align::Left),
+            Cell::new("890.1 ns", Align::Right),
+            Cell::new("60", Align::Right),
+            Cell::new("imprecise", Align::Left),
+        ]);
+        // Full table is 42 wide; at 40 only the rightmost droppable column
+        // (note) drops, leaving samples in place.
+        let out = t.render(40, false);
+        assert!(
+            out.contains("samples"),
+            "samples dropped before note:\n{out}"
+        );
+        assert!(!out.contains("imprecise"), "note column kept:\n{out}");
+        assert!(out.contains("insertion"), "name truncated:\n{out}");
     }
 
     #[test]
     fn unicode_names_truncate_on_glyph_boundaries() {
         let mut t = Table::new(vec![
-            Column::new("benchmark", Align::Left, Sep::Rule),
-            Column::new("time", Align::Right, Sep::Rule),
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time", Align::Right, Sep::Rule, Squeeze::Keep),
         ]);
         t.push(vec![
             Cell::new("中文基准测试名称很长", Align::Left),
@@ -486,8 +545,8 @@ sorting
     #[test]
     fn color_wraps_spans_without_changing_widths() {
         let mut t = Table::new(vec![
-            Column::new("benchmark", Align::Left, Sep::Rule),
-            Column::new("verdict", Align::Left, Sep::Rule),
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
         ]);
         t.group("grp");
         t.push(vec![
@@ -520,8 +579,8 @@ sorting
     #[test]
     fn empty_table_renders_header_and_rule() {
         let t = Table::new(vec![
-            Column::new("benchmark", Align::Left, Sep::Rule),
-            Column::new("time", Align::Right, Sep::Rule),
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time", Align::Right, Sep::Rule, Squeeze::Keep),
         ]);
         let out = t.render(40, false);
         assert_eq!(out, "benchmark │ time\n──────────┼─────");
