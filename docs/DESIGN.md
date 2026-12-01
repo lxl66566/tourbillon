@@ -78,6 +78,7 @@ loop batches:
 Target slice `T` (default 5 ms, tunable via `--slice`, min 100 µs):
 
 ```
+prime: measure(1)                       // discarded: absorbs one-time lazy init
 iters = 1
 repeat ≤ 5:
     t = max(measure(iters), 1µs)
@@ -87,6 +88,8 @@ repeat ≤ 5:
     iters = next.clamp(iters + 1, u32::MAX)   // saturate: a sub-µs fn under a slow timer
 iters
 ```
+
+The probe's first round is a priming call whose timing is discarded: the first body call may carry one-time lazy initialization (a `LazyLock` corpus read), and a single such call above the slice would collapse the search to `iters = 1` before the steady state is ever seen, leaving the run sampling cold single calls. The doubling search therefore judges the slice from the second call onward. Priming is part of the probe's warm-up role: probe timings never enter the reported estimate, so a one-time init amortizes away regardless of its size.
 
 The probe also warms instruction caches and the branch predictor for the measured function; there is no separate warm-up phase. Timer: `std::time::Instant` (monotonic; QPC / CLOCK_MONOTONIC / mach_absolute_time). No TSC. Every iteration's result passes through `std::hint::black_box` in the timing loop.
 

@@ -65,7 +65,7 @@ fn sum_u64s() {
 }
 ```
 
-The static initializes on first execution inside the probe, outside the reported per-iteration estimate (the estimate divides total sample time by iterations; a one-time init amortizes away across samples and the probe catches the steady state).
+The static initializes in the probe's priming round, whose timing is discarded before the iteration count is chosen (the estimate divides total sample time by iterations), so even an init far above `--slice` lands outside the estimate and cannot collapse the run to single-iteration samples.
 
 ### `args`: one entry per value
 
@@ -163,7 +163,7 @@ Filtering is a single substring match on the canonical id (no patterns, no multi
 
 Each bench goes through:
 
-1. **Probe.** A doubling search finds an iteration count whose batch takes about `--slice` (default 5 ms, floor 100 µs). The probe doubles as the only warm-up. For slow functions the probe settles at `iters = 1`.
+1. **Probe.** A doubling search finds an iteration count whose batch takes about `--slice` (default 5 ms, floor 100 µs). The probe's first round is a priming call whose timing is discarded, so a one-time init in the first body call (a `LazyLock` corpus read) cannot collapse the search to `iters = 1`; genuinely slow functions still settle there. The probe rounds double as the only warm-up.
 2. **Sampling.** Batches of 4 samples, each timing `iters` executions. Per-iteration values feed a Welford accumulator.
 3. **Stopping.** After each batch: stop when the CI half-width drops below `--precision` of the mean; stop and report `imprecise` when `--max-time` (default 10 s) or 100k samples is hit; report `too_fast` when all samples sit within timer resolution.
 

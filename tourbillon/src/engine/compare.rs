@@ -803,6 +803,34 @@ mod tests {
     }
 
     #[test]
+    fn serve_probe_primes_first_call_lazy_init() {
+        // The first body call busy-waits 3 ms against a 1 ms slice, then
+        // the body is nanosecond-scale. The probe's priming round absorbs
+        // the one-time init and reports an iteration count sized for the
+        // steady state; judging the slice from the first call alone
+        // would collapse the worker's probe to one iteration.
+        let mut first = true;
+        let mut body = move || {
+            if first {
+                first = false;
+                let deadline = Instant::now() + Duration::from_millis(3);
+                while Instant::now() < deadline {}
+            }
+        };
+        let script = concat!(
+            "{\"type\":\"hello\",\"version\":1}\n",
+            "{\"type\":\"probe\",\"slice_ns\":1000000}\n",
+            "{\"type\":\"done\"}\n",
+        );
+        let (replies, result) = serve(script, &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(replies.len(), 2);
+        assert_eq!(kind(&replies[1]), "probe_result");
+        let iters = replies[1]["iters"].as_u64().expect("iters");
+        assert!(iters > 1, "probe collapsed to iters={iters}");
+    }
+
+    #[test]
     fn serve_ping_then_eof() {
         let script = concat!(
             "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",

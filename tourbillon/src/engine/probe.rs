@@ -21,6 +21,13 @@ const ITERS_CAP: u64 = u32::MAX as u64;
 /// the bench body. Production code passes an `Instant`-based timing
 /// closure; tests pass synthetic values.
 pub(super) fn probe(mut measure: impl FnMut(u64) -> u64, slice_ns: u64) -> u64 {
+    // Priming round, discarded: the first body call may carry one-time
+    // lazy initialization (a `LazyLock` corpus read, a reused buffer's
+    // first build). Sizing the slice from that call collapses the search
+    // to iters = 1 before the steady state is ever seen, so the doubling
+    // search starts from the second call. The round is warm-up, not
+    // measurement: probe timings never enter the reported estimate.
+    let _ = measure(1);
     let mut iters = 1u64;
     for _ in 0..MAX_ROUNDS {
         let t = measure(iters).max(MIN_TIMING_NS);
@@ -45,16 +52,62 @@ mod tests {
     #[test]
     fn fast_fn_grows_to_cap() {
         // Sub-microsecond reports are clamped to 1 µs, so the per-iter
-        // estimate keeps shrinking and the probe saturates.
+        // estimate keeps shrinking and the probe saturates. The priming
+        // round does not affect the outcome.
         assert_eq!(probe(|_| 1, 5_000_000), ITERS_CAP);
     }
 
     #[test]
     fn slow_fn_yields_one_iter() {
         // 10 ms per iteration against a 5 ms slice: one iteration per
-        // sample. A saturating maximum behaves the same.
+        // sample, even though the priming call is discarded. A
+        // saturating maximum behaves the same.
         assert_eq!(probe(|iters| iters * 10_000_000, 5_000_000), 1);
         assert_eq!(probe(|_| u64::MAX, 5_000_000), 1);
+    }
+
+    #[test]
+    fn first_call_lazy_init_primed_away() {
+        // The first call carries a 15 ms one-time init against a 5 ms
+        // slice; the steady state is 1 µs/iter. The priming round
+        // absorbs the init and the search sizes batches from the steady
+        // state (5000 iterations) instead of collapsing to one.
+        let mut first = true;
+        let iters = probe(
+            |iters| {
+                if first {
+                    first = false;
+                    15_000_000
+                } else {
+                    iters * 1_000
+                }
+            },
+            5_000_000,
+        );
+        assert_eq!(iters, 5_000);
+    }
+
+    #[test]
+    fn lazy_init_on_slow_body_still_yields_one_iter() {
+        // First call 25 ms (15 ms init on top of a 10 ms body) against a
+        // 5 ms slice, steady 10 ms/call: priming discards the init and a
+        // genuinely slow body still settles at one iteration per
+        // sample, so the fix costs it one extra body call and nothing
+        // else.
+        let mut first = true;
+        let iters = probe(
+            |iters| {
+                let body = iters * 10_000_000;
+                if first {
+                    first = false;
+                    body + 15_000_000
+                } else {
+                    body
+                }
+            },
+            5_000_000,
+        );
+        assert_eq!(iters, 1);
     }
 
     #[test]
@@ -76,7 +129,8 @@ mod tests {
     fn five_round_cap_stops_growth() {
         // Zero reports clamp to 1 µs, halving the per-iter estimate each
         // round, so `next` sits exactly on the doubling boundary and the
-        // round cap ends the probe at 2^5 with exactly five calls.
+        // round cap ends the probe at 2^5 with exactly five search
+        // rounds plus the discarded priming call.
         let mut calls = 0;
         let iters = probe(
             |_| {
@@ -86,7 +140,7 @@ mod tests {
             2_000,
         );
         assert_eq!(iters, 32);
-        assert_eq!(calls, MAX_ROUNDS);
+        assert_eq!(calls, MAX_ROUNDS + 1);
     }
 
     #[test]

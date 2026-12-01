@@ -61,6 +61,7 @@ const ALL_IDS: &[&str] = &[
     "prog",
     "setup_bench",
     "env_bench",
+    "lazy_bench",
 ];
 
 fn e2e_registry() -> tourbillon::RegistryBuilder {
@@ -90,6 +91,18 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             black_box((0..2048u64).map(|i| i * 3 / 2).sum::<u64>());
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(*SLOW_MS);
             while std::time::Instant::now() < deadline {}
+        }))
+        .bench(tourbillon::bench_fn("lazy_bench", || {
+            // First-call one-time init above the 1 ms test slice (a
+            // LazyLock corpus read in real benches): the probe's priming
+            // round must absorb it, or the run collapses to one
+            // iteration per sample (the only warm-up it ever gets).
+            static INIT: LazyLock<()> = LazyLock::new(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
+                while std::time::Instant::now() < deadline {}
+            });
+            LazyLock::force(&INIT);
+            black_box(0u64);
         }))
 }
 
@@ -266,6 +279,10 @@ fn run_tests() -> i32 {
             compare_rejects_plan_disagreement_in_worker_handshake,
         ),
         ("regressed_verdict_exits_one", regressed_verdict_exits_one),
+        (
+            "lazy_init_bench_reaches_steady_state",
+            lazy_init_bench_reaches_steady_state,
+        ),
     ];
     let mut failed = 0;
     for (name, test) in tests {
@@ -536,6 +553,32 @@ fn regressed_verdict_exits_one() {
         }
     }
     assert_eq!(regressed, 1, "exactly the env-divergent bench regressed");
+}
+
+fn lazy_init_bench_reaches_steady_state() {
+    let ws = TempWorkspace::new("lazy");
+    // Solo: the first call's 3 ms init exceeds the 1 ms slice, so the
+    // probe must size batches from the primed steady state instead of
+    // collapsing to one iteration per sample.
+    let out = ws.run(&["lazy_bench", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let results = results_of(&doc);
+    assert_eq!(results.len(), 1, "positional filter selected one bench");
+    let iters = results[0]["samples"]["iters"].as_u64().expect("solo iters");
+    assert!(iters > 1, "solo probe collapsed to iters={iters}");
+    // Compare: both sides probe through worker children and pair at the
+    // smaller iteration count, so the same collapse would poison the
+    // pairing. Both probes must escape it.
+    let out = ws.run(&["lazy_bench", "--compare", "latest", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let results = results_of(&doc);
+    assert_eq!(results.len(), 1, "positional filter selected one bench");
+    let iters = results[0]["comparison"]["iters"]
+        .as_u64()
+        .expect("comparison iters");
+    assert!(iters > 1, "worker probes collapsed to iters={iters}");
 }
 
 fn removed_baseline_rows_list_ghost_benches() {

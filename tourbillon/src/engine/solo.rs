@@ -199,6 +199,29 @@ mod tests {
     }
 
     #[test]
+    fn first_call_lazy_init_sizes_batches_from_steady_state() {
+        // First call 50 ms (one-time init), steady 1 µs/iter, 1 ms slice:
+        // the probe's priming round absorbs the init, so the run samples
+        // steady-state batches (iters = 1000) instead of collapsing to
+        // one iteration per sample.
+        let mut first = true;
+        let outcome = run(
+            |iters| {
+                if first {
+                    first = false;
+                    50_000_000
+                } else {
+                    iters * 1_000
+                }
+            },
+            &cfg(1_000_000, 0.02, u64::MAX),
+        );
+        assert_eq!(outcome.samples.iters, 1_000);
+        assert_eq!(outcome.note, Note::None);
+        assert_close(outcome.estimate.mean, 1000.0, 1e-12);
+    }
+
+    #[test]
     fn probe_scales_iters_and_normalizes_per_iteration() {
         // 2 ns/iter with a 10 µs slice: the probe picks iters = 5, every
         // sample is 10000 ns, and the estimate normalizes back to 2000.
