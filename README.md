@@ -185,7 +185,7 @@ Dev-dependencies are not visible inside `src/`. Use an optional dependency behin
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.2", optional = true }
+tourbillon = { version = "0.3", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]

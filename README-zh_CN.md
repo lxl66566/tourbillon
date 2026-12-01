@@ -181,7 +181,7 @@ let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.2", optional = true }
+tourbillon = { version = "0.3", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]
