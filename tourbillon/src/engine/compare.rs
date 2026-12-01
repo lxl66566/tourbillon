@@ -951,6 +951,7 @@ pub fn compare_live(
     mut b_child: Worker,
     cfg: &MeasureConfig,
 ) -> Result<ComparisonOutcome, Error> {
+    super::validate_cfg(cfg)?;
     a_child.set_label("candidate");
     b_child.set_label("baseline");
     let a_iters = a_child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?;
@@ -1004,6 +1005,7 @@ pub fn compare_live_copies(
     mut base_children: Vec<Worker>,
     cfg: &MeasureConfig,
 ) -> Result<AbOutcome, Error> {
+    super::validate_cfg(cfg)?;
     let copies = cand_children.len();
     debug_assert_eq!(
         copies,
@@ -1083,6 +1085,12 @@ pub fn compare_arms_copies(
     mut base: Vec<BenchFn<'_>>,
     cfg: &MeasureConfig,
 ) -> AbOutcome {
+    // The result type cannot carry the error and the caller is
+    // programmatic, so an invalid knob is programmer error: fail loud
+    // with the validated message instead of silently degrading.
+    if let Err(err) = super::validate_cfg(cfg) {
+        panic!("{err}");
+    }
     let copies = cand.len().min(base.len());
     debug_assert_eq!(
         cand.len(),
@@ -1202,6 +1210,11 @@ fn pair_outcome(
 /// both report `Inconclusive`.
 #[must_use]
 pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> ComparisonOutcome {
+    // Programmer error, as in `compare_arms_copies`: the result type
+    // cannot carry the error, and silence would read as a verdict.
+    if let Err(err) = super::validate_cfg(cfg) {
+        panic!("{err}");
+    }
     let per_iter = |set: &SampleSet| {
         let iters = set.iters.max(1) as f64;
         set.ns
@@ -3113,6 +3126,27 @@ mod tests {
                 .get_envs()
                 .all(|(key, _)| key != "__TOURBILLON_LAYOUT_PAD")
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "confidence must be within")]
+    fn infallible_compare_entries_panic_on_invalid_configs() {
+        // The infallible pair and loaded entry points cannot carry the
+        // error, so an invalid knob fails loud with the validated
+        // message instead of silently degrading into a verdict.
+        let bad = MeasureConfig {
+            confidence: 1.5,
+            ..cfg(u64::MAX)
+        };
+        let a = SampleSet {
+            iters: 1,
+            ns: vec![1000],
+        };
+        let b = SampleSet {
+            iters: 1,
+            ns: vec![1000],
+        };
+        let _ = compare_loaded(&a, &b, &bad);
     }
 
     #[test]

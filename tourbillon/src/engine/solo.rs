@@ -31,9 +31,7 @@ const CLONE_COST_ITERS_CAP: u64 = 10_000_000;
 /// `meta` is reserved for per-bench diagnostics; it does not affect the
 /// measurement.
 pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> BenchOutcome {
-    // cfg.precision and cfg.confidence are validated by the CLI.
-    debug_assert!(cfg.precision.is_finite() && cfg.precision > 0.0);
-    debug_assert!((0.0..1.0).contains(&cfg.confidence));
+    // cfg is validated at the engine's public boundary (engine::measure).
     let measure = |iters: u64| {
         let start = Instant::now();
         for _ in 0..iters {
@@ -459,6 +457,42 @@ mod tests {
         assert_eq!(outcome.note, Note::Imprecise);
         assert_close(outcome.estimate.mean, 2000.0, 1e-12);
         assert_eq!(outcome.estimate.ci, (2000.0, 2000.0));
+    }
+
+    #[test]
+    fn measure_rejects_invalid_configs() {
+        // A confidence outside (0, 1) degenerates every interval to a
+        // point difference the CI rules read as a verdict, and a
+        // non-positive precision never stops: a programmatic caller
+        // gets an error at the boundary instead of a silently
+        // degenerate estimate in release.
+        let meta = BenchMeta {
+            id: "x".to_owned(),
+            group: Vec::new(),
+            tags: Vec::new(),
+            index: 0,
+            throughput: None,
+        };
+        let assert_config_error = |cfg: &MeasureConfig| {
+            let mut body = || {};
+            let err = super::super::measure(&meta, &mut body, cfg)
+                .expect_err("an invalid config must fail");
+            assert!(matches!(err, crate::error::Error::Config(_)), "{err}");
+        };
+        let mut bad = cfg(1_000, 0.02, u64::MAX);
+        bad.confidence = 1.5;
+        assert_config_error(&bad);
+        let mut bad = cfg(1_000, 0.02, u64::MAX);
+        bad.precision = 0.0;
+        assert_config_error(&bad);
+        let mut bad = cfg(1_000, 0.02, u64::MAX);
+        bad.slice_ns = 0;
+        assert_config_error(&bad);
+        // A valid config measures normally (the note depends on the
+        // machine's clock; only success is asserted here).
+        let mut body = || {};
+        let _ = super::super::measure(&meta, &mut body, &cfg(1_000, 0.02, u64::MAX))
+            .expect("a valid config measures");
     }
 
     #[test]

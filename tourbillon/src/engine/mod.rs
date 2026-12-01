@@ -25,11 +25,57 @@ mod rusage;
 mod solo;
 mod stats;
 
-use crate::types::{BenchFn, BenchMeta, BenchOutcome, MeasureConfig, SampleSet};
+use crate::{
+    error::Error,
+    types::{BenchFn, BenchMeta, BenchOutcome, MeasureConfig, SampleSet},
+};
 
-/// Measure one benchmark solo (DESIGN section 4).
-pub fn measure(meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> BenchOutcome {
-    solo::sample(meta, f, cfg)
+/// Validate a measurement config at the engine's public boundary. The
+/// CLI validates what it parses; programmatic callers do not, and an
+/// invalid knob silently degrades in release — a confidence outside
+/// (0, 1) degenerates every t-interval to a point difference that the
+/// CI rules read as a definite verdict, a non-positive precision never
+/// stops. Fallible entry points return the error; infallible ones
+/// treat it as programmer error and panic with the same message.
+pub(crate) fn validate_cfg(cfg: &MeasureConfig) -> Result<(), Error> {
+    if cfg.slice_ns == 0 {
+        return Err(Error::Config("slice_ns must be positive".into()));
+    }
+    if !cfg.precision.is_finite() || cfg.precision <= 0.0 {
+        return Err(Error::Config(format!(
+            "precision must be finite and positive, got {}",
+            cfg.precision
+        )));
+    }
+    if !(0.0..1.0).contains(&cfg.confidence) {
+        return Err(Error::Config(format!(
+            "confidence must be within (0, 1), got {}",
+            cfg.confidence
+        )));
+    }
+    if !cfg.noise_threshold.is_finite() || cfg.noise_threshold < 0.0 {
+        return Err(Error::Config(format!(
+            "noise_threshold must be finite and non-negative, got {}",
+            cfg.noise_threshold
+        )));
+    }
+    if cfg.max_time_ns == 0 {
+        return Err(Error::Config("max_time_ns must be positive".into()));
+    }
+    Ok(())
+}
+
+/// Measure one benchmark solo (DESIGN section 4). The config is
+/// validated first (see [`validate_cfg`]): a programmatic caller with
+/// an invalid knob gets an error instead of a silently degenerate
+/// estimate.
+pub fn measure(
+    meta: &BenchMeta,
+    f: BenchFn<'_>,
+    cfg: &MeasureConfig,
+) -> Result<BenchOutcome, Error> {
+    validate_cfg(cfg)?;
+    Ok(solo::sample(meta, f, cfg))
 }
 
 /// Raw and Tukey-fenced per-iteration sample extremes of a raw sample

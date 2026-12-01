@@ -751,6 +751,7 @@ mod tests {
             BenchMeta {
                 id: ab.id.clone(),
                 group: vec!["sort".to_owned()],
+                tags: Vec::new(),
                 index: 7,
                 throughput: None,
             },
@@ -848,6 +849,7 @@ mod tests {
         let meta = BenchMeta {
             id: "pair".to_owned(),
             group: vec![],
+            tags: Vec::new(),
             index: 0,
             throughput: None,
         };
@@ -1035,6 +1037,7 @@ mod tests {
         let meta = BenchMeta {
             id: "pair".to_owned(),
             group: Vec::new(),
+            tags: Vec::new(),
             index: 0,
             throughput: None,
         };
@@ -1160,6 +1163,7 @@ mod tests {
         let meta = BenchMeta {
             id: "pair".to_owned(),
             group: Vec::new(),
+            tags: Vec::new(),
             index: 0,
             throughput: None,
         };

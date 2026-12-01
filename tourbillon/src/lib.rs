@@ -619,8 +619,38 @@ pub fn main_with(builder: RegistryBuilder) {
 /// clone probe (DESIGN section 4.4).
 struct PlannedBench {
     meta: BenchMeta,
+    /// Throughput, resolved only after selection (see
+    /// [`DeferredThroughput`]): plan construction and worker processes
+    /// must not pay every entry's setup.
+    throughput: Option<DeferredThroughput>,
     start: StartBody,
     clone_probe: Option<StartBody>,
+}
+
+/// Throughput of a planned bench, deferred past plan construction.
+/// Attribute thunks may reference an entry's lazily built `args` value,
+/// so evaluating them at composition or plan time would build every
+/// entry's argument values in every process — worker subprocesses
+/// included, even though one worker serves a single bench. The
+/// dispatch layer resolves the selected benches' slots when their
+/// rows are reported.
+#[derive(Clone)]
+enum DeferredThroughput {
+    /// Attribute thunk from the registry (see
+    /// `RegistryEntry::throughput_thunk`).
+    Thunk(fn() -> Throughput),
+    /// Programmatic value, already built by the caller at
+    /// registration.
+    Value(Throughput),
+}
+
+impl DeferredThroughput {
+    fn eval(self) -> Throughput {
+        match self {
+            Self::Thunk(thunk) => thunk(),
+            Self::Value(value) => value,
+        }
+    }
 }
 
 /// One planned A/B pair (DESIGN section 5.5): the pair's own identity, the
@@ -769,9 +799,22 @@ fn serve<R: std::io::BufRead, W: std::io::Write>(
 /// the worker-addressable surface, which pairs never are (DESIGN sections
 /// 5.5 and 6.3).
 fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPair>) {
+    // Registry entries carry a deferred throughput thunk: the plan's
+    // meta holds the identity only, and the dispatch layer resolves
+    // the slot after selection (a worker process builds the plan and
+    // must not force every entry's `args` value to serve one bench).
     let mut benches: Vec<PlannedBench> = registry::entries()
         .map(|entry| PlannedBench {
-            meta: entry.meta(),
+            meta: BenchMeta {
+                id: entry.id.clone(),
+                group: entry.group.clone(),
+                tags: entry.tags.clone(),
+                index: entry.index,
+                throughput: None,
+            },
+            throughput: entry
+                .throughput_thunk()
+                .map(DeferredThroughput::Thunk),
             start: Box::new(move || entry.runner()),
             clone_probe: None,
         })
@@ -783,7 +826,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
             let BenchSpec {
                 id,
                 group,
-                tags: _,
+                tags,
                 throughput,
                 runner,
                 clone_probe,
@@ -792,9 +835,11 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 meta: BenchMeta {
                     id,
                     group,
+                    tags,
                     index,
-                    throughput,
+                    throughput: None,
                 },
+                throughput: throughput.map(DeferredThroughput::Value),
                 start: runner,
                 clone_probe,
             });
@@ -812,18 +857,22 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 let arm = |suffix: &str| BenchMeta {
                     id: format!("{}/{}", spec.id, suffix),
                     group: spec.group.clone(),
+                    tags: Vec::new(),
                     index: __private::next_index(),
-                    throughput: spec.throughput,
+                    throughput: None,
                 };
                 let candidate = arm("candidate");
                 let baseline = arm("baseline");
+                let arm_throughput = spec.throughput.map(DeferredThroughput::Value);
                 benches.push(PlannedBench {
                     meta: candidate.clone(),
+                    throughput: arm_throughput.clone(),
                     start: spec.candidate,
                     clone_probe: spec.candidate_probe,
                 });
                 benches.push(PlannedBench {
                     meta: baseline.clone(),
+                    throughput: arm_throughput,
                     start: spec.baseline,
                     clone_probe: spec.baseline_probe,
                 });
@@ -842,6 +891,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     meta: BenchMeta {
                         id,
                         group,
+                        tags: Vec::new(),
                         index: 0,
                         throughput,
                     },
@@ -977,6 +1027,27 @@ fn measure_pairs(
     ab_rows
 }
 
+/// Report a fatal error and produce exit code 2 (DESIGN section 9).
+fn report_fatal(err: &Error, color: cli::ColorMode) -> i32 {
+    let _ = report::report_error(&mut std::io::stderr(), err, color);
+    2
+}
+
+/// Measure one bench, exiting with the reported error on an invalid
+/// config. The CLI validates what it parses, so the error path guards
+/// programmatic use of the engine API.
+fn measure_or_exit(
+    meta: &BenchMeta,
+    body: BenchFn<'_>,
+    cfg: &MeasureConfig,
+    color: cli::ColorMode,
+) -> BenchOutcome {
+    match engine::measure(meta, body, cfg) {
+        Ok(outcome) => outcome,
+        Err(err) => std::process::exit(report_fatal(&err, color)),
+    }
+}
+
 /// One run: filter, resume-or-measure each selected bench, persist each
 /// result as it completes, pair each one against its stored baseline
 /// when `--compare` is requested, then report the TUI table and/or the
@@ -1070,7 +1141,11 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // reports are written below.
     let stdout_guard = measurement_stdout_guard();
     for bench in selected {
-        let meta = bench.meta;
+        // Selection is past, so the deferred throughput can resolve
+        // safely: only measured or reported benches evaluate their
+        // thunks (see [`DeferredThroughput`]).
+        let mut meta = bench.meta;
+        meta.throughput = bench.throughput.map(DeferredThroughput::eval);
         let key = history::bench_key(&meta.id);
         let mut stored_result: Option<history::StoredResult> = None;
         // Resume (DESIGN section 6.4): a stored result under the same
@@ -1088,7 +1163,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         } else {
             let mut body = (bench.start)();
             let started = SystemTime::now();
-            let mut outcome = engine::measure(&meta, &mut *body, &cfg);
+            let mut outcome = measure_or_exit(&meta, &mut *body, &cfg, cli.color);
             attach_clone_share(bench.clone_probe, &mut outcome, &cfg);
             if let Some((history, fp)) = history.as_ref().zip(fp) {
                 let result = history::StoredResult::new(
@@ -2116,6 +2191,37 @@ mod tests {
             .bench(bench_fn("b", || {}));
         let (benches, _) = plan(Some(builder));
         assert_eq!(duplicate_id(&benches), None);
+    }
+
+    #[test]
+    fn programmatic_tags_reach_the_plan_meta() {
+        // Programmatic tags were silently discarded at plan time while
+        // attribute tags were stored; both now travel on the meta, so
+        // report and JSON surfaces can read either uniformly.
+        let mut spec = bench_fn("tagged", || {});
+        spec.tags = vec!["slow".to_owned()];
+        let builder = RegistryBuilder::new().bench(spec);
+        let (benches, _) = plan(Some(builder));
+        assert_eq!(benches[0].meta.tags, vec!["slow".to_owned()]);
+    }
+
+    #[test]
+    fn plan_defers_throughput_until_selection() {
+        // The plan's meta carries identity only: the deferred slot
+        // resolves on the measured or reported bench, so a worker
+        // process building the plan never evaluates another entry's
+        // throughput thunk (which may force its `args` value).
+        let builder = RegistryBuilder::new()
+            .bench(bench_fn("a", || {}).throughput(Throughput::Bytes(1)));
+        let (benches, _) = plan(Some(builder));
+        assert_eq!(benches[0].meta.throughput, None);
+        assert_eq!(
+            benches[0]
+                .throughput
+                .clone()
+                .map(DeferredThroughput::eval),
+            Some(Throughput::Bytes(1))
+        );
     }
 
     #[test]

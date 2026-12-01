@@ -957,6 +957,7 @@ mod tests {
         BenchMeta {
             id: id.to_owned(),
             group: group.iter().map(|g| (*g).to_owned()).collect(),
+            tags: Vec::new(),
             index: 0,
             throughput: None,
         }

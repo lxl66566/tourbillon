@@ -7,7 +7,7 @@
 //! targets fail compilation from the registration macros in
 //! [`crate::__private`].
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock};
 
 use crate::{
     __private::{bench_raws, group_raws},
@@ -24,11 +24,20 @@ pub struct RegistryEntry {
     /// Tags declared on the bench and its enclosing groups; stored, reserved
     /// for filtering, no CLI effect in v1.
     pub tags: Vec<String>,
-    /// Optional per-iteration work volume for throughput reporting.
-    /// Attribute-declared expressions are evaluated once at registry
-    /// composition (per entry for `args`/`types` benches); a bench-level
-    /// declaration overrides its group's.
-    pub throughput: Option<Throughput>,
+    /// Deferred per-iteration work volume thunk (private: read it
+    /// through [`throughput`](RegistryEntry::throughput) or
+    /// [`throughput_thunk`]). An `args` bench's expression may
+    /// reference the entry's lazily built value, so evaluating thunks at
+    /// registry composition would build every entry's argument values in
+    /// every process — worker subprocesses included — before any bench
+    /// is selected. The plan defers evaluation to the measured benches.
+    throughput: Option<fn() -> Throughput>,
+    /// Cache of `throughput`'s evaluation: the expression runs at most
+    /// once per process per entry, so side-effecting declarations cannot
+    /// re-run per read. A bench-level declaration overrides its group's,
+    /// and the resolved group thunk applies to every contained bench
+    /// without its own.
+    throughput_cache: OnceLock<Throughput>,
     /// Erased entry point; one call performs one execution of the bench
     /// body.
     ///
@@ -51,9 +60,28 @@ impl RegistryEntry {
         BenchMeta {
             id: self.id.clone(),
             group: self.group.clone(),
+            tags: self.tags.clone(),
             index: self.index,
-            throughput: self.throughput,
+            throughput: self.throughput(),
         }
+    }
+
+    /// Per-iteration work volume, evaluated at most once per process
+    /// on first use (see the field docs); `None` when the bench declares
+    /// no throughput.
+    #[must_use]
+    pub fn throughput(&self) -> Option<Throughput> {
+        self.throughput
+            .map(|thunk| *self.throughput_cache.get_or_init(thunk))
+    }
+
+    /// The deferred thunk itself, for the dispatch layer's post-selection
+    /// materialization (see `lib::plan`): keeps the evaluation off the
+    /// composition path so unselected entries never build their `args`
+    /// values.
+    #[must_use]
+    pub(crate) fn throughput_thunk(&self) -> Option<fn() -> Throughput> {
+        self.throughput
     }
 
     /// Per-iteration body runner: one call performs one execution of the
@@ -123,19 +151,20 @@ fn compose() -> Vec<RegistryEntry> {
                 format!("{}/{}", group.join("/"), bench.raw.name)
             };
             // Throughput: the bench's own declaration wins over the
-            // innermost enclosing group's; thunks run once here, so an
-            // `args` expression referencing the entry's value is
-            // evaluated exactly once per entry.
+            // innermost enclosing group's. The thunk stays deferred —
+            // not evaluated here — so composing the registry builds no
+            // entry's `args` value; the dispatch layer evaluates the
+            // selected benches' thunks, and `throughput()` caches.
             let throughput = bench
                 .raw
                 .throughput
-                .or(matched.last().and_then(|g| g.throughput))
-                .map(|f| f());
+                .or(matched.last().and_then(|g| g.throughput));
             RegistryEntry {
                 id,
                 group,
                 tags,
                 throughput,
+                throughput_cache: OnceLock::new(),
                 f: bench.raw.f,
                 index: bench.index,
             }

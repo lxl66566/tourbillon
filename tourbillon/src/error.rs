@@ -18,6 +18,9 @@ pub enum Error {
     /// Worker protocol version mismatch (DESIGN section 5.1): the caller
     /// falls back to a loaded comparison instead of aborting.
     Protocol(String),
+    /// Invalid measurement configuration (programmatic misuse of the
+    /// engine API; the CLI validates its own parse).
+    Config(String),
 }
 
 impl fmt::Display for Error {
@@ -29,6 +32,7 @@ impl fmt::Display for Error {
             Error::Compare(msg) => write!(f, "comparison error: {msg}"),
             Error::Worker(msg) => write!(f, "worker error: {msg}"),
             Error::Protocol(msg) => write!(f, "protocol error: {msg}"),
+            Error::Config(msg) => write!(f, "invalid measure config: {msg}"),
         }
     }
 }

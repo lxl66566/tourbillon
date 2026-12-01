@@ -39,8 +39,8 @@ use syn::{
 ///
 /// A throughput expression may reference the parameter of an `args` bench (`bytes = 4 * n`) or
 /// the type parameter of a `types` bench (`bytes = size_of::<T>() as u64`): it is evaluated per
-/// entry, at registry composition, against the same lazily built value / concrete type the entry
-/// runs with.
+/// entry, at most once per process on the entry's first use, against the same lazily built value /
+/// concrete type the entry runs with.
 ///
 /// `args` and `types` are mutually exclusive; the four throughput options are mutually
 /// exclusive.
@@ -396,9 +396,11 @@ struct BenchEntry {
     id: String,
     name: proc_macro2::Ident,
     code: TokenStream2,
-    /// Throughput thunk: `fn() -> ::tourbillon::Throughput`, evaluated
-    /// once per entry at registry composition. `None` when the bench
-    /// declares no throughput.
+    /// Throughput thunk: `fn() -> ::tourbillon::Throughput`, evaluated by
+    /// the dispatch layer at most once per process per entry, when the
+    /// entry is first used. `None` when the bench declares no
+    /// throughput; `args`/`types` benches bind or monomorphize their
+    /// declared expression per entry, so one thunk exists per entry.
     tp_thunk: Option<TokenStream2>,
 }
 
@@ -455,8 +457,9 @@ fn substitute_ident(tokens: TokenStream2, ident: &str, replacement: &TokenStream
         .collect()
 }
 
-/// Thunk fn item evaluating one entry's throughput once, at registry
-/// composition.
+/// Thunk fn item evaluating one entry's throughput, deferred past
+/// registry composition (the dispatch layer runs it at most once per
+/// process).
 fn throughput_thunk(name: &proc_macro2::Ident, body: &TokenStream2) -> TokenStream2 {
     quote! {
         fn #name() -> ::tourbillon::Throughput {
@@ -585,7 +588,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                     let tp_expr = option.expr();
                     // Bind the parameter to a clone of the lazily built
                     // arg value, so the expression sees what the entry
-                    // runs with; evaluated once, at registry composition.
+                    // runs with; evaluated at most once per process, at first use.
                     let body = match &param_ident {
                         Some(param)
                             if mentions_ident(&tp_expr.to_token_stream(), &param.to_string()) =>
@@ -739,8 +742,9 @@ fn expand_bench_group(attr: TokenStream2, item: TokenStream2) -> syn::Result<Tok
     let mod_name = LitStr::new(&mod_ident, Span::call_site());
     let group_name = LitStr::new(&group_name, Span::call_site());
     let tags = tags_expr(&options.tags);
-    // Group-level throughput: one thunk evaluated at registry composition,
-    // applied to every contained bench that does not declare its own.
+    // Group-level throughput: one deferred thunk (evaluated at most
+    // once per process at first use), applied to every contained bench
+    // that does not declare its own.
     let (thunk, throughput) = match &options.throughput {
         Some(option) => {
             let tp = format_ident!("__tourbillon_group_tp");

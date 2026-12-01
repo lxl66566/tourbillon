@@ -154,15 +154,15 @@ fn registers_every_attribute_entry() {
 
 #[test]
 fn throughput_attributes_attach_to_entries() {
-    assert_eq!(find("plain").throughput, None);
-    assert_eq!(find("with_bytes").throughput, Some(Throughput::Bytes(4096)));
+    assert_eq!(find("plain").throughput(), None);
+    assert_eq!(find("with_bytes").throughput(), Some(Throughput::Bytes(4096)));
     assert_eq!(
-        find("with_decimal_bytes").throughput,
+        find("with_decimal_bytes").throughput(),
         Some(Throughput::BytesDecimal(1000))
     );
-    assert_eq!(find("with_bits").throughput, Some(Throughput::Bits(8000)));
+    assert_eq!(find("with_bits").throughput(), Some(Throughput::Bits(8000)));
     assert_eq!(
-        find("with_elements").throughput,
+        find("with_elements").throughput(),
         Some(Throughput::Elements(1024))
     );
     assert_eq!(
@@ -175,29 +175,45 @@ fn throughput_attributes_attach_to_entries() {
 fn group_throughput_applies_and_the_bench_level_overrides() {
     // The group's declaration covers every contained bench.
     assert_eq!(
-        find("shapes/inherits").throughput,
+        find("shapes/inherits").throughput(),
         Some(Throughput::Bytes(4096))
     );
     // A bench-level declaration overrides the group's, unit included.
     assert_eq!(
-        find("shapes/overrides").throughput,
+        find("shapes/overrides").throughput(),
         Some(Throughput::Bytes(8))
     );
     assert_eq!(
-        find("shapes/overrides_unit").throughput,
+        find("shapes/overrides_unit").throughput(),
         Some(Throughput::Elements(4))
     );
     // Among nested groups the innermost wins; benches outside stay
     // untouched.
     assert_eq!(
-        find("outer/from_outer").throughput,
+        find("outer/from_outer").throughput(),
         Some(Throughput::Bits(1))
     );
     assert_eq!(
-        find("outer/inner/from_inner").throughput,
+        find("outer/inner/from_inner").throughput(),
         Some(Throughput::Bits(2))
     );
-    assert_eq!(find("sort/insertion").throughput, None);
+    assert_eq!(find("sort/insertion").throughput(), None);
+}
+
+#[test]
+fn throughput_reads_are_stable_across_repeats() {
+    // The thunk evaluates at most once per process per entry; repeated
+    // reads return the cached value. Evaluation is deferred past
+    // composition (a worker process builds the plan without forcing
+    // every entry's `args` value), so this accessor is the only
+    // evaluation path.
+    for _ in 0..3 {
+        assert_eq!(find("per_arg_bytes/2").throughput(), Some(Throughput::Bytes(8)));
+    }
+    assert_eq!(
+        find("per_arg_bytes/2").meta().throughput,
+        Some(Throughput::Bytes(8))
+    );
 }
 
 #[test]
@@ -205,11 +221,11 @@ fn per_arg_throughput_evaluates_per_value() {
     // The expression references the arg parameter and is evaluated per
     // entry against the same lazily built value the entry runs with.
     assert_eq!(
-        find("per_arg_bytes/2").throughput,
+        find("per_arg_bytes/2").throughput(),
         Some(Throughput::Bytes(8))
     );
     assert_eq!(
-        find("per_arg_bytes/10").throughput,
+        find("per_arg_bytes/10").throughput(),
         Some(Throughput::Bytes(40))
     );
 }
@@ -217,11 +233,11 @@ fn per_arg_throughput_evaluates_per_value() {
 #[test]
 fn per_type_throughput_substitutes_the_type() {
     assert_eq!(
-        find("per_type_bytes/u32").throughput,
+        find("per_type_bytes/u32").throughput(),
         Some(Throughput::Bytes(16))
     );
     assert_eq!(
-        find("per_type_bytes/u64").throughput,
+        find("per_type_bytes/u64").throughput(),
         Some(Throughput::Bytes(32))
     );
 }
@@ -251,6 +267,20 @@ fn tags_merge_group_and_bench_tags() {
     ]);
     assert_eq!(find("sort/insertion").tags, vec!["core".to_owned()]);
     assert_eq!(find("sort/nested/leaf").tags, vec!["core".to_owned()]);
+}
+
+#[test]
+fn tags_reach_the_meta() {
+    // The meta carries the merged tags of bench and enclosing groups,
+    // like the registry entry does.
+    assert_eq!(
+        find("renamed").meta().tags,
+        vec!["slow".to_owned(), "nightly".to_owned()]
+    );
+    assert_eq!(
+        find("sort/nested/leaf").meta().tags,
+        vec!["core".to_owned()]
+    );
 }
 
 #[test]

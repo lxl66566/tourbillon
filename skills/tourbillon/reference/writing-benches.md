@@ -89,7 +89,7 @@ fn item_rate() {}
 
 `bytes` follows the IEC convention of memory sizes — `bytes = 1024` reads `1 KiB/s` — so disk and network rates, which the industry quotes in SI thousands, belong in `bytes_decimal` or `bits`. Picking the wrong ladder changes the number, not just the suffix.
 
-`args` and `types` entries may reference the parameter or the type parameter; the expression is evaluated once per entry, at registry composition, against the same lazily built value / concrete type the entry runs with:
+`args` and `types` entries may reference the parameter or the type parameter; the expression is evaluated once per entry, at most once per process at the entry's first use (registry composition defers it, so a run or worker process builds only the entries it actually measures), against the same lazily built value / concrete type the entry runs with:
 
 ```rust
 #[tourbillon::bench(args = [64, 1024], bytes = 4 * n)]

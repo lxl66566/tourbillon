@@ -155,7 +155,7 @@ The rate inherits the time estimate's uncertainty: the CI on the mean maps monot
 
 Declaration surfaces:
 
-- `#[bench(bytes|bytes_decimal|bits|elements = <u64 expr>)]` — one option per bench, mutually exclusive; the expression is evaluated once, at registry composition.
+- `#[bench(bytes|bytes_decimal|bits|elements = <u64 expr>)]` — one option per bench, mutually exclusive; the expression is evaluated at most once per process, at the entry's first use (registry composition defers it, so worker processes never build unselected entries' `args` values).
 - `#[bench_group(bytes|... = ...)]` — applies to every bench in the group; a bench-level declaration overrides it, and the innermost group wins among nested groups.
 - `args`/`types` benches may reference the parameter (`bytes = 4 * n`) or the type parameter (`bytes = size_of::<T>() as u64`): the expression is evaluated per entry against the same lazily built value / concrete type the entry runs with.
 - Programmatic specs: `.throughput(Throughput::...)` on `BenchSpec`/`AbPairSpec`.
