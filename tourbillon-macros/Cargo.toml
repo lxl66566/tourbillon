@@ -1,0 +1,22 @@
+[package]
+name                   = "tourbillon-macros"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description            = "Attribute macros registering benchmark functions for the tourbillon harness"
+repository.workspace   = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+include                = ["/LICENSE-*", "/README.md", "/src/**"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote       = { workspace = true }
+syn         = { workspace = true }
+
+[lints]
+workspace = true

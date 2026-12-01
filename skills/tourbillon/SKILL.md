@@ -1,0 +1,89 @@
+---
+name: tourbillon
+description: Quick-start guide for the tourbillon benchmarking crate: running benchmarks, precision tuning, history/compare workflow, and repo conventions for agents. Read when using or contributing to this crate.
+---
+
+# tourbillon
+
+Lean adaptive benchmarking harness for Rust. No fixed sample counts, no forced warm-up, fingerprint-keyed history so identical code is never re-measured. Human output is a compact TUI table; machine output is versioned JSON. Authoritative contract and architecture: `docs/DESIGN.md`.
+
+Detailed tutorial covering the full API matrix, every flag, history internals, and recipes: `reference/usage.md`.
+
+## Quick start
+
+Bench target plus one stanza in `Cargo.toml`:
+
+```toml
+[[bench]]
+name = "foo"
+harness = false
+```
+
+```rust
+#[tourbillon::bench]
+fn my_bench() {
+    // measured body
+}
+
+fn main() {
+    tourbillon::main()
+}
+```
+
+`cargo bench` runs it; zero flags needed for the default flow. Working reference: `tourbillon/benches/example.rs`.
+
+## Benching private code in src/
+
+Dev-dependencies do not resolve in `src/`, so use the optional-dep pattern:
+
+```toml
+[dependencies]
+tourbillon = { version = "0.1", optional = true }
+
+[features]
+bench = ["dep:tourbillon"]
+```
+
+```rust
+#[cfg_attr(feature = "bench", tourbillon::bench)]
+fn internal_fn() { ... }
+```
+
+Run with `cargo bench --features bench`. An empty registry on a plain run means the feature is missing; the binary prints this hint.
+
+## API surface
+
+- `#[tourbillon::bench(name = "...", args = [10, 100], types = [i32, u64])]` — one entry per arg value or type instantiation. `args` and `types` are mutually exclusive.
+- `#[tourbillon::bench_group(name = "...")]` on modules — group paths accumulate with nesting.
+- Escape hatches: `tourbillon::bench_fn(id, f)` programmatic registration; `tourbillon::bench_with_setup(id, setup, routine)` runs setup once outside the timing loop.
+- Measured contract: everything in the bench body is timed (allocations and drops included). The harness wraps inputs/outputs in `black_box` at the boundary.
+
+## Precision
+
+Default stopping rule: CI half-width below 2% of the mean at 95% confidence. Sampling time scales quadratically — roughly 4x per halving of the target: ±2% takes ~25 samples on a quiet machine, ±1% ~100, ±0.5% ~400.
+
+- ±2% is for everyday development data. Do not treat it as publish-grade.
+- Pre-release and publish-grade benchmarking requires manually tightening precision: `cargo bench -- --precision 1` (or `0.5`), budgeting the quadratic time cost.
+- Detecting ≈1% changes is the compare flow's job, not solo's: `--compare latest` interleaves the cached baseline executable with the candidate, canceling machine drift, and reaches 1% in ~1 s per bench.
+- `--noise-threshold` (default 1%) is the practical-significance band for verdicts, independent of sampling precision.
+
+## History workflow (the point of the crate)
+
+Results persist in a machine-local cache keyed by a normalized self-hash fingerprint of the bench binary: `<user cache>/tourbillon/workspaces/<ws-key>/runs/<fingerprint>/`. Linked git worktrees share one history tree (ws-key derives from the main repo root).
+
+- Same binary bytes + same measurement config → auto-cached, never re-measured. Interrupted runs resume per bench.
+- `--compare latest` or `--compare <fp-prefix>`: replay interleave re-runs the cached baseline executable interleaved with the candidate (drift-canceling). If the cached binary was pruned, falls back to stored-sample comparison labeled cross-session, low-confidence.
+- Exit codes: 0 normal (unchanged verdicts included), 1 any `regressed` verdict, 2 usage/IO error.
+- Measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are part of the cache key: changing them re-measures. Analysis-only knobs never do; raw samples are stored so analysis can be recomputed.
+- `--gc <n>` prunes cached baseline binaries, keeping the newest n (default 8).
+
+## Common flags
+
+Positional substring filter, `--skip <substr>`, `--list`, `--json <path|->`, `--rerun <substr>`, `--no-resume`, `--slice <dur>`, `--precision <%>`, `--confidence <%>`, `--noise-threshold <%>`, `--max-time <dur>`, `--worker-env KEY=VAL` (repeatable, `KEY=` clears; applies to the candidate worker only — A/B under different runtime configs against a cached baseline), `--color auto|always|never`, `--quiet`.
+
+## For agents working in this repo
+
+- Contract: `docs/DESIGN.md` (section 8 pins shared types). Research rationale: `docs/research/`.
+- Work management: `.agents/todograph/` via todograph (pick/done discipline).
+- Validation: cargo commands under the machine lock `python C:/Users/lxl/.agents/skills/flock/flock.py -s ...`; real measurement runs under `-x` with explicit budgets. `cargo fmt`, `tombi format .`, `cargo clippy --workspace --all-targets -- -D warnings` before every commit.
+- Known limits: history is machine-local by design; harness upgrades invalidate history (the harness is inside the hashed binary); cross-session comparisons are labeled low-confidence and prefer replay interleave.

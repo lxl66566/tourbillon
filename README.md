@@ -1,0 +1,171 @@
+# tourbillon
+
+English | [简体中文](./README-zh_CN.md)
+
+A Rust benchmark harness with persistent binary-level caching and interleaved A/B comparison.
+
+## Features
+
+- **Binary-fingerprint caching, no re-measuring.** Results are stored under a hash of the compiled bench binary and your measurement flags. When code does not change, `cargo bench` loads stored results instead of re-measuring. Interrupted runs resume from the last completed benchmark. No manual baseline management.
+- **Interleaved A/B comparison.** `cargo bench -- --compare latest` runs the cached baseline binary and the current build back to back in alternating pairs. Performance fluctuations hit both sides equally and cancel out. (Approach borrowed from [tango](https://github.com/bazhenov/tango).)
+- **Adaptive stopping.** A quick probe picks the iteration count, then sampling runs until the 95% confidence interval reaches your target precision (default ±2%). Noisy benchmarks keep sampling up to `--max-time` (default 10s). If variance stays too high, tourbillon marks the result `imprecise`.
+- **Easy to adopt, restrained output.** Register benchmarks with `#[tourbillon::bench]`, including private functions in `src/`. Output is one terminal table or one JSON file. No HTML reports, plots, or CSVs.
+
+## Quick start
+
+Add `tourbillon` to `Cargo.toml` and disable the default test harness for your bench target:
+
+```toml
+[dev-dependencies]
+tourbillon = "0.1"
+
+[[bench]]
+name = "example"
+harness = false
+```
+
+Write `benches/example.rs`:
+
+```rust
+use std::{hint::black_box, sync::LazyLock};
+
+// Plain benchmark: the entire body is timed.
+#[tourbillon::bench]
+fn sum_u64s() {
+    static DATA: LazyLock<Vec<u64>> = LazyLock::new(|| (0..8192).map(|i| i * 2 / 3).collect());
+    black_box(DATA.iter().sum::<u64>());
+}
+
+// Parameterized inputs: registers `takes_n/100` and `takes_n/10_000`.
+// Values are cloned per call and passed through `black_box` automatically.
+#[tourbillon::bench(args = [100, 10_000])]
+fn takes_n(n: u64) {
+    let mut acc = 0u64;
+    for i in 0..n {
+        acc = acc.wrapping_mul(31).wrapping_add(i);
+    }
+    black_box(acc);
+}
+
+// Generic types: registers `accumulate/u32` and `accumulate/u64`.
+#[tourbillon::bench(types = [u32, u64])]
+fn accumulate<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
+    let mut acc = T::default();
+    for i in 0..512u32 {
+        acc = acc + T::from(u8::try_from(i % 256).unwrap());
+    }
+    black_box(acc);
+}
+
+// Groups: prefixes ids with `sort/`.
+#[tourbillon::bench_group(name = "sort")]
+mod sort {
+    #[tourbillon::bench]
+    fn insertion() {
+        /* ... */
+    }
+}
+
+#[tourbillon::main]
+fn main() {}
+```
+
+Run `cargo bench`:
+
+```console
+> cargo bench
+benchmark      │ time/iter  95% CI         │ samples
+───────────────┼───────────────────────────┼────────
+accumulate/u32 │     24 ns  [24..24]       │       4
+sum_u64s       │    405 ns  [405..405]     │       4
+takes_n/10_000 │  1.416 µs  [1.408..1.425] │       4
+sort
+└─ insertion   │    611 ns  [610..612]     │       4
+```
+
+## More examples
+
+### Setup outside the timing loop
+
+For expensive inputs, build them once with `bench_with_setup` and pass the registry to `main_with`. Statically registered `#[tourbillon::bench]` functions still run alongside it.
+
+```rust
+fn main() {
+    let registry = tourbillon::RegistryBuilder::new().bench(tourbillon::bench_with_setup(
+        "sort/setup_sum",
+        || (0..65_536).map(u64::from).collect::<Vec<u64>>(),        // runs once, untimed
+        |data: Vec<u64>| std::hint::black_box(data.iter().sum::<u64>()), // the timed body
+    ));
+    tourbillon::main_with(registry);
+}
+```
+
+### Benching private functions in `src/`
+
+Dev-dependencies are not visible inside `src/`. Use an optional dependency behind a feature flag instead:
+
+```toml
+[dependencies]
+tourbillon = { version = "0.1", optional = true }
+
+[features]
+bench = ["dep:tourbillon"]
+```
+
+```rust
+#[cfg_attr(feature = "bench", tourbillon::bench)]
+fn internal_helper() {
+    /* ... */
+}
+```
+
+Run with `cargo bench --features bench`.
+
+## Common workflows
+
+```sh
+# Re-run on unchanged code: loads every row from cache
+cargo bench
+
+# Edit code, then run interleaved A/B comparison against the previous run
+cargo bench -- --compare latest
+
+# Compare against an older run by fingerprint prefix
+cargo bench -- --compare 9f3a1c
+
+# Compare a different runtime env var's performance, no code change
+cargo bench -- --compare latest --worker-env RAYON_NUM_THREADS=1
+
+# Run a single bench: pass its full id as a substring (--list shows all ids)
+cargo bench -- sort/insertion
+
+# Filter a group by substring, or exclude specific benches with --skip
+cargo bench -- sort --skip insertion
+
+# List all registered bench ids without measuring
+cargo bench -- --list
+
+# Force re-measurement
+cargo bench -- --no-resume
+cargo bench -- --rerun sort
+
+# CI gate: write JSON, suppress table, exit 1 if any benchmark regressed
+cargo bench -- --compare latest --json report.json --quiet
+```
+
+## How it differs from criterion, divan, and tango
+
+- **criterion.rs**: Mature and full-featured, with HTML plots and reports. Uses fixed warm-up and sample budgets, and requires named baselines for comparisons.
+- **divan**: Similar attribute ergonomics, but has no persistent result cache, JSON output, or built-in A/B comparison.
+- **tango**: Pioneered the interleaved binary-replay A/B method in Rust that tourbillon's `--compare` mode uses. Unlike tango, tourbillon caches solo results and past executables automatically by binary fingerprint, so `--compare latest` works without managing baseline binaries by hand.
+
+## Notes and limitations
+
+- **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing.
+- **Precision vs. comparison**: The default `--precision 2` (±2%) targets fast daily runs. Pass `--precision 1` (or `0.5`) when you need tighter solo estimates. To detect small (~1%) changes, use `--compare` instead of raising solo precision.
+- **Local cache**: History lives in your machine's user cache directory, keyed by workspace path and binary fingerprint. Cross-machine comparisons are rejected, and upgrading `tourbillon` invalidates older caches. By default the newest 8 executables are kept (`--gc`); if a baseline executable has been pruned, `--compare` falls back to stored samples and marks the result as low-confidence.
+
+## Documentation
+
+- Full CLI flags, statistics details, and recipes: [skills/tourbillon/reference/usage.md](skills/tourbillon/reference/usage.md)
+- Example suite: [tourbillon/benches/example.rs](tourbillon/benches/example.rs)

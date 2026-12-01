@@ -1,0 +1,177 @@
+//! Normalized self-hash of the running executable, plus the derived keys
+//! (DESIGN sections 6.1-6.2).
+
+use std::{hash::Hasher, io, path::Path};
+
+use xxhash_rust::xxh3::{Xxh3, xxh3_128};
+
+use super::{BenchKey, ConfigHash, Fingerprint, mask::mask_volatile};
+use crate::types::MeasureConfig;
+
+/// Hash the executable at `exe` with volatile fields masked. Parse failures
+/// of known object formats fall back to a raw hash of the file bytes, so
+/// this never fails to produce a fingerprint (false-miss-only discipline).
+///
+/// The file is read fully into memory (cargo binaries run 3-30 MB) and the
+/// volatile ranges are zeroed on that in-memory copy; the file on disk is
+/// never modified. The short-lived duplicate costs at most one extra
+/// file-sized allocation.
+pub fn hash_executable(exe: &Path) -> io::Result<Fingerprint> {
+    let mut bytes = std::fs::read(exe)?;
+    mask_volatile(&mut bytes);
+    Ok(Fingerprint(xxh3_128(&bytes)))
+}
+
+/// xxh3-128 of the canonical bench id; its hex form is the results filename
+/// (DESIGN section 6.2), so user strings never touch the filesystem.
+#[must_use]
+pub fn bench_key(id: &str) -> BenchKey {
+    BenchKey(xxh3_128(id.as_bytes()))
+}
+
+/// xxh3-128 over the measurement-affecting knobs (DESIGN section 6.2).
+/// Floats are hashed as bit patterns, not values, so the hash is exact:
+/// `0.02` hashes identically across platforms and `NaN` payloads cannot
+/// alias real configurations. Analysis-only knobs are excluded.
+#[must_use]
+pub fn config_hash(cfg: &MeasureConfig) -> ConfigHash {
+    let mut h = Xxh3::new();
+    h.write(&cfg.slice_ns.to_le_bytes());
+    h.write(&cfg.max_time_ns.to_le_bytes());
+    h.write(&cfg.precision.to_bits().to_le_bytes());
+    h.write(&cfg.confidence.to_bits().to_le_bytes());
+    h.write(&cfg.noise_threshold.to_bits().to_le_bytes());
+    ConfigHash(h.digest128())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::{super::mask::pe_fixture, *};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Temp file removed on drop; tests write fixture binaries through it.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn create(bytes: &[u8]) -> io::Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "tourbillon-fp-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::write(&path, bytes)?;
+            Ok(TempFile(path))
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn pe_volatile_only_changes_keep_the_fingerprint() -> Result<(), io::Error> {
+        let a = TempFile::create(&pe_fixture(0x1111_1111, 0x2222_2222, [0xab; 16], 0x90))?;
+        let b = TempFile::create(&pe_fixture(
+            0x9999_9999, // different COFF TimeDateStamp
+            0x7777_7777, // different debug TimeDateStamp
+            [0xcd; 16],  // different RSDS GUID
+            0x90,        // identical code
+        ))?;
+        assert_eq!(hash_executable(&a.0)?, hash_executable(&b.0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pe_code_change_changes_the_fingerprint() -> Result<(), io::Error> {
+        let a = TempFile::create(&pe_fixture(1, 2, [0xab; 16], 0x90))?;
+        let b = TempFile::create(&pe_fixture(1, 2, [0xab; 16], 0x91))?;
+        assert_ne!(hash_executable(&a.0)?, hash_executable(&b.0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_calls() -> Result<(), io::Error> {
+        let a = TempFile::create(&pe_fixture(1, 2, [0xab; 16], 0x90))?;
+        assert_eq!(hash_executable(&a.0)?, hash_executable(&a.0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn xxh3_128_reference_vectors() {
+        // Canonical XXH3-128 digests (default seed) from the xxHash C
+        // reference, pinning the algorithm output independently of the
+        // implementing crate. `to_hex` renders high64||low64.
+        assert_eq!(bench_key("").to_hex(), "99aa06d3014798d86001c324468d497f");
+        assert_eq!(
+            bench_key("abc").to_hex(),
+            "06b05ab6733a618578af5f94892f3950"
+        );
+    }
+
+    #[test]
+    fn bench_key_is_stable_and_distinct() {
+        // The hex form is the persisted on-disk filename, so the digest of
+        // a fixed id is pinned byte-for-byte.
+        assert_eq!(
+            bench_key("sort/quick/n=1000").to_hex(),
+            "9133c287aca51949ed1c65981ddbba50"
+        );
+        assert_ne!(
+            bench_key("sort/quick/n=1000"),
+            bench_key("sort/insert/n=1000")
+        );
+        // The hex form is the on-disk filename.
+        assert_eq!(bench_key("x").to_hex().len(), 32);
+    }
+
+    #[test]
+    fn config_hash_is_exact_and_knob_sensitive() {
+        let base = MeasureConfig {
+            slice_ns: 5_000_000,
+            max_time_ns: 10_000_000_000,
+            precision: 0.02,
+            confidence: 0.95,
+            noise_threshold: 0.01,
+        };
+        assert_eq!(config_hash(&base), config_hash(&base));
+        let looser = MeasureConfig {
+            precision: 0.05,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&looser));
+        let longer = MeasureConfig {
+            slice_ns: 6_000_000,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&longer));
+        let noisier = MeasureConfig {
+            noise_threshold: 0.02,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&noisier));
+        let surer = MeasureConfig {
+            confidence: 0.99,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&surer));
+        let capped = MeasureConfig {
+            max_time_ns: 5_000_000_000,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&capped));
+        // The hex form is persisted in results files, so the digest of a
+        // fixed config is pinned byte-for-byte.
+        assert_eq!(
+            config_hash(&base).to_hex(),
+            "7c583e7d5d3c94ea4cb5c0936cc6cd01"
+        );
+    }
+}

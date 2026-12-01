@@ -1,0 +1,33 @@
+[package]
+name                   = "tourbillon"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description            = "Statistically adaptive benchmarking harness with drift-cancelling A/B comparison and fingerprinted run history"
+repository.workspace   = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+include                = ["/LICENSE-*", "/README.md", "/benches/**", "/src/**", "/tests/**"]
+
+[[test]]
+harness = false
+name    = "e2e"
+
+[[bench]]
+harness = false
+name    = "example"
+
+[dependencies]
+lexopt            = { workspace = true }
+serde_json        = { workspace = true }
+terminal_size     = { workspace = true }
+tourbillon-macros = { workspace = true }
+unicode-width     = { workspace = true }
+xxhash-rust       = { workspace = true }
+
+[dev-dependencies]
+cargo-husky = { workspace = true }
+
+[lints]
+workspace = true

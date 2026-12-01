@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members  = ["tourbillon", "tourbillon-macros"]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.85"
+repository   = "https://github.com/lxl66566/tourbillon"
+license      = "MIT OR Apache-2.0"
+keywords     = ["benchmark", "benchmarking", "measurement", "performance", "statistics"]
+categories   = ["development-tools::profiling"]
+
+[workspace.dependencies]
+cargo-husky       = { version = "1", default-features = false, features = ["precommit-hook", "run-cargo-fmt"] }
+lexopt            = "0.3"
+proc-macro2       = "1"
+quote             = "1"
+serde_json        = "1"
+syn               = { version = "2", features = ["full"] }
+terminal_size     = "0.4"
+tourbillon-macros = { path = "tourbillon-macros", version = "0.1.0" }
+unicode-width     = "0.2"
+xxhash-rust       = { version = "0.8", default-features = false, features = ["xxh3"] }
+
+[workspace.lints.clippy]
+all                     = { level = "warn", priority = -1 }
+cargo                   = { level = "warn", priority = -1 }
+doc_markdown            = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+multiple_crate_versions = "allow"
+pedantic                = { level = "warn", priority = -1 }
+wildcard_imports        = "allow"
+
+# The registry linker-section machinery requires unsafe; do not forbid it.
+[workspace.lints.rust]
+unsafe_code           = "allow"
+unused_qualifications = "warn"

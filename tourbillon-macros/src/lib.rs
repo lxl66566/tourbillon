@@ -1,0 +1,447 @@
+//! Attribute macros for tourbillon (DESIGN section 10).
+//!
+//! Generated code references the runtime crate through absolute
+//! `::tourbillon` paths: a rename of the `tourbillon` dependency is not
+//! supported (documented limitation).
+//!
+//! Group composition follows divan's pattern: `#[bench_group]` registers a
+//! group under the module path where it is applied, and `#[bench]` records
+//! `module_path!()`; the runtime composes group paths by module-path
+//! prefix matching, so nested groups accumulate without rewriting nested
+//! attributes.
+
+use proc_macro::TokenStream;
+use proc_macro2::{Span, TokenStream as TokenStream2};
+use quote::{ToTokens, format_ident, quote};
+use syn::{
+    Expr, ExprLit, FnArg, ItemFn, ItemMod, Lit, LitStr, Meta, Type, parse::Parser, parse_quote,
+    punctuated::Punctuated, token::Comma,
+};
+
+/// Register a function as a benchmark (DESIGN section 10).
+///
+/// Options:
+/// - `name = "x"`: bench name (default: the fn name)
+/// - `tags = ["a", "b"]`: stored, reserved for filtering (no v1 CLI effect)
+/// - `args = [expr, ...]`: one entry per value; each call receives the value as its sole argument,
+///   entry ids get a `/expr` suffix. Values are built once (lazily, on first use) and cloned per
+///   execution, so the value type must be `Clone + 'static`
+/// - `types = [T, ...]`: generic monomorphization, one entry per type, id suffix `/T`; the generic
+///   fn takes no runtime parameters, so values it needs are created inside its body (e.g.
+///   `T::default()`)
+///
+/// `args` and `types` are mutually exclusive.
+#[proc_macro_attribute]
+pub fn bench(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_bench(attr.into(), item.into())
+        .map_or_else(|err| err.to_compile_error().into(), Into::into)
+}
+
+/// Attach a group name (and tags) to all benchmarks inside a module
+/// (DESIGN section 10). Nested `bench_group` modules compose.
+#[proc_macro_attribute]
+pub fn bench_group(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_bench_group(attr.into(), item.into())
+        .map_or_else(|err| err.to_compile_error().into(), Into::into)
+}
+
+/// Generate the bench binary entry point (`fn main() { tourbillon::main() }`)
+/// for a `fn main()` stub in a bench target.
+#[proc_macro_attribute]
+pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_main(attr.into(), item.into())
+        .map_or_else(|err| err.to_compile_error().into(), Into::into)
+}
+
+/// Parsed `#[bench]` options.
+struct BenchOptions {
+    name: Option<LitStr>,
+    tags: Vec<LitStr>,
+    args: Option<Vec<Expr>>,
+    types: Option<Vec<Type>>,
+}
+
+/// Parsed `#[bench_group]` options.
+struct GroupOptions {
+    name: Option<LitStr>,
+    tags: Vec<LitStr>,
+}
+
+impl BenchOptions {
+    fn parse(attr: TokenStream2) -> syn::Result<Self> {
+        // `attr` is reused for the args/types exclusivity error span.
+        let metas = Punctuated::<Meta, Comma>::parse_terminated.parse2(attr.clone())?;
+        let mut options = Self {
+            name: None,
+            tags: Vec::new(),
+            args: None,
+            types: None,
+        };
+        for meta in metas {
+            let Meta::NameValue(nv) = &meta else {
+                return Err(syn::Error::new_spanned(
+                    meta,
+                    "bench options take the `key = value` form",
+                ));
+            };
+            let option = nv
+                .path
+                .get_ident()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            match option.as_str() {
+                "name" => {
+                    if options.name.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            meta,
+                            "`name` is specified more than once",
+                        ));
+                    }
+                    options.name = Some(expect_str_lit(&nv.value, "name")?);
+                },
+                "tags" => {
+                    for elem in array_elems(&nv.value, "tags")? {
+                        options.tags.push(expect_str_lit(elem, "tags")?);
+                    }
+                },
+                "args" => {
+                    if options.args.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            meta,
+                            "`args` is specified more than once",
+                        ));
+                    }
+                    options.args = Some(array_elems(&nv.value, "args")?.iter().cloned().collect());
+                },
+                "types" => {
+                    if options.types.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            meta,
+                            "`types` is specified more than once",
+                        ));
+                    }
+                    let elems = array_elems(&nv.value, "types")?;
+                    let mut types = Vec::with_capacity(elems.len());
+                    for elem in elems {
+                        types.push(syn::parse2(elem.to_token_stream()).map_err(|err| {
+                            syn::Error::new_spanned(
+                                elem,
+                                format!("`types` expects a list of types: {err}"),
+                            )
+                        })?);
+                    }
+                    options.types = Some(types);
+                },
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        meta,
+                        "unknown bench option; expected `name`, `tags`, `args`, or `types`",
+                    ));
+                },
+            }
+        }
+        if options.args.is_some() && options.types.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`args` and `types` are mutually exclusive",
+            ));
+        }
+        Ok(options)
+    }
+}
+
+impl GroupOptions {
+    fn parse(attr: TokenStream2) -> syn::Result<Self> {
+        let metas = Punctuated::<Meta, Comma>::parse_terminated.parse2(attr)?;
+        let mut options = Self {
+            name: None,
+            tags: Vec::new(),
+        };
+        for meta in metas {
+            let Meta::NameValue(nv) = &meta else {
+                return Err(syn::Error::new_spanned(
+                    meta,
+                    "bench_group options take the `key = value` form",
+                ));
+            };
+            if nv.path.is_ident("name") {
+                options.name = Some(expect_str_lit(&nv.value, "name")?);
+            } else if nv.path.is_ident("tags") {
+                for elem in array_elems(&nv.value, "tags")? {
+                    options.tags.push(expect_str_lit(elem, "tags")?);
+                }
+            } else {
+                return Err(syn::Error::new_spanned(
+                    meta,
+                    "unknown bench_group option; expected `name` or `tags`",
+                ));
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Elements of an array-valued option (`tags = [...]`, `args = [...]`).
+fn array_elems<'a>(value: &'a Expr, option: &str) -> syn::Result<&'a Punctuated<Expr, Comma>> {
+    if let Expr::Array(array) = value {
+        Ok(&array.elems)
+    } else {
+        Err(syn::Error::new_spanned(
+            value,
+            format!("`{option}` expects an array literal, like `{option} = [a, b]`"),
+        ))
+    }
+}
+
+/// Extract a string literal from a `name = ...` value.
+fn expect_str_lit(expr: &Expr, option: &str) -> syn::Result<LitStr> {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Str(lit), ..
+    }) = expr
+    {
+        Ok(lit.clone())
+    } else {
+        Err(syn::Error::new_spanned(
+            expr,
+            format!("`{option}` expects a string literal"),
+        ))
+    }
+}
+
+/// An ident rendered as a name: raw-identifier prefixes are stripped.
+fn ident_name(ident: &proc_macro2::Ident) -> String {
+    let name = ident.to_string();
+    name.strip_prefix("r#").unwrap_or(&name).to_owned()
+}
+
+/// A type rendered compactly for id suffixes (`Vec<u8>`, not `Vec < u8 >`).
+fn type_name(ty: &Type) -> String {
+    ty.to_token_stream().to_string().replace(' ', "")
+}
+
+/// `&[#("a"),*]` or `&[]` for a raw entry's tag list.
+fn tags_expr(tags: &[LitStr]) -> TokenStream2 {
+    if tags.is_empty() { quote!(&[]) } else { quote!(&[#(#tags),*]) }
+}
+
+/// One registry entry to generate: its id, entry fn name, and entry fn body.
+struct BenchEntry {
+    id: String,
+    name: proc_macro2::Ident,
+    code: TokenStream2,
+}
+
+fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
+    let func: ItemFn = syn::parse2(item)?;
+    let options = BenchOptions::parse(attr)?;
+    let sig = &func.sig;
+
+    if let Some(asyncness) = &sig.asyncness {
+        return Err(syn::Error::new_spanned(
+            asyncness,
+            "async benches are not supported",
+        ));
+    }
+    if let Some(abi) = &sig.abi {
+        return Err(syn::Error::new_spanned(
+            abi,
+            "extern-ABI benches are not supported",
+        ));
+    }
+    if let Some(receiver) = sig
+        .inputs
+        .iter()
+        .find(|arg| matches!(arg, FnArg::Receiver(_)))
+    {
+        return Err(syn::Error::new_spanned(
+            receiver,
+            "bench on methods is not supported; use a free function",
+        ));
+    }
+    if options.types.is_none() && !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "generic benches require `types = [...]` listing one instantiation per entry",
+        ));
+    }
+    if options.types.is_some() && sig.generics.params.len() != 1 {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "`types = [...]` requires a bench fn generic over exactly one type parameter",
+        ));
+    }
+
+    let base_name = options
+        .name
+        .as_ref()
+        .map_or_else(|| ident_name(&sig.ident), LitStr::value);
+    let fn_ident = &sig.ident;
+
+    let entries: Vec<BenchEntry> = if let Some(exprs) = &options.args {
+        if sig.inputs.len() != 1 {
+            return Err(syn::Error::new_spanned(
+                &sig.inputs,
+                "`args` instantiates exactly one function parameter",
+            ));
+        }
+        let FnArg::Typed(pat_type) = &sig.inputs[0] else {
+            unreachable!("receiver inputs were rejected above");
+        };
+        if matches!(*pat_type.ty, Type::ImplTrait(_)) {
+            return Err(syn::Error::new_spanned(
+                &pat_type.ty,
+                "`args` requires an explicit parameter type",
+            ));
+        }
+        // Reference lifetimes extend to 'static: the value lives in a static.
+        let ty: Type = if let Type::Reference(reference) = &*pat_type.ty {
+            let mut reference = reference.clone();
+            reference.lifetime = Some(parse_quote!('static));
+            Type::Reference(reference)
+        } else {
+            (*pat_type.ty).clone()
+        };
+        exprs
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| {
+                let name = format_ident!("__tourbillon_entry_{i}");
+                let id = format!("{}/{}", base_name, expr.to_token_stream());
+                let code = quote! {
+                    fn #name(run: &mut dyn FnMut()) {
+                        static ARG: ::std::sync::LazyLock<#ty> =
+                            ::std::sync::LazyLock::new(|| #expr);
+                        run();
+                        let value = ::std::hint::black_box(::core::clone::Clone::clone(&*ARG));
+                        ::std::hint::black_box(#fn_ident(value));
+                    }
+                };
+                BenchEntry { id, name, code }
+            })
+            .collect()
+    } else if let Some(types) = &options.types {
+        types
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                let name = format_ident!("__tourbillon_entry_{i}");
+                let id = format!("{}/{}", base_name, type_name(ty));
+                let code = quote! {
+                    fn #name(run: &mut dyn FnMut()) {
+                        run();
+                        ::std::hint::black_box(#fn_ident::<#ty>());
+                    }
+                };
+                BenchEntry { id, name, code }
+            })
+            .collect()
+    } else {
+        if !sig.inputs.is_empty() {
+            return Err(syn::Error::new_spanned(
+                &sig.inputs,
+                "bench fn takes an argument; provide `args = [...]` or make it zero-argument",
+            ));
+        }
+        let name = format_ident!("__tourbillon_entry_0");
+        let code = quote! {
+            fn #name(run: &mut dyn FnMut()) {
+                run();
+                ::std::hint::black_box(#fn_ident());
+            }
+        };
+        vec![BenchEntry {
+            id: base_name.clone(),
+            name,
+            code,
+        }]
+    };
+
+    let tags = tags_expr(&options.tags);
+    let mut fns = Vec::with_capacity(entries.len());
+    let mut registers = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let id = LitStr::new(&entry.id, Span::call_site());
+        let name = &entry.name;
+        fns.push(&entry.code);
+        registers.push(quote! {
+            ::tourbillon::__tourbillon_register_bench! {
+                module_path: ::core::module_path!(),
+                name: #id,
+                tags: #tags,
+                f: #name,
+            }
+        });
+    }
+
+    Ok(quote! {
+        #func
+        const _: () = {
+            #(#fns)*
+            #(#registers)*
+        };
+    })
+}
+
+fn expand_bench_group(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
+    let options = GroupOptions::parse(attr)?;
+    let module: ItemMod = syn::parse2(item)?;
+    if module.content.is_none() {
+        return Err(syn::Error::new_spanned(
+            &module,
+            "bench_group requires an inline module body",
+        ));
+    }
+    let mod_name = ident_name(&module.ident);
+    let group_name = options
+        .name
+        .as_ref()
+        .map_or_else(|| mod_name.clone(), LitStr::value);
+    let mod_name = LitStr::new(&mod_name, Span::call_site());
+    let group_name = LitStr::new(&group_name, Span::call_site());
+    let tags = tags_expr(&options.tags);
+    Ok(quote! {
+        #module
+        const _: () = {
+            ::tourbillon::__tourbillon_register_group! {
+                module_path: ::core::concat!(::core::module_path!(), "::", #mod_name),
+                name: #group_name,
+                tags: #tags,
+            }
+        };
+    })
+}
+
+fn expand_main(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
+    if !attr.is_empty() {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "#[tourbillon::main] takes no options",
+        ));
+    }
+    let func: ItemFn = syn::parse2(item)?;
+    let sig = &func.sig;
+    if sig.ident != "main" {
+        return Err(syn::Error::new_spanned(
+            sig,
+            "#[tourbillon::main] must be applied to `fn main()`",
+        ));
+    }
+    if !sig.generics.params.is_empty()
+        || !sig.inputs.is_empty()
+        || sig.asyncness.is_some()
+        || sig.constness.is_some()
+        || sig.abi.is_some()
+    {
+        return Err(syn::Error::new_spanned(
+            sig,
+            "#[tourbillon::main] expects a plain `fn main()`",
+        ));
+    }
+    let attrs = &func.attrs;
+    Ok(quote! {
+        #(#attrs)*
+        fn main() {
+            ::tourbillon::main()
+        }
+    })
+}

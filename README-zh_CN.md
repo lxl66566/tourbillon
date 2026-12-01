@@ -1,0 +1,171 @@
+# tourbillon
+
+[English](./README.md) | 简体中文
+
+带二进制级持久化缓存和交替 A/B 对比的 Rust benchmark 工具。
+
+## 特性
+
+- **二进制指纹缓存，避免复测。** 测试结果按编译后的二进制文件 hash 和测量参数持久化保存。代码没改时，再跑 `cargo bench` 直接从缓存读取，不再重测。bench 中途打断也能断点续测；不需要手动管理 baseline。
+- **交替执行 A/B 对比。** `cargo bench -- --compare latest` 会同时拉起缓存的旧版二进制文件和新版，A/B 交错执行。性能波动会同时落到两边，相互抵消。（思路借鉴自 [tango](https://github.com/bazhenov/tango)）
+- **自适应停止采样。** 先用短探针确定每次批处理的迭代次数，再按批采样，直到 95% 置信区间达到目标精度（默认 ±2%）。波动较大的测试会持续采样至 `--max-time` 上限（默认 10 秒）；仍然不收敛会如实标为 `imprecise`。
+- **接入简单，输出克制。** 可用 `#[tourbillon::bench]` 注册测试，支持直接测源码里的 private 函数。输出只有终端表格或单个 JSON 文件，不生成 HTML、图表或 CSV。
+
+## 快速开始
+
+在 `Cargo.toml` 中添加依赖，并关闭 bench 目标的默认测试框架：
+
+```toml
+[dev-dependencies]
+tourbillon = "0.1"
+
+[[bench]]
+name = "example"
+harness = false
+```
+
+编写 `benches/example.rs`：
+
+```rust
+use std::{hint::black_box, sync::LazyLock};
+
+// 普通 benchmark：整个函数体都会计入耗时。
+#[tourbillon::bench]
+fn sum_u64s() {
+    static DATA: LazyLock<Vec<u64>> = LazyLock::new(|| (0..8192).map(|i| i * 2 / 3).collect());
+    black_box(DATA.iter().sum::<u64>());
+}
+
+// 参数化输入：注册 `takes_n/100` 和 `takes_n/10_000`。
+// 每次执行会自动 clone 参数，并在边界处套上 `black_box`。
+#[tourbillon::bench(args = [100, 10_000])]
+fn takes_n(n: u64) {
+    let mut acc = 0u64;
+    for i in 0..n {
+        acc = acc.wrapping_mul(31).wrapping_add(i);
+    }
+    black_box(acc);
+}
+
+// 泛型实例化：注册 `accumulate/u32` 和 `accumulate/u64`。
+#[tourbillon::bench(types = [u32, u64])]
+fn accumulate<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
+    let mut acc = T::default();
+    for i in 0..512u32 {
+        acc = acc + T::from(u8::try_from(i % 256).unwrap());
+    }
+    black_box(acc);
+}
+
+// 分组：为模块内的测试加上 `sort/` 前缀。
+#[tourbillon::bench_group(name = "sort")]
+mod sort {
+    #[tourbillon::bench]
+    fn insertion() {
+        /* ... */
+    }
+}
+
+#[tourbillon::main]
+fn main() {}
+```
+
+运行 `cargo bench`：
+
+```console
+> cargo bench
+benchmark      │ time/iter  95% CI         │ samples
+───────────────┼───────────────────────────┼────────
+accumulate/u32 │     24 ns  [24..24]       │       4
+sum_u64s       │    405 ns  [405..405]     │       4
+takes_n/10_000 │  1.416 µs  [1.408..1.425] │       4
+sort
+└─ insertion   │    611 ns  [610..612]     │       4
+```
+
+## 更多示例
+
+### 把初始化放到计时循环之外
+
+构造开销较大的输入数据时，可以用 `bench_with_setup` 注册并传给 `main_with`。通过 `#[tourbillon::bench]` 静态注册的测试依然会一起运行。
+
+```rust
+fn main() {
+    let registry = tourbillon::RegistryBuilder::new().bench(tourbillon::bench_with_setup(
+        "sort/setup_sum",
+        || (0..65_536).map(u64::from).collect::<Vec<u64>>(),             // 只跑一次，不计时
+        |data: Vec<u64>| std::hint::black_box(data.iter().sum::<u64>()), // 计时的主体逻辑
+    ));
+    tourbillon::main_with(registry);
+}
+```
+
+### 测试 `src/` 中的私有函数
+
+`dev-dependencies` 在 `src/` 下不可见，改用可选依赖配一个 feature 即可：
+
+```toml
+[dependencies]
+tourbillon = { version = "0.1", optional = true }
+
+[features]
+bench = ["dep:tourbillon"]
+```
+
+```rust
+#[cfg_attr(feature = "bench", tourbillon::bench)]
+fn internal_helper() {
+    /* ... */
+}
+```
+
+运行 `cargo bench --features bench`。
+
+## 常用工作流
+
+```sh
+# 代码未改动：所有测试直接从缓存读取
+cargo bench
+
+# 改完代码后，与上一次运行做交替 A/B 对比
+cargo bench -- --compare latest
+
+# 指定历史运行的指纹前缀做对比
+cargo bench -- --compare 9f3a1c
+
+# 不改代码，对比不同运行期环境变量的性能差异
+cargo bench -- --compare latest --worker-env RAYON_NUM_THREADS=1
+
+# 只跑单个测试：传入完整 id 作为子串（--list 可查看全部 id）
+cargo bench -- sort/insertion
+
+# 按子串过滤一组测试，或用 --skip 排除指定测试
+cargo bench -- sort --skip insertion
+
+# 查看已注册的全部测试 id，不执行测量
+cargo bench -- --list
+
+# 强制重新测量
+cargo bench -- --no-resume
+cargo bench -- --rerun sort
+
+# 用于 CI 卡点：写入 JSON、关闭表格，任一测试退化则退出码为 1
+cargo bench -- --compare latest --json report.json --quiet
+```
+
+## 与 criterion、divan、tango 的区别
+
+- criterion.rs：生态成熟，提供 HTML 图表和报告。采用固定的预热时间和采样次数，做版本对比需要手动命名和管理 baseline。
+- divan：宏注册手感与 tourbillon 相似，但没有历史数据持久化、JSON 输出和内置 A/B 对比功能。
+- tango：开创了 Rust 下交替回放二进制做 A/B 对比的做法，tourbillon 的 `--compare` 正是借鉴于此。不同的是，tourbillon 还会按二进制指纹自动缓存单次结果和历史可执行文件，改完代码直接 `--compare latest` 即可，不用手工管理旧二进制。
+
+## 注意事项与限制
+
+- 计时约定：函数体内的所有操作都会被计时。请用 `std::hint::black_box` 包住输入和输出，并保证测试逻辑是确定性的，否则 A/B 配对对比不成立。
+- 精度与对比：默认的 `--precision 2`（±2%）适合日常开发，跑得快。需要更稳的单次数据时可传 `--precision 1` 或 `0.5`。想检测 1% 级别的细微差异，直接用 `--compare` 比一味调高单次精度靠谱得多。
+- 本地缓存范围：历史记录保存在本机用户缓存目录，按工作区路径和二进制指纹索引。不支持跨机器对比，升级 `tourbillon` 也会使旧缓存失效。默认保留最近 8 个可执行文件；旧二进制一旦被清理，`--compare` 会回退为读取历史采样数据，并标记为低置信度。
+
+## 文档
+
+- 完整 CLI 参数、统计细节与使用技巧：[skills/tourbillon/reference/usage.md](skills/tourbillon/reference/usage.md)
+- 示例：[tourbillon/benches/example.rs](tourbillon/benches/example.rs)

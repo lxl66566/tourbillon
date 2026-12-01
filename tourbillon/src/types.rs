@@ -1,0 +1,129 @@
+//! Shared contract types, frozen during the parallel implementation phase
+//! (DESIGN section 8). Interface changes go through the supervisor.
+
+/// Point estimate of the per-iteration time, in nanoseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Estimate {
+    /// Trimmed mean of per-iteration times.
+    pub mean: f64,
+    /// Median of per-iteration times.
+    pub median: f64,
+    /// Median absolute deviation scaled by 1.4826 (robust spread signal).
+    pub mad: f64,
+    /// Confidence interval on the mean, `(lo, hi)`.
+    pub ci: (f64, f64),
+    /// Confidence level in `[0, 1]`.
+    pub confidence: f64,
+    /// Number of samples removed by Tukey trimming.
+    pub trimmed: usize,
+}
+
+/// Raw, untrimmed samples. Every sample is `iters` executions of the bench
+/// body, so per-iteration time is `ns[i] / iters`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleSet {
+    /// Fixed iteration count used for every sample.
+    pub iters: u64,
+    /// Measured wall times, in nanoseconds.
+    pub ns: Vec<u64>,
+}
+
+/// Result of a solo measurement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchOutcome {
+    pub estimate: Estimate,
+    pub samples: SampleSet,
+    pub note: Note,
+}
+
+/// Annotation on a measured benchmark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Note {
+    /// Measured normally.
+    None,
+    /// Hard cap hit before the target precision was reached.
+    Imprecise,
+    /// All samples within timer resolution.
+    TooFast,
+    /// Loaded from history without re-measurement.
+    Cached,
+}
+
+/// Result of a paired A/B comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComparisonOutcome {
+    /// Candidate side label (fingerprint hex or binary identity).
+    pub a: String,
+    /// Baseline side label.
+    pub b: String,
+    /// Mean per-iteration difference (candidate minus baseline), in ns.
+    pub diff_mean: f64,
+    /// Percent effect relative to the baseline mean.
+    pub pct: f64,
+    /// Confidence interval on `diff_mean`, `(lo, hi)`.
+    pub ci: (f64, f64),
+    /// Confidence level in `[0, 1]`.
+    pub confidence: f64,
+    pub verdict: Verdict,
+    pub mode: CompareMode,
+    /// Number of collected pairs.
+    pub pairs: usize,
+    /// Fixed iteration count shared by both sides.
+    pub iters: u64,
+    /// Raw candidate-side wall time per pair, in ns, in pair order.
+    /// Loaded-mode outcomes carry the candidate's raw sample array.
+    pub a_samples: Vec<u64>,
+    /// Raw baseline-side wall time per pair, in ns, in pair order.
+    /// Loaded-mode outcomes carry the baseline's raw sample array.
+    pub b_samples: Vec<u64>,
+}
+
+/// Comparison verdict, derived from the reported CI position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Improved,
+    Regressed,
+    Unchanged,
+    Inconclusive,
+}
+
+/// How a comparison was executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareMode {
+    /// Both sides executed interleaved in the same seconds (primary path).
+    ReplayInterleave,
+    /// Stored raw samples against a fresh run; labeled low-confidence.
+    LoadedCrossSession,
+}
+
+/// Measurement-affecting knobs; hashed into `config_hash` (DESIGN section 6.2).
+/// Analysis-only knobs (color, verbosity, output paths) are excluded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasureConfig {
+    /// Target slice duration for the iteration probe, in ns (default 5 ms).
+    pub slice_ns: u64,
+    /// Target relative CI half-width (default 0.02).
+    pub precision: f64,
+    /// Confidence level for all CIs, in `[0, 1]` (default 0.95).
+    pub confidence: f64,
+    /// Hard wall-time cap per benchmark or pair, in ns (default 10 s).
+    pub max_time_ns: u64,
+    /// Noise band for comparison verdicts, as a fraction (default 0.01).
+    pub noise_threshold: f64,
+}
+
+/// Identity of one benchmark within a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchMeta {
+    /// Canonical id (`group/subgroup/.../function[/arg]`).
+    pub id: String,
+    /// Group path derived from `#[bench_group]` nesting.
+    pub group: Vec<String>,
+    /// Registration order within the binary.
+    pub index: usize,
+}
+
+/// Erased benchmark body passed to the engine as a plain mutable callable.
+/// The registry stores erased entry points and the dispatch site reborrows
+/// them as this type, so neither lane owns the other's types.
+pub type BenchFn<'a> = &'a mut (dyn FnMut() + 'a);

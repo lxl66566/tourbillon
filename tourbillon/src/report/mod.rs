@@ -1,0 +1,673 @@
+//! Report façade: solo, comparison, and history listings.
+//!
+//! Colors resolve from `--color` semantics: `Always`/`Never` are decided by
+//! the caller, `Auto` follows `CLICOLOR_FORCE` > `NO_COLOR` > terminal
+//! detection. Every entry point takes the resolved [`ColorMode`] from the
+//! caller; `Auto` is resolved against the stream the entry point writes to.
+
+mod format;
+mod table;
+
+use std::io::{self, IsTerminal, Write};
+
+use table::{Align, Cell, Column, Sep, Span, Style, Table, paint};
+
+use crate::{
+    cli::ColorMode,
+    error::Error,
+    types::{BenchMeta, BenchOutcome, CompareMode, ComparisonOutcome, Note, Verdict},
+};
+
+/// Resolve whether ANSI color should be emitted for `mode`, given that the
+/// target stream reports `is_terminal`. `Auto` honors `CLICOLOR_FORCE`
+/// (non-empty, not `0`) and `NO_COLOR` (non-empty).
+#[must_use]
+pub fn resolve_color(mode: ColorMode, is_terminal: bool) -> bool {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let force = std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0");
+    resolve_color_with(mode, is_terminal, no_color, force)
+}
+
+/// Environment-free core of [`resolve_color`].
+// The three bools mirror the terminal and NO_COLOR/CLICOLOR_FORCE signals.
+#[allow(clippy::fn_params_excessive_bools)]
+fn resolve_color_with(mode: ColorMode, is_terminal: bool, no_color: bool, force: bool) -> bool {
+    match mode {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => force || (!no_color && is_terminal),
+    }
+}
+
+/// Terminal width: `terminal_size`, then `COLUMNS`, then 80.
+fn terminal_width() -> usize {
+    if let Some((w, _)) = terminal_size::terminal_size() {
+        return w.0 as usize;
+    }
+    if let Some(cols) = std::env::var_os("COLUMNS") {
+        if let Ok(n) = cols.to_string_lossy().parse::<usize>()
+            && n > 0
+        {
+            return n;
+        }
+    }
+    80
+}
+
+/// Rows sorted by group path, then id (stable).
+fn sort_by_group<T>(
+    rows: Vec<&T>,
+    group: impl Fn(&T) -> &[String],
+    id: impl Fn(&T) -> &str,
+) -> Vec<&T> {
+    let mut rows = rows;
+    rows.sort_by(|a, b| group(a).cmp(group(b)).then_with(|| id(a).cmp(id(b))));
+    rows
+}
+
+/// Format a benchmark name cell: plain id at top level, dimmed tree
+/// connector plus stripped leaf inside a group.
+fn name_cell(id: &str, group_prefix: Option<&str>, is_last_in_group: bool) -> Cell {
+    let Some(prefix) = group_prefix else {
+        return Cell::new(id, Align::Left);
+    };
+    let leaf = id.strip_prefix(prefix).unwrap_or(id);
+    let branch = if is_last_in_group { "└─ " } else { "├─ " };
+    Cell::spans(
+        vec![Span::styled(branch, Style::Dim), Span::plain(leaf)],
+        Align::Left,
+    )
+}
+
+/// Note text and style for the note column.
+fn note_label(note: Note) -> (&'static str, Option<Style>) {
+    match note {
+        Note::None => ("", None),
+        Note::Imprecise => ("imprecise", Some(Style::Dim)),
+        Note::TooFast => ("too fast", Some(Style::Dim)),
+        Note::Cached => ("cached", Some(Style::Yellow)),
+    }
+}
+
+/// Verdict text and style for the verdict column.
+fn verdict_label(verdict: Verdict) -> (&'static str, Option<Style>) {
+    match verdict {
+        Verdict::Improved => ("improved", Some(Style::Green)),
+        Verdict::Regressed => ("regressed", Some(Style::Red)),
+        Verdict::Unchanged => ("unchanged", Some(Style::Dim)),
+        Verdict::Inconclusive => ("inconclusive", Some(Style::Yellow)),
+    }
+}
+
+/// Percent-form CI bracket of the paired diff relative to the baseline
+/// mean (`[±0.40%]`). The outcome carries the diff in ns and the percent
+/// effect, so the baseline mean is derived as `100 × diff / pct`; a zero
+/// percent effect leaves the baseline underivable and the bracket prints
+/// `n/a`.
+fn delta_percent_ci(comparison: &ComparisonOutcome) -> String {
+    let half = (comparison.ci.1 - comparison.ci.0) / 2.0;
+    if half == 0.0 {
+        return "[\u{b1}0.00%]".to_owned();
+    }
+    let base = (comparison.diff_mean * 100.0 / comparison.pct).abs();
+    if !base.is_finite() || base == 0.0 || !half.is_finite() {
+        return "[\u{b1}n/a]".to_owned();
+    }
+    let relative = half / base * 100.0;
+    format::format_pct_ci(-relative, relative)
+}
+
+/// Paired `(time/iter, CI)` cells: point estimate right-aligned, CI
+/// bracket left-aligned and dimmed.
+fn time_cells(outcome: &BenchOutcome) -> (Cell, Cell) {
+    let est = &outcome.estimate;
+    (
+        Cell::new(
+            format::format_duration(format::ns_round(est.mean)),
+            Align::Right,
+        ),
+        Cell::styled(
+            format::format_ci(est.ci.0, est.ci.1),
+            Align::Left,
+            Style::Dim,
+        ),
+    )
+}
+
+/// A left-aligned cell that is styled only when it carries a style.
+fn label_cell(label: &str, style: Option<Style>) -> Cell {
+    match style {
+        Some(style) => Cell::styled(label, Align::Left, style),
+        None => Cell::new(label, Align::Left),
+    }
+}
+
+/// CI sub-column header for the runs' confidence level.
+fn ci_header(confidence: f64) -> String {
+    format!("{}% CI", (confidence * 100.0).round())
+}
+
+/// Render the solo-run table: benchmark, time/iter, CI, samples, and
+/// (when non-empty) note. `Auto` colors resolve against stdout.
+pub fn report_solo(
+    out: &mut dyn Write,
+    results: &[(BenchMeta, BenchOutcome)],
+    color: ColorMode,
+) -> io::Result<()> {
+    let width = terminal_width();
+    let color = resolve_color(color, io::stdout().is_terminal());
+    writeln!(out, "{}", solo_table(results).render(width, color))
+}
+
+/// Solo table builder (private width/color seam for tests).
+fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
+    let conf = results
+        .first()
+        .map_or(0.95, |(_, outcome)| outcome.estimate.confidence);
+    let has_notes = results
+        .iter()
+        .any(|(_, outcome)| outcome.note != Note::None);
+    let mut cols = vec![
+        Column::new("benchmark", Align::Left, Sep::Rule),
+        Column::new("time/iter", Align::Right, Sep::Rule),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap),
+        Column::new("samples", Align::Right, Sep::Rule),
+    ];
+    if has_notes {
+        cols.push(Column::new("note", Align::Left, Sep::Rule));
+    }
+    let mut table = Table::new(cols);
+    let rows = sort_by_group(
+        results.iter().collect(),
+        |r| r.0.group.as_slice(),
+        |r| r.0.id.as_str(),
+    );
+    let mut idx = 0;
+    while idx < rows.len() {
+        let group = &rows[idx].0.group;
+        let mut end = idx;
+        while end < rows.len() && rows[end].0.group == *group {
+            end += 1;
+        }
+        let prefix = if group.is_empty() {
+            None
+        } else {
+            let path = group.join("/");
+            table.group(&path);
+            Some(format!("{path}/"))
+        };
+        let count = end - idx;
+        for (i, (meta, outcome)) in rows[idx..end].iter().enumerate() {
+            let (time, ci) = time_cells(outcome);
+            let mut cells = vec![
+                name_cell(&meta.id, prefix.as_deref(), i + 1 == count),
+                time,
+                ci,
+                Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
+            ];
+            if has_notes {
+                let (label, style) = note_label(outcome.note);
+                cells.push(label_cell(label, style));
+            }
+            table.push(cells);
+        }
+        idx = end;
+    }
+    table
+}
+
+/// One row of a comparison table: a bench compared on both sides, or one
+/// present on only one side.
+#[derive(Debug, Clone)]
+pub enum CompareRow {
+    /// Compared against the baseline.
+    Compared {
+        meta: BenchMeta,
+        outcome: BenchOutcome,
+        comparison: ComparisonOutcome,
+    },
+    /// Present in the current run only, with its fresh measurement.
+    Added {
+        meta: BenchMeta,
+        outcome: BenchOutcome,
+    },
+    /// Present in the baseline only, as a stored bench id.
+    Removed(String),
+}
+
+impl CompareRow {
+    /// Sort keys: the id and its group path.
+    fn keys(&self) -> (&str, &[String]) {
+        match self {
+            CompareRow::Compared { meta, .. } | CompareRow::Added { meta, .. } => {
+                (meta.id.as_str(), &meta.group)
+            },
+            CompareRow::Removed(id) => (id.as_str(), &[]),
+        }
+    }
+}
+
+/// Render the comparison table against `baseline_label` (a fingerprint
+/// prefix or `latest`): benchmark, time/iter, CI, delta with CI, verdict,
+/// samples (pairs), and (when non-empty) note. Added and removed rows mark
+/// one-sided benches. Loaded cross-session comparisons carry a
+/// `†cross-session` note and a footer explaining the low-confidence caveat.
+/// `Auto` colors resolve against stdout.
+pub fn report_compare(
+    out: &mut dyn Write,
+    rows: &[CompareRow],
+    baseline_label: &str,
+    color: ColorMode,
+) -> io::Result<()> {
+    let width = terminal_width();
+    let color = resolve_color(color, io::stdout().is_terminal());
+    let (table, cross_session) = compare_table(rows, baseline_label);
+    writeln!(out, "{}", table.render(width, color))?;
+    if cross_session {
+        writeln!(out)?;
+        writeln!(
+            out,
+            "{}{}",
+            paint("†", Some(Style::Yellow), color),
+            paint(
+                " cross-session comparison: the baseline binary is not cached, stored samples are \
+                 compared against a fresh run, so machine drift is not cancelled (low confidence).",
+                Some(Style::Dim),
+                color,
+            )
+        )?;
+    }
+    Ok(())
+}
+
+/// Comparison table builder; also reports whether any row is a loaded
+/// cross-session comparison (private seam for tests).
+fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
+    let conf = rows
+        .iter()
+        .find_map(|row| match row {
+            CompareRow::Compared { comparison, .. } => Some(comparison.confidence),
+            _ => None,
+        })
+        .unwrap_or(0.95);
+    let mut has_notes = false;
+    let mut pct_w = 0usize;
+    let mut ci_w = 0usize;
+    for row in rows {
+        if let CompareRow::Compared {
+            outcome,
+            comparison,
+            ..
+        } = row
+        {
+            if outcome.note != Note::None || comparison.mode == CompareMode::LoadedCrossSession {
+                has_notes = true;
+            }
+            pct_w = pct_w.max(format::visible_width(&format::format_percent(
+                comparison.pct,
+            )));
+            ci_w = ci_w.max(format::visible_width(&delta_percent_ci(comparison)));
+        }
+    }
+
+    let mut cols = vec![
+        Column::new("benchmark", Align::Left, Sep::Rule),
+        Column::new("time/iter", Align::Right, Sep::Rule),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap),
+        Column::new(format!("Δ vs {baseline_label}"), Align::Left, Sep::Rule),
+        Column::new("verdict", Align::Left, Sep::Rule),
+        Column::new("samples", Align::Right, Sep::Rule),
+    ];
+    if has_notes {
+        cols.push(Column::new("note", Align::Left, Sep::Rule));
+    }
+    let mut table = Table::new(cols);
+    let sorted = sort_by_group(rows.iter().collect(), |r| r.keys().1, |r| r.keys().0);
+
+    let dash_delta = || {
+        let text = if pct_w > 0 { format!("{:>pct_w$}", "—") } else { "—".to_owned() };
+        Cell::styled(text, Align::Left, Style::Dim)
+    };
+
+    let mut cross_session = false;
+    let mut idx = 0;
+    while idx < sorted.len() {
+        let group = sorted[idx].keys().1;
+        let mut end = idx;
+        while end < sorted.len() && sorted[end].keys().1 == group {
+            end += 1;
+        }
+        let prefix = if group.is_empty() {
+            None
+        } else {
+            let path = group.join("/");
+            table.group(&path);
+            Some(format!("{path}/"))
+        };
+        let count = end - idx;
+        for (i, row) in sorted[idx..end].iter().enumerate() {
+            let is_last = i + 1 == count;
+            let mut cells = match row {
+                CompareRow::Compared {
+                    meta,
+                    outcome,
+                    comparison,
+                } => {
+                    let (verdict_text, verdict_style) = verdict_label(comparison.verdict);
+                    let pct = format::format_percent(comparison.pct);
+                    let dci = delta_percent_ci(comparison);
+                    let delta_cell = Cell::spans(
+                        vec![
+                            Span::opt(format!("{pct:>pct_w$}"), verdict_style),
+                            Span::styled(format!(" {dci:<ci_w$}"), Style::Dim),
+                        ],
+                        Align::Left,
+                    );
+                    let is_cross = comparison.mode == CompareMode::LoadedCrossSession;
+                    cross_session |= is_cross;
+                    let (time, ci) = time_cells(outcome);
+                    let mut row_cells = vec![
+                        name_cell(&meta.id, prefix.as_deref(), is_last),
+                        time,
+                        ci,
+                        delta_cell,
+                        label_cell(verdict_text, verdict_style),
+                        Cell::new(comparison.pairs.to_string(), Align::Right),
+                    ];
+                    if has_notes {
+                        let (note, note_style) = note_label(outcome.note);
+                        let note_text = match (note.is_empty(), is_cross) {
+                            (false, true) => format!("{note} †cross-session"),
+                            (true, true) => "†cross-session".to_owned(),
+                            _ => note.to_owned(),
+                        };
+                        let note_style = if is_cross { Some(Style::Yellow) } else { note_style };
+                        row_cells.push(label_cell(&note_text, note_style));
+                    }
+                    row_cells
+                },
+                CompareRow::Added { meta, outcome } => {
+                    let (time, ci) = time_cells(outcome);
+                    let mut row_cells = vec![
+                        name_cell(&meta.id, prefix.as_deref(), is_last),
+                        time,
+                        ci,
+                        dash_delta(),
+                        label_cell("added", Some(Style::Dim)),
+                        Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
+                    ];
+                    if has_notes {
+                        row_cells.push(Cell::empty());
+                    }
+                    row_cells
+                },
+                CompareRow::Removed(id) => {
+                    let mut row_cells = vec![
+                        name_cell(id, prefix.as_deref(), is_last),
+                        Cell::styled("—", Align::Right, Style::Dim),
+                        Cell::empty(),
+                        dash_delta(),
+                        label_cell("removed", Some(Style::Dim)),
+                        Cell::styled("—", Align::Right, Style::Dim),
+                    ];
+                    if has_notes {
+                        row_cells.push(Cell::empty());
+                    }
+                    row_cells
+                },
+            };
+            // Ensure note-less rows always match the column count.
+            debug_assert_eq!(cells.len(), 6 + usize::from(has_notes));
+            table.push(std::mem::take(&mut cells));
+        }
+        idx = end;
+    }
+    (table, cross_session)
+}
+
+/// Render the `--list` listing: a grouped tree, one line per benchmark.
+/// `Auto` colors resolve against stdout.
+pub fn report_list(out: &mut dyn Write, entries: &[BenchMeta], color: ColorMode) -> io::Result<()> {
+    let color = resolve_color(color, io::stdout().is_terminal());
+    let entries = sort_by_group(
+        entries.iter().collect(),
+        |m: &BenchMeta| m.group.as_slice(),
+        |m: &BenchMeta| m.id.as_str(),
+    );
+    let mut idx = 0;
+    while idx < entries.len() {
+        let group = &entries[idx].group;
+        let mut end = idx;
+        while end < entries.len() && entries[end].group == *group {
+            end += 1;
+        }
+        if group.is_empty() {
+            for meta in &entries[idx..end] {
+                writeln!(out, "{}", meta.id)?;
+            }
+        } else {
+            let path = group.join("/");
+            writeln!(out, "{}", paint(&path, Some(Style::Bold), color))?;
+            let prefix = format!("{path}/");
+            let count = end - idx;
+            for (i, meta) in entries[idx..end].iter().enumerate() {
+                let leaf = meta.id.strip_prefix(&prefix).unwrap_or(meta.id.as_str());
+                let branch = if i + 1 == count { "└─" } else { "├─" };
+                writeln!(out, "{} {leaf}", paint(branch, Some(Style::Dim), color))?;
+            }
+        }
+        idx = end;
+    }
+    Ok(())
+}
+
+/// Render a fatal error diagnostic (exit code 2 path). `Auto` colors
+/// resolve against stderr.
+pub fn report_error(out: &mut dyn Write, err: &Error, color: ColorMode) -> io::Result<()> {
+    let color = resolve_color(color, io::stderr().is_terminal());
+    let label = paint("error:", Some(Style::Red), color);
+    writeln!(out, "{label} {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(id: &str, group: &[&str]) -> BenchMeta {
+        BenchMeta {
+            id: id.to_owned(),
+            group: group.iter().map(|g| (*g).to_owned()).collect(),
+            index: 0,
+        }
+    }
+
+    fn outcome(mean: f64, lo: f64, hi: f64, samples: usize, note: Note) -> BenchOutcome {
+        BenchOutcome {
+            estimate: crate::types::Estimate {
+                mean,
+                median: mean,
+                mad: 1.0,
+                ci: (lo, hi),
+                confidence: 0.95,
+                trimmed: 0,
+            },
+            samples: crate::types::SampleSet {
+                iters: 10,
+                ns: vec![100; samples],
+            },
+            note,
+        }
+    }
+
+    fn comparison(pct: f64, verdict: Verdict, mode: CompareMode) -> ComparisonOutcome {
+        ComparisonOutcome {
+            a: "cand".to_owned(),
+            b: "base".to_owned(),
+            diff_mean: pct,
+            pct,
+            ci: (pct - 0.4, pct + 0.4),
+            confidence: 0.95,
+            verdict,
+            mode,
+            pairs: 40,
+            iters: 10,
+            a_samples: Vec::new(),
+            b_samples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn solo_golden_snapshot() {
+        let rows = [
+            (
+                meta("sort/quick/n=1000", &["sort"]),
+                outcome(890.0, 885.0, 896.0, 60, Note::None),
+            ),
+            (
+                meta("sort/insertion/n=1000", &["sort"]),
+                outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise),
+            ),
+            (
+                meta("plain_bench", &[]),
+                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::Cached),
+            ),
+        ];
+        let out = solo_table(&rows).render(100, false);
+        let expected = "\
+benchmark           │ time/iter  95% CI         │ samples │ note
+────────────────────┼───────────────────────────┼─────────┼──────────
+plain_bench         │    1.5 ms  [1.4..1.6]     │      30 │ cached
+sort
+├─ insertion/n=1000 │  1.234 µs  [1.230..1.239] │      48 │ imprecise
+└─ quick/n=1000     │    890 ns  [885..896]     │      60 │";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn solo_omits_empty_note_column() {
+        let rows = [
+            (
+                meta("plain_bench", &[]),
+                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
+            ),
+            (
+                meta("sort/quick", &["sort"]),
+                outcome(890.0, 885.0, 896.0, 60, Note::None),
+            ),
+        ];
+        let out = solo_table(&rows).render(100, false);
+        let expected = "\
+benchmark   │ time/iter  95% CI     │ samples
+────────────┼───────────────────────┼────────
+plain_bench │    1.5 ms  [1.4..1.6] │      30
+sort
+└─ quick    │    890 ns  [885..896] │      60";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn compare_marks_cross_session_and_verdicts() {
+        let rows = [
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+            CompareRow::Compared {
+                meta: meta("sort/insertion", &["sort"]),
+                outcome: outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::None),
+                comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
+            },
+        ];
+        let (table, cross) = compare_table(&rows, "abc123");
+        let out = table.render(100, false);
+        let expected = "\
+benchmark    │ time/iter  95% CI         │ Δ vs abc123     │ verdict   │ samples │ note
+─────────────┼───────────────────────────┼─────────────────┼───────────┼─────────┼───────────────
+sort
+├─ insertion │  1.234 µs  [1.230..1.239] │ -0.45% [±0.40%] │ improved  │      40 │ †cross-session
+└─ quick     │    890 ns  [885..896]     │ +1.23% [±0.40%] │ regressed │      40 │";
+        assert_eq!(out, expected);
+        assert!(cross, "footer requested");
+    }
+
+    #[test]
+    fn added_and_removed_rows_render() {
+        let rows = [
+            CompareRow::Added {
+                meta: meta("fresh_bench", &[]),
+                outcome: outcome(2_000.0, 1_900.0, 2_100.0, 12, Note::None),
+            },
+            CompareRow::Removed("sort/gone".to_owned()),
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(0.0, Verdict::Unchanged, CompareMode::ReplayInterleave),
+            },
+        ];
+        let (table, cross) = compare_table(&rows, "ab12");
+        let out = table.render(100, false);
+        let expected = "\
+benchmark   │ time/iter  95% CI     │ Δ vs ab12     │ verdict   │ samples
+────────────┼───────────────────────┼───────────────┼───────────┼────────
+fresh_bench │      2 µs  [1.9..2.1] │      —        │ added     │      12
+sort/gone   │         —             │      —        │ removed   │       —
+sort
+└─ quick    │    890 ns  [885..896] │ +0.00% [±n/a] │ unchanged │      40";
+        assert_eq!(out, expected);
+        assert!(!cross, "no cross-session rows");
+        let gone = out
+            .lines()
+            .find(|line| line.contains("sort/gone"))
+            .expect("removed row rendered");
+        assert_eq!(gone.matches('—').count(), 3, "{gone}");
+    }
+
+    #[test]
+    fn list_renders_a_grouped_tree() {
+        let entries = [
+            meta("sort/quick/n=1000", &["sort"]),
+            meta("sort/insertion/n=10", &["sort"]),
+            meta("bench_top", &[]),
+        ];
+        let mut buf = Vec::new();
+        report_list(&mut buf, &entries, ColorMode::Auto).expect("test precondition");
+        let text = String::from_utf8(buf).expect("test precondition");
+        let expected = "\
+bench_top
+sort
+├─ insertion/n=10
+└─ quick/n=1000
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn color_mode_resolution() {
+        use ColorMode::{Always, Auto, Never};
+        assert!(resolve_color_with(Always, false, true, false));
+        assert!(!resolve_color_with(Never, true, false, true));
+        assert!(resolve_color_with(Auto, false, false, true), "force wins");
+        assert!(
+            !resolve_color_with(Auto, true, true, false),
+            "NO_COLOR wins"
+        );
+        assert!(resolve_color_with(Auto, true, false, false));
+        assert!(!resolve_color_with(Auto, false, false, false));
+    }
+
+    #[test]
+    fn error_report_is_one_line() {
+        let mut buf = Vec::new();
+        report_error(
+            &mut buf,
+            &Error::Usage("bad flag".to_owned()),
+            ColorMode::Auto,
+        )
+        .expect("test precondition");
+        assert_eq!(
+            String::from_utf8(buf).expect("test precondition"),
+            "error: usage error: bad flag\n"
+        );
+    }
+}

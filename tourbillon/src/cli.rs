@@ -1,0 +1,494 @@
+//! Command-line surface: lexopt-based parsing and filtering (DESIGN section 9).
+
+use std::{ffi::OsString, time::Duration};
+
+use lexopt::{Parser, prelude::*};
+
+use crate::{error::Error, types::MeasureConfig};
+
+/// Hand-written help text; the caller prints it and exits 0 on `--help`.
+pub const HELP: &str = "\
+Usage: <bench binary> [filter] [OPTIONS]
+
+Benchmark harness options:
+  [filter]                  Run only benches whose id contains this substring
+  --skip <substr>           Exclude benches whose id contains this substring
+  --list                    Print the registered bench ids and exit
+  --json <path|->           Write a machine-readable run document (`-` = stdout,
+                            the table is suppressed so stdout stays pure JSON)
+  --color <auto|always|never>
+                            ANSI colors (default: auto)
+  --quiet                   Suppress the report table (JSON is unaffected)
+
+  --compare <fp-prefix|latest>
+                            Compare against a stored fingerprint
+  --worker-env <KEY=VALUE>  Set KEY in the candidate worker of a replay
+                            comparison (repeatable; KEY= with an empty value
+                            clears the variable; the baseline is unaffected)
+  --no-resume               Re-measure even when cached results match
+  --rerun <substr>          Re-measure matching benches, resume the rest
+  --gc <keep-n>             Prune history, keeping the newest n fingerprints
+
+  --slice <dur>             Probe target duration (default: 5ms, min: 100us)
+  --precision <pct>         Target relative CI half-width (default: 2%)
+  --confidence <pct>        CI confidence level (default: 95%)
+  --noise-threshold <pct>   Comparison noise band (default: 1%)
+  --max-time <dur>          Hard wall-time cap per bench (default: 10s)
+
+  -h, --help                Print this help";
+
+/// `--color` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// Parsed command line: filters, measurement knobs, output options.
+///
+/// Percent options are stored as fractions (`2%` as `0.02`); durations as
+/// `std::time::Duration`.
+// Flat flag struct: each bool mirrors one CLI switch.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cli {
+    /// `--help` was passed; the caller prints `HELP` and exits 0.
+    pub help: bool,
+    /// Positional substring filter for bench ids.
+    pub filter: Option<String>,
+    /// `--skip <substr>`: exclude matching bench ids.
+    pub skip: Option<String>,
+    /// `--list`: print bench ids and exit.
+    pub list: bool,
+    /// `--json <path|->`: machine-readable run document.
+    pub json: Option<String>,
+    /// `--color`.
+    pub color: ColorMode,
+    /// `--quiet`.
+    pub quiet: bool,
+    /// `--compare <fp-prefix|latest>`.
+    pub compare: Option<String>,
+    /// `--worker-env <KEY=VALUE>` overrides for the candidate worker of
+    /// a replay-interleave comparison (repeatable; `KEY=` clears).
+    pub worker_env: Vec<crate::engine::WorkerEnv>,
+    /// `--no-resume`: re-measure even when cached results match.
+    pub no_resume: bool,
+    /// `--rerun <substr>`: re-measure matching benches, resume the rest.
+    pub rerun: Option<String>,
+    /// `--gc <keep-n>`: prune history, keep the newest n fingerprints.
+    pub gc: Option<usize>,
+    /// `--slice`: probe target duration (default 5 ms, min 100 us).
+    pub slice: Duration,
+    /// `--precision <pct>` as a fraction (default 2%).
+    pub precision: f64,
+    /// `--confidence <pct>` as a fraction (default 95%).
+    pub confidence: f64,
+    /// `--noise-threshold <pct>` as a fraction (default 1%).
+    pub noise_threshold: f64,
+    /// `--max-time`: hard wall-time cap per bench (default 10 s).
+    pub max_time: Duration,
+}
+
+impl Default for Cli {
+    fn default() -> Self {
+        Self {
+            help: false,
+            filter: None,
+            skip: None,
+            list: false,
+            json: None,
+            color: ColorMode::Auto,
+            quiet: false,
+            compare: None,
+            worker_env: Vec::new(),
+            no_resume: false,
+            rerun: None,
+            gc: None,
+            slice: Duration::from_millis(5),
+            precision: 0.02,
+            confidence: 0.95,
+            noise_threshold: 0.01,
+            max_time: Duration::from_secs(10),
+        }
+    }
+}
+
+impl Cli {
+    /// Measurement-affecting knobs (DESIGN section 6.2): the inputs of the
+    /// history `config_hash`. Analysis-only knobs are excluded.
+    #[must_use]
+    pub fn measure_config(&self) -> MeasureConfig {
+        MeasureConfig {
+            slice_ns: crate::nanos_saturated(self.slice),
+            precision: self.precision,
+            confidence: self.confidence,
+            max_time_ns: crate::nanos_saturated(self.max_time),
+            noise_threshold: self.noise_threshold,
+        }
+    }
+}
+
+/// Parse the process arguments.
+pub fn parse() -> Result<Cli, Error> {
+    parse_from(std::env::args_os().skip(1))
+}
+
+/// Parse `args` (already excluding the program path); the testable variant
+/// of [`parse`].
+pub fn parse_from<I>(args: I) -> Result<Cli, Error>
+where
+    I: IntoIterator,
+    I::Item: Into<OsString>,
+{
+    let mut parser = Parser::from_args(args);
+    let mut cli = Cli::default();
+    while let Some(arg) = parser.next().map_err(|err| usage(&err))? {
+        match arg {
+            Short('h') | Long("help") => cli.help = true,
+            // `cargo bench` passes --bench to the bench binary (libtest
+            // convention); a harness=false target must tolerate it.
+            Long("bench") => {},
+            Long("list") => cli.list = true,
+            Long("skip") => cli.skip = Some(value(&mut parser, "--skip")?),
+            Long("json") => cli.json = Some(value(&mut parser, "--json")?),
+            Long("color") => {
+                let raw = value(&mut parser, "--color")?;
+                cli.color = parse_color(&raw)?;
+            },
+            Long("quiet") => cli.quiet = true,
+            Long("compare") => cli.compare = Some(value(&mut parser, "--compare")?),
+            Long("worker-env") => {
+                let raw = value(&mut parser, "--worker-env")?;
+                cli.worker_env.push(parse_worker_env(&raw)?);
+            },
+            Long("no-resume") => cli.no_resume = true,
+            Long("rerun") => cli.rerun = Some(value(&mut parser, "--rerun")?),
+            Long("gc") => cli.gc = Some(parse_count("--gc", &value(&mut parser, "--gc")?)?),
+            Long("slice") => {
+                const MIN_SLICE: Duration = Duration::from_micros(100);
+                let raw = value(&mut parser, "--slice")?;
+                let duration = parse_duration("--slice", &raw)?;
+                if duration < MIN_SLICE {
+                    return Err(Error::Usage(format!(
+                        "--slice must be at least 100us, got `{raw}`"
+                    )));
+                }
+                cli.slice = duration;
+            },
+            Long("precision") => {
+                cli.precision =
+                    parse_pct("--precision", &value(&mut parser, "--precision")?, false)?;
+            },
+            Long("confidence") => {
+                cli.confidence =
+                    parse_pct("--confidence", &value(&mut parser, "--confidence")?, false)?;
+            },
+            Long("noise-threshold") => {
+                cli.noise_threshold = parse_pct(
+                    "--noise-threshold",
+                    &value(&mut parser, "--noise-threshold")?,
+                    true,
+                )?;
+            },
+            Long("max-time") => {
+                cli.max_time = parse_duration("--max-time", &value(&mut parser, "--max-time")?)?;
+            },
+            Value(raw) => {
+                let raw = raw.to_string_lossy().into_owned();
+                if cli.filter.is_some() {
+                    return Err(Error::Usage(format!(
+                        "only one filter substring is supported, got `{raw}`"
+                    )));
+                }
+                cli.filter = Some(raw);
+            },
+            other => return Err(Error::Usage(format!("unexpected argument: {other:?}"))),
+        }
+    }
+    Ok(cli)
+}
+
+/// Read the value of the flag `flag` from `parser`.
+fn value(parser: &mut Parser, flag: &str) -> Result<String, Error> {
+    parser
+        .value()
+        .map_err(|err| Error::Usage(format!("{flag}: {err}")))
+        .map(|raw| raw.to_string_lossy().into_owned())
+}
+
+fn usage(err: &lexopt::Error) -> Error {
+    Error::Usage(err.to_string())
+}
+
+fn parse_color(raw: &str) -> Result<ColorMode, Error> {
+    match raw {
+        "auto" => Ok(ColorMode::Auto),
+        "always" => Ok(ColorMode::Always),
+        "never" => Ok(ColorMode::Never),
+        _ => Err(Error::Usage(format!(
+            "--color must be auto, always, or never, got `{raw}`"
+        ))),
+    }
+}
+
+fn parse_count(flag: &str, raw: &str) -> Result<usize, Error> {
+    raw.parse().map_err(|_| {
+        Error::Usage(format!(
+            "{flag} expects a non-negative integer, got `{raw}`"
+        ))
+    })
+}
+
+/// Parse one `--worker-env` entry: `KEY=VALUE` sets the variable for the
+/// candidate worker, `KEY=` (empty value) clears it.
+fn parse_worker_env(raw: &str) -> Result<crate::engine::WorkerEnv, Error> {
+    let (key, value) = raw.split_once('=').ok_or_else(|| {
+        Error::Usage(format!(
+            "--worker-env expects KEY=VALUE or KEY= (clear), got `{raw}`"
+        ))
+    })?;
+    if key.is_empty() {
+        return Err(Error::Usage(format!(
+            "--worker-env key must not be empty, got `{raw}`"
+        )));
+    }
+    Ok(crate::engine::WorkerEnv {
+        key: key.to_owned(),
+        value: if value.is_empty() { None } else { Some(value.to_owned()) },
+    })
+}
+
+/// Parse a percentage like `2` or `2%` into a fraction (`0.02`). The value
+/// must lie in `(0, 100)` — or `[0, 100)` when `zero` is allowed.
+fn parse_pct(flag: &str, raw: &str, zero: bool) -> Result<f64, Error> {
+    let stripped = raw.strip_suffix('%').unwrap_or(raw);
+    let pct: f64 = stripped.parse().map_err(|_| {
+        Error::Usage(format!(
+            "{flag} expects a percentage like `2` or `2%`, got `{raw}`"
+        ))
+    })?;
+    if !pct.is_finite() || pct < 0.0 || !zero && pct == 0.0 || pct >= 100.0 {
+        return Err(Error::Usage(format!(
+            "{flag} must be {}0 and 100, got `{raw}`",
+            if zero { "between " } else { "greater than " }
+        )));
+    }
+    Ok(pct / 100.0)
+}
+
+/// Parse a duration like `10ms`, `5s`, `1.5s`, `100us`, or a plain number
+/// (seconds). NaN, infinities, non-positive, and out-of-range values are
+/// rejected with a friendly error; `Duration::from_secs_f64` panics are
+/// forbidden (DESIGN section 9), so `try_from_secs_f64` is used.
+fn parse_duration(flag: &str, raw: &str) -> Result<Duration, Error> {
+    let numeric = |c: char| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E');
+    let split = raw.find(|c: char| !numeric(c)).unwrap_or(raw.len());
+    let (number, unit) = raw.split_at(split);
+    let value: f64 = number.parse().map_err(|_| {
+        Error::Usage(format!(
+            "{flag} expects a duration like `10ms`, `5s`, `1.5s`, got `{raw}`"
+        ))
+    })?;
+    let secs = match unit {
+        "" | "s" => value,
+        "ms" => value / 1_000.0,
+        "us" | "µs" => value / 1_000_000.0,
+        "ns" => value / 1_000_000_000.0,
+        "m" => value * 60.0,
+        _ => {
+            return Err(Error::Usage(format!(
+                "{flag}: unknown duration unit `{unit}` (supported: s, ms, us, ns, m)"
+            )));
+        },
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(Error::Usage(format!(
+            "{flag} must be a positive, finite duration, got `{raw}`"
+        )));
+    }
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| Error::Usage(format!("{flag}: duration out of range, got `{raw}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, Error> {
+        parse_from(args.iter().map(ToString::to_string))
+    }
+
+    fn usage_error(args: &[&str]) -> String {
+        match parse(args) {
+            Ok(_) => panic!("expected a usage error for {args:?}"),
+            Err(Error::Usage(msg)) => msg,
+            Err(err) => panic!("expected a usage error, got {err}"),
+        }
+    }
+
+    #[test]
+    fn defaults_match_design() {
+        let cli = parse(&[]).expect("no args parse");
+        assert_eq!(cli.slice, Duration::from_millis(5));
+        assert_eq!(cli.precision, 0.02);
+        assert_eq!(cli.confidence, 0.95);
+        assert_eq!(cli.noise_threshold, 0.01);
+        assert_eq!(cli.max_time, Duration::from_secs(10));
+        assert_eq!(cli.color, ColorMode::Auto);
+        assert!(cli.filter.is_none() && !cli.help && !cli.list && !cli.quiet);
+    }
+
+    #[test]
+    fn flags_roundtrip() {
+        let cli = parse(&[
+            "sort",
+            "--skip",
+            "slow",
+            "--list",
+            "--json",
+            "-",
+            "--color",
+            "never",
+            "--quiet",
+            "--compare",
+            "latest",
+            "--no-resume",
+            "--rerun",
+            "quick",
+            "--gc",
+            "4",
+        ])
+        .expect("flags parse");
+        assert_eq!(cli.filter.as_deref(), Some("sort"));
+        assert_eq!(cli.skip.as_deref(), Some("slow"));
+        assert!(cli.list && cli.quiet && cli.no_resume);
+        assert_eq!(cli.json.as_deref(), Some("-"));
+        assert_eq!(cli.color, ColorMode::Never);
+        assert_eq!(cli.compare.as_deref(), Some("latest"));
+        assert_eq!(cli.rerun.as_deref(), Some("quick"));
+        assert_eq!(cli.gc, Some(4));
+    }
+
+    #[test]
+    fn worker_env_forms() {
+        let cli = parse(&[
+            "--worker-env",
+            "A=1",
+            "--worker-env",
+            "B=",
+            "--worker-env",
+            "C=x=y",
+        ])
+        .expect("worker env parses");
+        assert_eq!(cli.worker_env, vec![
+            crate::engine::WorkerEnv {
+                key: "A".into(),
+                value: Some("1".into())
+            },
+            crate::engine::WorkerEnv {
+                key: "B".into(),
+                value: None
+            },
+            crate::engine::WorkerEnv {
+                key: "C".into(),
+                value: Some("x=y".into())
+            },
+        ]);
+        let msg = usage_error(&["--worker-env", "A"]);
+        assert!(msg.contains("KEY=VALUE"), "{msg}");
+        let msg = usage_error(&["--worker-env", "=1"]);
+        assert!(msg.contains("key must not be empty"), "{msg}");
+    }
+
+    #[test]
+    fn help_flag() {
+        let cli = parse(&["--help"]).expect("--help parses");
+        assert!(cli.help);
+    }
+
+    #[test]
+    fn rejects_multiple_positional_filters() {
+        let msg = usage_error(&["a", "b"]);
+        assert!(msg.contains("only one filter substring"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_unknown_flags() {
+        let msg = usage_error(&["--warm-up-time", "3s"]);
+        assert!(msg.contains("unexpected argument"), "{msg}");
+    }
+
+    #[test]
+    fn cargo_bench_marker_is_accepted() {
+        let cli = parse(&["--bench", "--precision", "10"]).expect("--bench is a no-op");
+        assert_eq!(cli.precision, 0.10);
+        assert!(cli.filter.is_none());
+    }
+
+    #[test]
+    fn duration_forms() {
+        let cli = parse(&["--max-time", "5s"]).expect("5s");
+        assert_eq!(cli.max_time, Duration::from_secs(5));
+        let cli = parse(&["--max-time", "1.5s"]).expect("1.5s");
+        assert_eq!(cli.max_time, Duration::from_millis(1500));
+        let cli = parse(&["--max-time", "10ms"]).expect("10ms");
+        assert_eq!(cli.max_time, Duration::from_millis(10));
+        let cli = parse(&["--max-time", "5"]).expect("plain seconds");
+        assert_eq!(cli.max_time, Duration::from_secs(5));
+        let cli = parse(&["--max-time", "100us"]).expect("100us");
+        assert_eq!(cli.max_time, Duration::from_micros(100));
+        let cli = parse(&["--max-time", "2m"]).expect("2m");
+        assert_eq!(cli.max_time, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn rejects_degenerate_durations() {
+        for raw in ["0", "0s", "-1s", "nan", "inf", "abc", "10xs", "1e400s", ""] {
+            let msg = usage_error(&["--max-time", raw]);
+            assert_ne!(msg, "");
+        }
+    }
+
+    #[test]
+    fn slice_has_a_floor() {
+        assert!(parse(&["--slice", "50us"]).is_err());
+        let cli = parse(&["--slice", "100us"]).expect("100us is the floor");
+        assert_eq!(cli.slice, Duration::from_micros(100));
+    }
+
+    #[test]
+    fn percent_forms() {
+        let cli = parse(&["--precision", "2"]).expect("bare percent");
+        assert_eq!(cli.precision, 0.02);
+        let cli = parse(&["--confidence", "97%"]).expect("percent sign");
+        assert_eq!(cli.confidence, 0.97);
+        let cli = parse(&["--noise-threshold", "0"]).expect("noise allows zero");
+        assert_eq!(cli.noise_threshold, 0.0);
+    }
+
+    #[test]
+    fn rejects_degenerate_percents() {
+        for flag in ["--precision", "--confidence", "--noise-threshold"] {
+            for raw in ["-1", "nan", "inf", "101", "1e400"] {
+                assert!(parse(&[flag, raw]).is_err(), "{flag} {raw}");
+            }
+        }
+        // Precision and confidence must be strictly positive.
+        assert!(parse(&["--precision", "0"]).is_err());
+        assert!(parse(&["--confidence", "0%"]).is_err());
+        assert!(parse(&["--precision", "abc"]).is_err());
+    }
+
+    #[test]
+    fn measure_config_carries_the_knobs() {
+        let cli = parse(&["--slice", "1ms", "--precision", "1%", "--max-time", "3s"])
+            .expect("knobs parse");
+        let cfg = cli.measure_config();
+        assert_eq!(cfg.slice_ns, 1_000_000);
+        assert_eq!(cfg.precision, 0.01);
+        assert_eq!(cfg.max_time_ns, 3_000_000_000);
+        assert_eq!(cfg.confidence, 0.95);
+        assert_eq!(cfg.noise_threshold, 0.01);
+    }
+}

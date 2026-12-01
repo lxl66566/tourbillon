@@ -1,0 +1,470 @@
+//! Versioned JSON (de)serialization of runs and results, serde_json
+//! `Value`-based, no derive (DESIGN section 6.3).
+//!
+//! Field names are a machine-readability contract (DESIGN section 7.2):
+//! renames require a schema version bump. Reads tolerate unknown fields;
+//! `schema_version != 1` and corrupt or missing fields are treated as
+//! absent, so a broken history re-measures instead of failing the run.
+
+use super::{ConfigHash, RunMeta, StoredComparison, StoredResult};
+use crate::types::{
+    BenchOutcome, CompareMode, ComparisonOutcome, Estimate, Note, SampleSet, Verdict,
+};
+
+/// Persisted file version; readers reject anything else (safe direction:
+/// an unreadable entry re-measures).
+pub const SCHEMA_VERSION: u64 = 1;
+
+/// Serialize a benchmark result into its persisted JSON form
+/// (`schema_version: 1`).
+///
+/// Takes the full `StoredResult` rather than `(config_hash, outcome)`,
+/// because the persisted file also carries the id, wall start, duration,
+/// and the optional comparison record (DESIGN section 6.3).
+pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
+    let outcome = &result.outcome;
+    let estimate = &outcome.estimate;
+    let mut value = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "id": &result.id,
+        "config_hash": result.config_hash.to_hex(),
+        "iters": outcome.samples.iters,
+        "samples": &outcome.samples.ns,
+        "estimate": {
+            "mean": estimate.mean,
+            "median": estimate.median,
+            "mad": estimate.mad,
+            "ci": [estimate.ci.0, estimate.ci.1],
+            "confidence": estimate.confidence,
+            "trimmed": estimate.trimmed,
+        },
+        "note": note_str(outcome.note),
+        "started_at": result.started_at,
+        "duration_ns": result.duration_ns,
+    });
+    if let Some(comparison) = &result.comparison {
+        value["comparison"] = comparison_to_json(comparison);
+    }
+    value
+}
+
+/// Parse a persisted result. Unknown schema versions or corrupt fields
+/// yield `None` (treated as absent; the run re-measures).
+pub fn result_from_json(value: &serde_json::Value) -> Option<StoredResult> {
+    parse_result(value).ok()
+}
+
+/// Serialize run metadata (`meta.json`); informational only.
+pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "fingerprint": meta.fingerprint.to_hex(),
+        "harness_version": &meta.harness_version,
+        // Best-effort annotation; null when the toolchain is not observable.
+        "toolchain": &meta.toolchain,
+        "argv": &meta.argv,
+        "session_start": meta.session_start,
+        "session_end": &meta.session_end,
+        "host": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "bench_ids": &meta.bench_ids,
+    })
+}
+
+/// Latest session timestamp for `--compare latest` resolution: the session
+/// end when recorded, the session start while a run is still in progress.
+/// Unknown versions and unreadable fields yield `None` (run skipped).
+pub fn meta_session_end(value: &serde_json::Value) -> Option<u64> {
+    if get_u64(value, "schema_version").ok()? != SCHEMA_VERSION {
+        return None;
+    }
+    match get_u64(value, "session_end") {
+        Ok(end) => Some(end),
+        Err(_) => get_u64(value, "session_start").ok(),
+    }
+}
+
+/// Typed extraction helpers; the `Err` strings name the offending field so
+/// callers can warn precisely.
+type FieldResult<T> = Result<T, String>;
+
+fn get_u64(value: &serde_json::Value, key: &str) -> FieldResult<u64> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("missing or non-integer field `{key}`"))
+}
+
+fn get_f64(value: &serde_json::Value, key: &str) -> FieldResult<f64> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| format!("missing or non-number field `{key}`"))
+}
+
+fn get_str<'a>(value: &'a serde_json::Value, key: &str) -> FieldResult<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("missing or non-string field `{key}`"))
+}
+
+fn get_obj<'a>(value: &'a serde_json::Value, key: &str) -> FieldResult<&'a serde_json::Value> {
+    value
+        .get(key)
+        .filter(|v| v.is_object())
+        .ok_or_else(|| format!("missing or non-object field `{key}`"))
+}
+
+fn get_usize(value: &serde_json::Value, key: &str) -> FieldResult<usize> {
+    get_u64(value, key)?
+        .try_into()
+        .map_err(|_| format!("field `{key}` out of range for usize"))
+}
+
+fn get_u64_vec(value: &serde_json::Value, key: &str) -> FieldResult<Vec<u64>> {
+    let items = value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("missing or non-array field `{key}`"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .ok_or_else(|| format!("non-integer element in `{key}`"))
+        })
+        .collect()
+}
+
+fn get_ci(value: &serde_json::Value, key: &str) -> FieldResult<(f64, f64)> {
+    let items = value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("missing or non-array field `{key}`"))?;
+    if items.len() != 2 {
+        return Err(format!("field `{key}` must hold exactly [lo, hi]"));
+    }
+    let lo = items[0]
+        .as_f64()
+        .ok_or_else(|| format!("non-number `{key}[0]`"))?;
+    let hi = items[1]
+        .as_f64()
+        .ok_or_else(|| format!("non-number `{key}[1]`"))?;
+    Ok((lo, hi))
+}
+
+fn parse_hex128(s: &str) -> FieldResult<u128> {
+    u128::from_str_radix(s, 16).map_err(|_| format!("invalid 128-bit hex value `{s}`"))
+}
+
+fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
+    let version = get_u64(value, "schema_version")?;
+    if version != SCHEMA_VERSION {
+        return Err(format!("unsupported schema_version {version}"));
+    }
+    let id = get_str(value, "id")?.to_string();
+    let config_hash = ConfigHash(parse_hex128(get_str(value, "config_hash")?)?);
+    let iters = get_u64(value, "iters")?;
+    let ns = get_u64_vec(value, "samples")?;
+    let estimate = parse_estimate(get_obj(value, "estimate")?)?;
+    let note = parse_note(get_str(value, "note")?)?;
+    let started_at = get_u64(value, "started_at")?;
+    let duration_ns = get_u64(value, "duration_ns")?;
+    let comparison = match value.get("comparison") {
+        Some(v) => Some(parse_comparison(v)?),
+        None => None,
+    };
+    Ok(StoredResult {
+        outcome: BenchOutcome {
+            estimate,
+            samples: SampleSet { iters, ns },
+            note,
+        },
+        id,
+        config_hash,
+        started_at,
+        duration_ns,
+        comparison,
+    })
+}
+
+fn parse_estimate(value: &serde_json::Value) -> FieldResult<Estimate> {
+    Ok(Estimate {
+        mean: get_f64(value, "mean")?,
+        median: get_f64(value, "median")?,
+        mad: get_f64(value, "mad")?,
+        ci: get_ci(value, "ci")?,
+        confidence: get_f64(value, "confidence")?,
+        trimmed: get_usize(value, "trimmed")?,
+    })
+}
+
+fn parse_comparison(value: &serde_json::Value) -> FieldResult<StoredComparison> {
+    let a_samples = parse_sample_set(get_obj(value, "a_samples")?)?;
+    let b_samples = parse_sample_set(get_obj(value, "b_samples")?)?;
+    let outcome = ComparisonOutcome {
+        a: get_str(value, "a")?.to_string(),
+        b: get_str(value, "b")?.to_string(),
+        diff_mean: get_f64(value, "diff_mean")?,
+        pct: get_f64(value, "pct")?,
+        ci: get_ci(value, "ci")?,
+        confidence: get_f64(value, "confidence")?,
+        verdict: parse_verdict(get_str(value, "verdict")?)?,
+        mode: parse_mode(get_str(value, "mode")?)?,
+        pairs: get_usize(value, "pairs")?,
+        iters: get_u64(value, "iters")?,
+        // The raw per-side arrays persist through the sample sets; parse
+        // fills the outcome from them so the two never diverge.
+        a_samples: a_samples.ns.clone(),
+        b_samples: b_samples.ns.clone(),
+    };
+    Ok(StoredComparison {
+        outcome,
+        a_samples,
+        b_samples,
+    })
+}
+
+fn parse_sample_set(value: &serde_json::Value) -> FieldResult<SampleSet> {
+    Ok(SampleSet {
+        iters: get_u64(value, "iters")?,
+        ns: get_u64_vec(value, "samples")?,
+    })
+}
+
+fn comparison_to_json(stored: &StoredComparison) -> serde_json::Value {
+    let outcome = &stored.outcome;
+    serde_json::json!({
+        "a": &outcome.a,
+        "b": &outcome.b,
+        "diff_mean": outcome.diff_mean,
+        "pct": outcome.pct,
+        "ci": [outcome.ci.0, outcome.ci.1],
+        "confidence": outcome.confidence,
+        "verdict": verdict_str(outcome.verdict),
+        "mode": mode_str(outcome.mode),
+        "pairs": outcome.pairs,
+        "iters": outcome.iters,
+        "a_samples": sample_set_to_json(&stored.a_samples),
+        "b_samples": sample_set_to_json(&stored.b_samples),
+    })
+}
+
+fn sample_set_to_json(samples: &SampleSet) -> serde_json::Value {
+    serde_json::json!({
+        "iters": samples.iters,
+        "samples": &samples.ns,
+    })
+}
+
+fn note_str(note: Note) -> &'static str {
+    match note {
+        Note::None => "none",
+        Note::Imprecise => "imprecise",
+        Note::TooFast => "too_fast",
+        Note::Cached => "cached",
+    }
+}
+
+fn parse_note(s: &str) -> FieldResult<Note> {
+    match s {
+        "none" => Ok(Note::None),
+        "imprecise" => Ok(Note::Imprecise),
+        "too_fast" => Ok(Note::TooFast),
+        "cached" => Ok(Note::Cached),
+        other => Err(format!("unknown note `{other}`")),
+    }
+}
+
+fn verdict_str(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Improved => "improved",
+        Verdict::Regressed => "regressed",
+        Verdict::Unchanged => "unchanged",
+        Verdict::Inconclusive => "inconclusive",
+    }
+}
+
+fn parse_verdict(s: &str) -> FieldResult<Verdict> {
+    match s {
+        "improved" => Ok(Verdict::Improved),
+        "regressed" => Ok(Verdict::Regressed),
+        "unchanged" => Ok(Verdict::Unchanged),
+        "inconclusive" => Ok(Verdict::Inconclusive),
+        other => Err(format!("unknown verdict `{other}`")),
+    }
+}
+
+fn mode_str(mode: CompareMode) -> &'static str {
+    match mode {
+        CompareMode::ReplayInterleave => "replay_interleave",
+        CompareMode::LoadedCrossSession => "loaded_cross_session",
+    }
+}
+
+fn parse_mode(s: &str) -> FieldResult<CompareMode> {
+    match s {
+        "replay_interleave" => Ok(CompareMode::ReplayInterleave),
+        "loaded_cross_session" => Ok(CompareMode::LoadedCrossSession),
+        other => Err(format!("unknown compare mode `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{super::Fingerprint, *};
+
+    fn fixture_result(with_comparison: bool) -> StoredResult {
+        let base = StoredResult::new(
+            "sort/quick/n=1000",
+            ConfigHash(0x0123),
+            BenchOutcome {
+                estimate: Estimate {
+                    mean: 12.5,
+                    median: 12.4,
+                    mad: 0.3,
+                    ci: (12.1, 12.9),
+                    confidence: 0.95,
+                    trimmed: 3,
+                },
+                samples: SampleSet {
+                    iters: 8,
+                    ns: vec![100, 101, 99, 102, 98, 100, 103, 97],
+                },
+                note: Note::Imprecise,
+            },
+            1_700_000_000,
+            5_000_000,
+        );
+        if with_comparison {
+            base.with_comparison(StoredComparison {
+                outcome: ComparisonOutcome {
+                    a: "candidate".into(),
+                    b: "baseline".into(),
+                    diff_mean: -0.5,
+                    pct: -4.0,
+                    ci: (-0.9, -0.1),
+                    confidence: 0.95,
+                    verdict: Verdict::Improved,
+                    mode: CompareMode::ReplayInterleave,
+                    pairs: 30,
+                    iters: 8,
+                    a_samples: vec![100, 101],
+                    b_samples: vec![110, 111],
+                },
+                a_samples: SampleSet {
+                    iters: 8,
+                    ns: vec![100, 101],
+                },
+                b_samples: SampleSet {
+                    iters: 8,
+                    ns: vec![110, 111],
+                },
+            })
+        } else {
+            base
+        }
+    }
+
+    #[test]
+    fn result_round_trip() {
+        for with_comparison in [false, true] {
+            let stored = fixture_result(with_comparison);
+            let value = result_to_json(&stored);
+            for key in [
+                "schema_version",
+                "id",
+                "config_hash",
+                "iters",
+                "samples",
+                "estimate",
+                "note",
+                "started_at",
+                "duration_ns",
+            ] {
+                assert!(value.get(key).is_some(), "missing `{key}`");
+            }
+            assert_eq!(result_from_json(&value).expect("parse"), stored);
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_tolerated() {
+        let stored = fixture_result(false);
+        let mut value = result_to_json(&stored);
+        value["extra_field"] = json!("anything");
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+    }
+
+    #[test]
+    fn future_version_missing_fields_and_bad_types_yield_none() {
+        let stored = fixture_result(false);
+
+        let mut value = result_to_json(&stored);
+        value["schema_version"] = json!(2);
+        assert!(result_from_json(&value).is_none());
+
+        let mut value = result_to_json(&stored);
+        value.as_object_mut().expect("object").remove("samples");
+        assert!(result_from_json(&value).is_none());
+
+        let mut value = result_to_json(&stored);
+        value["samples"] = json!(["a", "b"]);
+        assert!(result_from_json(&value).is_none());
+
+        let mut value = result_to_json(&stored);
+        value["note"] = json!("mystery");
+        assert!(result_from_json(&value).is_none());
+
+        assert!(result_from_json(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn parse_error_names_the_field() {
+        let mut value = result_to_json(&fixture_result(false));
+        value.as_object_mut().expect("object").remove("samples");
+        let err = parse_result(&value).expect_err("missing samples");
+        assert!(err.contains("samples"), "error was: {err}");
+    }
+
+    #[test]
+    fn meta_json_fields_and_session_end() {
+        let meta = RunMeta {
+            fingerprint: Fingerprint(0x1234),
+            harness_version: "0.1.0".into(),
+            toolchain: Some("rustc 1.85".into()),
+            argv: vec!["bench".into()],
+            session_start: 100,
+            session_end: Some(200),
+            bench_ids: vec!["a/b".into(), "c".into()],
+        };
+        let value = meta_to_json(&meta);
+        for key in [
+            "schema_version",
+            "fingerprint",
+            "harness_version",
+            "toolchain",
+            "argv",
+            "session_start",
+            "session_end",
+            "host",
+            "bench_ids",
+        ] {
+            assert!(value.get(key).is_some(), "missing `{key}`");
+        }
+        assert_eq!(meta_session_end(&value), Some(200));
+
+        // In-progress run: fall back to the session start.
+        let mut value = value;
+        value["session_end"] = serde_json::Value::Null;
+        assert_eq!(meta_session_end(&value), Some(100));
+
+        // Unknown versions are ignored.
+        value["schema_version"] = json!(7);
+        assert_eq!(meta_session_end(&value), None);
+    }
+}
