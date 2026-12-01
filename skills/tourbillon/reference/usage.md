@@ -116,16 +116,18 @@ fn main() {
             black_box(compute_on_dynamic_input());
         }))
         .bench(tourbillon::bench_with_setup(
-            "sort/setup_sum",
+            "setup_sum",
             || (0..65_536).map(u64::from).collect::<Vec<u64>>(), // once, untimed
-            |data: Vec<u64>| black_box(data.iter().sum::<u64>()), // timed body
+            |data: &Vec<u64>| black_box(data.iter().sum::<u64>()), // timed body
         ));
     tourbillon::main_with(registry);
 }
 ```
 
 - `bench_fn(id, f)`: `f` is one execution of the body.
-- `bench_with_setup(id, setup, routine)`: `setup` runs once outside the timing loop; each timed call receives a `black_box`ed clone of its output, so the input type must be `Clone + 'static`.
+- `bench_with_setup(id, setup, routine)`: `setup` runs once outside the timing loop; each timed call receives a `black_box`ed reference to the built input. Nothing is cloned inside the timing loop — the input type only needs `'static`, not `Clone` — and the `FnMut(&I)` signature makes the read-only body a compile-time guarantee: the reference cannot be written through.
+- `bench_with_setup_mut(id, setup, routine)`: the in-place-mutating form. Each timed call receives a `black_box`ed clone of the built input (input type `Clone + 'static`); bodies that modify the input need a fresh input every execution, and that clone is part of the honest measurement.
+- Pick the form by input mutability: read-only bodies (hash, parse, decode, sum) belong in `bench_with_setup`, where clone cost, clone memory traffic, and the allocator walk never enter the measurement; in-place-mutating bodies (sorts, in-place compression) belong in `bench_with_setup_mut`.
 - Programmatic benches run after statically registered ones. The plan must be identical on every execution of the binary: comparison workers are spawned as child processes that re-run the same entry point, are addressed by plan index, and verify the served bench id in the handshake. Never make programmatic registration depend on environment state or randomness.
 
 For two implementations of one workload, use `ab_pair` — see [Cross-implementation A/B pairs](#cross-implementation-ab-pairs) below.
@@ -250,18 +252,29 @@ Exit codes: 0 for a normal run (unchanged verdicts included), 1 when any verdict
 fn main() {
     let mut builder = tourbillon::RegistryBuilder::new();
     for n in [20_000usize, 80_000] {
+        // Read-only workload: routines borrow the shared input.
         builder = builder.ab_pair(tourbillon::ab_pair(
+            &format!("decode/n{n}"),
+            || corpus(n),                          // shared input, built once per pair
+            |data: &Vec<u8>| { black_box(decode_a(data)); },
+            |data: &Vec<u8>| { black_box(decode_b(data)); },
+        ));
+        // In-place-mutating workload: routines receive a fresh clone per
+        // execution (the clone is part of the honest measurement).
+        builder = builder.ab_pair(tourbillon::ab_pair_mut(
             &format!("sort/n{n}"),
-            || corpus(n),                       // shared input, built once per pair
-            |data: Vec<u32>| { data.sort_unstable(); black_box(data); },
-            |data: Vec<u32>| { heapsort(&mut data); black_box(data); },
+            || corpus_u32(n),
+            |mut data: Vec<u32>| { data.sort_unstable(); black_box(data); },
+            |mut data: Vec<u32>| { heapsort(&mut data); black_box(data); },
         ));
     }
     tourbillon::main_with(builder);
 }
 ```
 
-- `setup` builds the input once, lazily, outside every timing loop. The first of the pair's entries to start runs it; all entries clone the same built value, so both arms provably consume identical input bytes even when the setup is an expensive corpus build. Each routine receives a `black_box`ed clone per execution, mirroring `bench_with_setup`, so the clone cost is symmetric.
+- `setup` builds the input once, lazily, outside every timing loop. The first of the pair's entries to start runs it; by-ref arms borrow the same built value, `_mut` arms clone it, so both arms provably consume identical input bytes even when the setup is an expensive corpus build.
+- Pick the pair form by input mutability, exactly like `bench_with_setup` vs `bench_with_setup_mut`. `ab_pair` routines are `Fn(&I)`: the reference passes through `black_box` at the boundary, nothing is cloned inside the timing loop, the input type only needs `'static`, and the signature makes the arms' read-only contract a compile-time guarantee — the reference cannot be written through. `ab_pair_mut` routines are `Fn(I)`: each execution receives a `black_box`ed clone (input type `Clone + 'static`), mirroring `bench_with_setup_mut`.
+- For read-only workloads `ab_pair_mut` is a measurement hazard, not a harmless variant: the clone is injected symmetrically on both arms, pulling the ratio toward 1.0 (a genuine 2x gap over an input whose clone costs as much as the bodies reads as `unchanged`), and the clone's memory traffic competes with the workload for bandwidth and warms the input cache. The by-ref form measures body against body; on a cheap body over a multi-MB input it matches a bare `LazyLock` static within noise.
 - The first routine is the **candidate**, the second the **baseline**. `regressed` means the candidate is slower; swapping the two arguments flips the sign and the verdict. Verdict semantics (ratio/percent, CI, `--noise-threshold`, sequential stopping) are the comparison machinery, reused in-process.
 - The routines must be `Fn` (no captured mutable state): the same instance serves both arm benches and the interleaved pair. For stateful bodies, register two ordinary benches instead.
 

@@ -7,7 +7,7 @@ A Rust benchmark harness with persistent binary-level caching and interleaved A/
 ## Features
 
 - **Binary-fingerprint caching, no re-measuring.** Results are stored under a hash of the compiled bench binary and your measurement flags. When code does not change, `cargo bench` loads stored results instead of re-measuring. Interrupted runs resume from the last completed benchmark. No manual baseline management.
-- **Interleaved A/B comparison.** `cargo bench -- --compare latest` runs the cached baseline binary and the current build back to back in alternating pairs. Performance fluctuations hit both sides equally and cancel out. (Approach borrowed from [tango](https://github.com/bazhenov/tango).)
+- **Interleaved A/B comparison.** Benches run in alternating pairs — two builds of the same bench via `cargo bench -- --compare latest`, or two implementations of one workload via `tourbillon::ab_pair` in the same process. Fluctuations hit both sides equally and cancel out. (Approach borrowed from [tango](https://github.com/bazhenov/tango).)
 - **Adaptive stopping.** A quick probe picks the iteration count, then sampling runs until the 95% confidence interval reaches your target precision (default ±2%). Noisy benchmarks keep sampling up to `--max-time` (default 10s). If variance stays too high, tourbillon marks the result `imprecise`.
 - **Easy to adopt, restrained output.** Register benchmarks with `#[tourbillon::bench]`, including private functions in `src/`. Output is one terminal table or one JSON file. No HTML reports, plots, or CSVs.
 
@@ -87,18 +87,51 @@ sort
 
 ### Setup outside the timing loop
 
-For expensive inputs, build them once with `bench_with_setup` and pass the registry to `main_with`. Statically registered `#[tourbillon::bench]` functions still run alongside it.
+For expensive inputs, build them once with `bench_with_setup` and pass the registry to `main_with`. Statically registered `#[tourbillon::bench]` functions still run alongside it. The body receives a reference to the built input: nothing is cloned inside the timing loop, the input type only needs `'static`, and the signature makes the read-only body a compile-time guarantee.
 
 ```rust
 fn main() {
     let registry = tourbillon::RegistryBuilder::new().bench(tourbillon::bench_with_setup(
         "sort/setup_sum",
-        || (0..65_536).map(u64::from).collect::<Vec<u64>>(),        // runs once, untimed
-        |data: Vec<u64>| std::hint::black_box(data.iter().sum::<u64>()), // the timed body
+        || (0..65_536).map(u64::from).collect::<Vec<u64>>(),              // runs once, untimed
+        |data: &Vec<u64>| std::hint::black_box(data.iter().sum::<u64>()), // the timed body
     ));
     tourbillon::main_with(registry);
 }
 ```
+
+Bodies that modify the input in place (sorts, in-place compression) need a fresh input every execution: use `bench_with_setup_mut`, which hands the body a clone per execution — that clone is part of the honest measurement. Pick the form by input mutability, not by accident.
+
+### Comparing two implementations
+
+`--compare` pairs two builds of the same bench. To compare two different implementations of one workload in-process — same seconds, shared input, drift cancelled — register an A/B pair:
+
+```rust
+fn main() {
+    let registry = tourbillon::RegistryBuilder::new()
+        // Read-only workload: both implementations borrow one shared
+        // input, so no clone cost enters the measured ratio, and the
+        // `Fn(&I)` signature makes "the arms must not modify the input"
+        // a compile-time guarantee.
+        .ab_pair(tourbillon::ab_pair(
+            "codec/decode",
+            || corpus(),                                          // shared input, built once
+            |data: &Vec<u8>| std::hint::black_box(decode_a(data)),
+            |data: &Vec<u8>| std::hint::black_box(decode_b(data)),
+        ))
+        // In-place-mutating workload: each arm receives a fresh clone of
+        // the shared input per execution (symmetric on both arms).
+        .ab_pair(tourbillon::ab_pair_mut(
+            "sort/pdq_vs_heap",
+            || (0..20_000).rev().collect::<Vec<u32>>(),
+            |mut data: Vec<u32>| { data.sort_unstable(); std::hint::black_box(data); },
+            |mut data: Vec<u32>| { heapsort(&mut data); std::hint::black_box(data); },
+        ));
+    tourbillon::main_with(registry);
+}
+```
+
+The first routine is the candidate, the second the baseline; the report carries a dedicated A/B table with the interleaved ratio and verdict, and pairs gate `cargo bench` with exit 1 on regression. As with the setup forms, pick the pair form by input mutability: `ab_pair` for read-only bodies, `ab_pair_mut` for bodies that modify their input.
 
 ### Benching private functions in `src/`
 

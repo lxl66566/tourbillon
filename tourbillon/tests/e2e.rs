@@ -62,13 +62,25 @@ const ALL_IDS: &[&str] = &[
     "generic/u32",
     "prog",
     "setup_bench",
+    "setup_mut_bench",
+    "ref_nonclone",
     "env_bench",
     "lazy_bench",
     "ab/asym/candidate",
     "ab/asym/baseline",
+    "ab/mut/candidate",
+    "ab/mut/baseline",
     "ab/env/candidate",
     "ab/env/baseline",
 ];
+
+/// Input type without `Clone`: registering it through the by-ref
+/// `bench_with_setup` only compiles because the harness passes a
+/// reference — nothing is ever cloned, structurally, not just by
+/// convention.
+struct NonCloneCorpus {
+    data: Vec<u64>,
+}
 
 fn e2e_registry() -> tourbillon::RegistryBuilder {
     tourbillon::RegistryBuilder::new()
@@ -79,8 +91,27 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
         .bench(tourbillon::bench_with_setup(
             "setup_bench",
             || (0..4096u32).map(u64::from).collect::<Vec<u64>>(),
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 black_box(data.iter().sum::<u64>());
+            },
+        ))
+        .bench(tourbillon::bench_with_setup_mut(
+            "setup_mut_bench",
+            || (0..4096u64).map(|i| i * 3 / 2).collect::<Vec<u64>>(),
+            |mut data: Vec<u64>| {
+                data.sort_unstable();
+                black_box(data);
+            },
+        ))
+        .bench(tourbillon::bench_with_setup(
+            "ref_nonclone",
+            || NonCloneCorpus {
+                data: (0..4096u64)
+                    .map(|i| i.wrapping_mul(2_654_435_761))
+                    .collect(),
+            },
+            |corpus: &NonCloneCorpus| {
+                black_box(corpus.data.iter().sum::<u64>());
             },
         ))
         .bench(tourbillon::bench_fn("env_bench", || {
@@ -110,11 +141,13 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             LazyLock::force(&INIT);
             black_box(0u64);
         }))
-        // Cross-implementation A/B pairs (DESIGN 5.5). Both pairs share
-        // one input build; both arms count the set bits of identical
-        // input bytes by genuinely different implementations: popcount
-        // vs a divide-by-two loop (~75x slower, so the arms probe to
-        // independent iteration counts).
+        // Cross-implementation A/B pairs (DESIGN 5.5). Read-only pairs
+        // share one input build and borrow it per execution (the by-ref
+        // form: nothing is cloned inside the timing loop); both arms
+        // count the set bits of identical input bytes by genuinely
+        // different implementations: popcount vs a divide-by-two loop
+        // (~75x slower, so the arms probe to independent iteration
+        // counts).
         .ab_pair(tourbillon::ab_pair(
             "ab/asym",
             || {
@@ -122,14 +155,14 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     .map(|i| i.wrapping_mul(2_654_435_761))
                     .collect::<Vec<u64>>()
             },
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
             },
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 // Same result via repeated halving: a real alternative
                 // implementation, not a synthetic delay.
                 let mut total = 0u32;
-                for &x in &data {
+                for &x in data {
                     let mut x = x;
                     while x != 0 {
                         total += (x & 1) as u32;
@@ -137,6 +170,26 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     }
                 }
                 black_box(total);
+            },
+        ))
+        // In-place-mutating pair: the arms sort their input, so they opt
+        // into the cloning form and receive a fresh clone per execution
+        // (symmetric on both arms; the clone is part of the honest
+        // measurement).
+        .ab_pair(tourbillon::ab_pair_mut(
+            "ab/mut",
+            || {
+                (0..2048u64)
+                    .map(|i| i.wrapping_mul(2_654_435_761))
+                    .collect::<Vec<u64>>()
+            },
+            |mut data: Vec<u64>| {
+                data.sort_unstable();
+                black_box(data);
+            },
+            |mut data: Vec<u64>| {
+                heapsort(&mut data);
+                black_box(data);
             },
         ))
         // Verdict-direction pair: identical work, but the candidate arm
@@ -151,7 +204,7 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     .map(|i| i.wrapping_mul(2_654_435_761))
                     .collect::<Vec<u64>>()
             },
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 static SLOW_MS: LazyLock<u64> = LazyLock::new(|| {
                     std::env::var("TOURBILLON_E2E_SLOW_MS")
                         .ok()
@@ -165,7 +218,7 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     while std::time::Instant::now() < deadline {}
                 }
             },
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
             },
         ))
@@ -180,6 +233,40 @@ fn main() {
         std::process::exit(run_tests());
     }
     tourbillon::main_with(e2e_registry());
+}
+
+/// Hand-rolled heapsort: the baseline arm of the in-place-mutating pair.
+fn heapsort<T: Ord>(v: &mut [T]) {
+    let len = v.len();
+    for start in (0..len / 2).rev() {
+        sift_down(v, start, len);
+    }
+    for end in (1..len).rev() {
+        v.swap(0, end);
+        sift_down(v, 0, end);
+    }
+}
+
+fn sift_down<T: Ord>(v: &mut [T], root: usize, len: usize) {
+    let mut root = root;
+    loop {
+        let child = 2 * root + 1;
+        if child >= len {
+            return;
+        }
+        let mut swap = root;
+        if v[swap] < v[child] {
+            swap = child;
+        }
+        if child + 1 < len && v[swap] < v[child + 1] {
+            swap = child + 1;
+        }
+        if swap == root {
+            return;
+        }
+        v.swap(root, swap);
+        root = swap;
+    }
 }
 
 // Fast, noise-immune knobs for every child run (DESIGN section 12:
@@ -396,6 +483,8 @@ fn list_lists_all_benches() {
         "generic/u32",
         "prog",
         "setup_bench",
+        "setup_mut_bench",
+        "ref_nonclone",
     ] {
         assert!(text.contains(token), "missing `{token}` in:\n{text}");
     }
@@ -417,6 +506,8 @@ fn solo_run_reports_table() {
         "generic/u32",
         "prog",
         "setup_bench",
+        "setup_mut_bench",
+        "ref_nonclone",
         "env_bench",
     ] {
         assert!(text.contains(token), "`{token}` missing from:\n{text}");
@@ -773,7 +864,7 @@ fn ab_pairs_measure_report_and_json() {
     assert_success(&out);
     let doc = json_stdout(&out);
     let records = ab_records(&doc);
-    assert_eq!(records.len(), 2, "one record per pair: {doc}");
+    assert_eq!(records.len(), 3, "one record per pair: {doc}");
     for record in &records {
         assert!(record["pairs"].as_u64().expect("pairs") >= 4, "{record}");
         // The record carries the pairing: pair id plus both arm ids.
@@ -807,13 +898,22 @@ fn ab_pairs_measure_report_and_json() {
     assert!(asym["pct"].as_f64().expect("pct") < -50.0, "{asym}");
     // Equal-work pair: unchanged inside the noise band.
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+    // The cloning pair measures too, without asserting a verdict between
+    // two sort algorithms.
+    assert!(ab_record(&doc, "ab/mut")["pairs"].as_u64().expect("pairs") >= 4);
     // The arms are ordinary benches: present in the results with solo
     // measurements.
     let ids: HashSet<&str> = results_of(&doc)
         .iter()
         .map(|result| result["id"].as_str().expect("id"))
         .collect();
-    for id in ["ab/asym/candidate", "ab/asym/baseline", "ab/env/candidate"] {
+    for id in [
+        "ab/asym/candidate",
+        "ab/asym/baseline",
+        "ab/env/candidate",
+        "ab/mut/candidate",
+        "ab/mut/baseline",
+    ] {
         assert!(ids.contains(id), "{id} missing from results");
     }
     // The human table renders the A/B section with ratio and verdict.
@@ -872,7 +972,7 @@ fn ab_pairs_list_and_filter() {
     let out = ws.run(&["--list"]);
     assert_success(&out);
     let text = stdout(&out);
-    for id in ["ab/asym", "ab/asym/candidate", "ab/env/baseline"] {
+    for id in ["ab/asym", "ab/asym/candidate", "ab/mut", "ab/env/baseline"] {
         assert!(text.contains(id), "`{id}` missing from:\n{text}");
     }
     // A filter on the pair id selects the pair and its arms (substring

@@ -60,7 +60,11 @@
 //! themselves). Iteration counts are fixed for a whole run, so bodies
 //! must be deterministic: comparison pairs two builds of the binary and
 //! fair pairing assumes identical work. For expensive setup outside the
-//! timing loop, use [`bench_with_setup`].
+//! timing loop, use [`bench_with_setup`]; pick the shared-input form by
+//! input mutability — read-only bodies take a reference and nothing is
+//! cloned inside the timing loop, while [`bench_with_setup_mut`] and
+//! [`ab_pair_mut`] clone the input per execution for bodies that modify
+//! it in place (the clone is then part of the honest measurement).
 
 use std::{
     sync::{Arc, Mutex, OnceLock},
@@ -129,12 +133,49 @@ pub fn bench_fn(id: &str, f: impl FnMut() + 'static) -> BenchSpec {
     BenchSpec::from_runner(id, Box::new(move || Box::new(f)))
 }
 
-/// Register a benchmark with expensive setup: `setup` runs once at entry
-/// start, outside the timing loop; the returned body calls `routine` once
-/// per iteration with a clone of the built input (the clone and the result
-/// pass through `black_box` at the boundary), so the input type must be
-/// `Clone + 'static`. Feed the returned spec to [`main_with`].
+/// Register a benchmark with expensive setup and a read-only body:
+/// `setup` runs once at entry start, outside the timing loop; the
+/// returned body calls `routine` once per iteration with a reference to
+/// the built input, which passes through `black_box` at the boundary.
+/// Nothing is cloned inside the timing loop, so the input type only
+/// needs `'static`, and the `FnMut(&I)` signature makes the read-only
+/// body a compile-time guarantee instead of a documented convention:
+/// the reference cannot be written through. Feed the returned spec to
+/// [`main_with`].
+///
+/// Pick the shared-input form by input mutability: bodies that modify
+/// the input in place need a fresh clone per execution and belong in
+/// [`bench_with_setup_mut`] (the clone is then part of the honest
+/// measurement); read-only bodies belong here, so the clone cost,
+/// memory traffic, and allocator walk never enter the measurement.
 pub fn bench_with_setup<I>(
+    id: &str,
+    setup: impl FnOnce() -> I + 'static,
+    mut routine: impl FnMut(&I) + 'static,
+) -> BenchSpec
+where
+    I: 'static,
+{
+    BenchSpec::from_runner(
+        id,
+        Box::new(move || {
+            let input = std::hint::black_box(setup());
+            Box::new(move || routine(std::hint::black_box(&input))) as Body
+        }),
+    )
+}
+
+/// Register a benchmark with expensive setup and a body that modifies
+/// the input in place (sorts, in-place compression): like
+/// [`bench_with_setup`], `setup` runs once at entry start, outside the
+/// timing loop, but the returned body calls `routine` once per
+/// iteration with a `black_box`ed clone of the built input, so the
+/// input type must be `Clone + 'static`. The clone runs inside the
+/// timing loop and is part of the honest measurement: such bodies need
+/// a fresh input every execution, and measuring one means measuring
+/// its clone too. Read-only bodies belong in [`bench_with_setup`],
+/// where the clone never enters the measurement.
+pub fn bench_with_setup_mut<I>(
     id: &str,
     setup: impl FnOnce() -> I + 'static,
     mut routine: impl FnMut(I) + 'static,
@@ -182,9 +223,10 @@ impl RegistryBuilder {
 }
 
 /// Lazily built input shared by all entries of one A/B pair (DESIGN
-/// section 5.5): the first entry to start runs `setup` once, every entry
-/// then clones the same built value, so both arms provably consume
-/// identical input bytes even when `setup` is expensive.
+/// section 5.5): the first entry to start runs `setup` once; by-value
+/// entries then clone the built value per execution, by-ref entries
+/// borrow it, so both arms provably consume identical input bytes even
+/// when `setup` is expensive.
 struct SharedInput<I> {
     setup: Mutex<Option<Box<dyn FnOnce() -> I + 'static>>>,
     value: OnceLock<I>,
@@ -197,27 +239,32 @@ impl<I> SharedInput<I> {
             value: OnceLock::new(),
         })
     }
-}
 
-impl<I: Clone> SharedInput<I> {
-    /// A clone of the shared input, running `setup` on the first call.
-    /// The setup runs under its mutex, so a racing second caller either
-    /// finds the value built or waits for the builder; the harness itself
-    /// is single-threaded.
-    fn get(&self) -> I {
+    /// A reference to the shared input, running `setup` on the first
+    /// call. The setup runs under its mutex, so a racing second caller
+    /// either finds the value built or waits for the builder; the
+    /// harness itself is single-threaded.
+    fn get_ref(&self) -> &I {
         if let Some(value) = self.value.get() {
-            return value.clone();
+            return value;
         }
         let mut setup = self.setup.lock().expect("input setup mutex");
         if let Some(value) = self.value.get() {
-            return value.clone();
+            return value;
         }
         let build = setup
             .take()
             .expect("setup present while the value is unset");
         let value = std::hint::black_box(build());
-        let _ = self.value.set(value.clone());
-        value
+        let _ = self.value.set(value);
+        self.value.get().expect("the value was just set")
+    }
+}
+
+impl<I: Clone> SharedInput<I> {
+    /// A clone of the shared input, building it on the first call.
+    fn get(&self) -> I {
+        self.get_ref().clone()
     }
 }
 
@@ -237,10 +284,23 @@ pub struct AbPairSpec {
 }
 
 /// Start thunk of one arm: build (or join) the shared input once at entry
-/// start, outside the timing loop, then clone it per execution with both
-/// sides passing through `black_box` at the boundary, mirroring
+/// start, outside the timing loop, then borrow it per execution with the
+/// reference passing through `black_box` at the boundary, mirroring
 /// [`bench_with_setup`].
-fn arm_start<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(I) + 'static>) -> StartBody
+fn arm_start<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(&I) + 'static>) -> StartBody
+where
+    I: 'static,
+{
+    Box::new(move || {
+        input.get_ref();
+        Box::new(move || f(std::hint::black_box(input.get_ref()))) as Body
+    })
+}
+
+/// Start thunk of one arm of a cloning pair ([`ab_pair_mut`]): like
+/// [`arm_start`], but each execution receives a `black_box`ed clone of
+/// the shared input, mirroring [`bench_with_setup_mut`].
+fn arm_start_mut<I>(input: Arc<SharedInput<I>>, f: Arc<dyn Fn(I) + 'static>) -> StartBody
 where
     I: Clone + 'static,
 {
@@ -253,8 +313,11 @@ where
 /// Register an A/B pair of two implementations of the same workload
 /// (DESIGN section 5.5). `setup` builds the shared input once, lazily,
 /// outside every timing loop; `candidate` and `baseline` each receive a
-/// `black_box`ed clone per execution, exactly like [`bench_with_setup`],
-/// so both arms consume identical input bytes.
+/// `black_box`ed reference to the same built value per execution, so
+/// both arms provably consume identical input bytes, nothing is cloned
+/// inside the timing loop, and the `Fn(&I)` signature makes the
+/// read-only arm contract a compile-time guarantee: the reference
+/// cannot be written through.
 ///
 /// The first routine is the candidate, the second the baseline: a
 /// `regressed` verdict means the candidate is slower, and swapping the
@@ -267,7 +330,55 @@ where
 /// The routines must be `Fn` (no captured mutable state): the same
 /// instance serves the solo arm entries and the interleaved pair. For
 /// stateful bodies, register two ordinary benches instead.
+///
+/// Pick the pair form by input mutability: bodies that modify the input
+/// in place need a fresh clone per execution and belong in
+/// [`ab_pair_mut`] (the clone is then part of the honest measurement,
+/// symmetric on both arms); read-only bodies (decode, encode, hash,
+/// parse) belong here, so the clone cost never dilutes the measured
+/// ratio and never competes with the workload for memory bandwidth.
 pub fn ab_pair<I>(
+    id: &str,
+    setup: impl FnOnce() -> I + 'static,
+    candidate: impl Fn(&I) + 'static,
+    baseline: impl Fn(&I) + 'static,
+) -> AbPairSpec
+where
+    I: 'static,
+{
+    let input = SharedInput::new(setup);
+    let cand: Arc<dyn Fn(&I) + 'static> = Arc::new(candidate);
+    let base: Arc<dyn Fn(&I) + 'static> = Arc::new(baseline);
+    let pair = {
+        let (input, cand, base) = (Arc::clone(&input), Arc::clone(&cand), Arc::clone(&base));
+        Box::new(move || {
+            input.get_ref();
+            let cand_body = arm_start(Arc::clone(&input), Arc::clone(&cand))();
+            let base_body = arm_start(Arc::clone(&input), Arc::clone(&base))();
+            (cand_body, base_body)
+        }) as StartPair
+    };
+    AbPairSpec {
+        id: id.to_owned(),
+        group: Vec::new(),
+        candidate: arm_start(Arc::clone(&input), cand),
+        baseline: arm_start(Arc::clone(&input), base),
+        pair,
+    }
+}
+
+/// Register an A/B pair of two implementations of a workload that
+/// modifies its input in place (sorts, in-place compression): like
+/// [`ab_pair`], `setup` builds the shared input once, lazily, outside
+/// every timing loop, but `candidate` and `baseline` each receive a
+/// `black_box`ed clone per execution, exactly like
+/// [`bench_with_setup_mut`], so the input type must be
+/// `Clone + 'static` and both arms consume identical input bytes. The
+/// clone runs inside the timing loop and is part of the honest
+/// measurement: symmetric on both arms, so the pair ratio still
+/// compares the two implementations on equal terms. Read-only bodies
+/// belong in [`ab_pair`], where the clone never enters the measurement.
+pub fn ab_pair_mut<I>(
     id: &str,
     setup: impl FnOnce() -> I + 'static,
     candidate: impl Fn(I) + 'static,
@@ -283,16 +394,16 @@ where
         let (input, cand, base) = (Arc::clone(&input), Arc::clone(&cand), Arc::clone(&base));
         Box::new(move || {
             input.get();
-            let cand_body = arm_start(Arc::clone(&input), Arc::clone(&cand))();
-            let base_body = arm_start(Arc::clone(&input), Arc::clone(&base))();
+            let cand_body = arm_start_mut(Arc::clone(&input), Arc::clone(&cand))();
+            let base_body = arm_start_mut(Arc::clone(&input), Arc::clone(&base))();
             (cand_body, base_body)
         }) as StartPair
     };
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
-        candidate: arm_start(Arc::clone(&input), cand),
-        baseline: arm_start(Arc::clone(&input), base),
+        candidate: arm_start_mut(Arc::clone(&input), cand),
+        baseline: arm_start_mut(Arc::clone(&input), base),
         pair,
     }
 }
@@ -1008,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn bench_with_setup_runs_setup_once_at_entry_start() {
+    fn bench_with_setup_runs_setup_once_and_passes_a_reference() {
         static SETUPS: AtomicUsize = AtomicUsize::new(0);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let spec = bench_with_setup(
@@ -1017,7 +1128,7 @@ mod tests {
                 SETUPS.fetch_add(1, Ordering::Relaxed);
                 vec![1, 2, 3]
             },
-            |input: Vec<i32>| {
+            |input: &Vec<i32>| {
                 assert_eq!(input.len(), 3);
                 CALLS.fetch_add(1, Ordering::Relaxed);
             },
@@ -1032,12 +1143,92 @@ mod tests {
     }
 
     #[test]
-    fn ab_pair_builds_shared_input_once_and_clones_per_call() {
+    fn bench_with_setup_accepts_a_non_clone_input() {
+        // The by-ref form clones nothing, so the input type needs no
+        // `Clone` bound: this only compiles because of it.
+        struct Handle(*const u8, usize);
+        let spec = bench_with_setup(
+            "non-clone",
+            || Handle(std::ptr::null(), 7),
+            |input: &Handle| {
+                std::hint::black_box((input.0, input.1));
+            },
+        );
+        let mut body = (spec.runner)();
+        body();
+    }
+
+    #[test]
+    fn bench_with_setup_mut_clones_per_call() {
+        static SETUPS: AtomicUsize = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let spec = bench_with_setup_mut(
+            "setup-mut",
+            || {
+                SETUPS.fetch_add(1, Ordering::Relaxed);
+                vec![1, 2, 3]
+            },
+            |input: Vec<i32>| {
+                assert_eq!(input.len(), 3);
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let mut body = (spec.runner)();
+        body();
+        body();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ab_pair_builds_shared_input_once_and_borrows_per_call() {
+        static SETUPS: AtomicUsize = AtomicUsize::new(0);
+        static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let spec = ab_pair(
+            "pair",
+            || {
+                SETUPS.fetch_add(1, Ordering::Relaxed);
+                vec![1u64, 2, 3]
+            },
+            |input: &Vec<u64>| {
+                assert_eq!(input.len(), 3);
+                CAND_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+            |input: &Vec<u64>| {
+                assert_eq!(input.len(), 3);
+                std::hint::black_box(input);
+            },
+        );
+        assert_eq!(spec.id, "pair");
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 0, "setup is lazy");
+
+        // Each arm and the pair build bodies independently; the shared
+        // input runs setup exactly once across all of them.
+        let mut cand_body = (spec.candidate)();
+        let mut base_body = (spec.baseline)();
+        let (mut pair_cand, mut pair_base) = (spec.pair)();
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup ran once");
+
+        cand_body();
+        cand_body();
+        base_body();
+        pair_cand();
+        pair_base();
+        assert_eq!(CAND_CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            SETUPS.load(Ordering::Relaxed),
+            1,
+            "bodies borrow, never rebuild"
+        );
+    }
+
+    #[test]
+    fn ab_pair_mut_builds_shared_input_once_and_clones_per_call() {
         static SETUPS: AtomicUsize = AtomicUsize::new(0);
         static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
         static BASE_CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = ab_pair(
-            "pair",
+        let spec = ab_pair_mut(
+            "pair-mut",
             || {
                 SETUPS.fetch_add(1, Ordering::Relaxed);
                 vec![1u64, 2, 3]
@@ -1051,11 +1242,6 @@ mod tests {
                 BASE_CALLS.fetch_add(1, Ordering::Relaxed);
             },
         );
-        assert_eq!(spec.id, "pair");
-        assert_eq!(SETUPS.load(Ordering::Relaxed), 0, "setup is lazy");
-
-        // Each arm and the pair build bodies independently; the shared
-        // input runs setup exactly once across all of them.
         let mut cand_body = (spec.candidate)();
         let mut base_body = (spec.baseline)();
         let (mut pair_cand, mut pair_base) = (spec.pair)();
@@ -1080,10 +1266,10 @@ mod tests {
         let builder = RegistryBuilder::new().ab_pair(ab_pair(
             "matrix/l3",
             || 0u64,
-            |n: u64| {
+            |n: &u64| {
                 std::hint::black_box(n);
             },
-            |n: u64| {
+            |n: &u64| {
                 std::hint::black_box(n);
             },
         ));

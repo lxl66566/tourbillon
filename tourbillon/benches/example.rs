@@ -4,8 +4,9 @@
 //! stanza in `Cargo.toml` points here). These benches cover the time
 //! scales the harness targets: nanoseconds (`popcount`), microseconds
 //! (`sum_u64s`), milliseconds (`sort/random_100k`), plus `args`,
-//! `types`, `bench_group`, programmatic registration, and an A/B pair of
-//! two implementations of one workload.
+//! `types`, `bench_group`, programmatic registration, and A/B pairs in
+//! both shared-input modes (read-only bodies borrow the input,
+//! in-place-mutating bodies receive a fresh clone per execution).
 //!
 //! Bench bodies must be deterministic: comparison pairs this binary
 //! against cached baselines, and fair pairing assumes identical work
@@ -85,32 +86,94 @@ fn accumulate<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
 
 fn main() {
     // Programmatic registration: setup runs once outside the timing
-    // loop, the body sums per execution.
+    // loop, the body borrows the input per execution (read-only bodies
+    // take a reference; nothing is cloned inside the timing loop).
     let programmatic = tourbillon::RegistryBuilder::new()
         .bench(tourbillon::bench_with_setup(
             "setup_sum",
             || (0..65_536u32).map(u64::from).collect::<Vec<u64>>(),
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 black_box(data.iter().sum::<u64>());
             },
         ))
-        // A/B pair of two implementations of the same workload: `sum`'s
-        // loop vs the iterator sum, on one shared input. The pair runs in
-        // every invocation of `cargo bench`; the arms also measure and
-        // cache as ordinary benches.
+        // A/B pair of two implementations of the same read-only workload
+        // (`sum`'s loop vs the iterator sum): routines take a reference
+        // to one shared input, so the clone cost never enters the
+        // measured ratio. The pair runs in every invocation of
+        // `cargo bench`; the arms also measure and cache as ordinary
+        // benches.
         .ab_pair(tourbillon::ab_pair(
             "sum_styles",
             || (0..8192u64).map(|i| i * 2 / 3).collect::<Vec<u64>>(),
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 let mut acc = 0u64;
-                for &x in &data {
+                for &x in data {
                     acc = acc.wrapping_add(x);
                 }
                 black_box(acc);
             },
-            |data: Vec<u64>| {
+            |data: &Vec<u64>| {
                 black_box(data.iter().sum::<u64>());
+            },
+        ))
+        // A/B pair of two in-place sorts: the bodies modify their input,
+        // so they opt into the cloning form (`ab_pair_mut`) and receive a
+        // fresh clone per execution — the clone is part of the honest
+        // measurement, symmetric on both arms.
+        .ab_pair(tourbillon::ab_pair_mut(
+            "sort_styles",
+            || {
+                let mut x = 0x1234_5678_u32;
+                (0..20_000)
+                    .map(|_| {
+                        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        x
+                    })
+                    .collect::<Vec<u32>>()
+            },
+            |mut data: Vec<u32>| {
+                data.sort_unstable();
+                black_box(data);
+            },
+            |mut data: Vec<u32>| {
+                heapsort(&mut data);
+                black_box(data);
             },
         ));
     tourbillon::main_with(programmatic);
+}
+
+/// Hand-rolled heapsort: a genuinely different in-place sort for the
+/// `sort_styles` pair.
+fn heapsort<T: Ord>(v: &mut [T]) {
+    let len = v.len();
+    for start in (0..len / 2).rev() {
+        sift_down(v, start, len);
+    }
+    for end in (1..len).rev() {
+        v.swap(0, end);
+        sift_down(v, 0, end);
+    }
+}
+
+fn sift_down<T: Ord>(v: &mut [T], root: usize, len: usize) {
+    let mut root = root;
+    loop {
+        let child = 2 * root + 1;
+        if child >= len {
+            return;
+        }
+        let mut swap = root;
+        if v[swap] < v[child] {
+            swap = child;
+        }
+        if child + 1 < len && v[swap] < v[child + 1] {
+            swap = child + 1;
+        }
+        if swap == root {
+            return;
+        }
+        v.swap(root, swap);
+        root = swap;
+    }
 }

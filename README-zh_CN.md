@@ -7,7 +7,7 @@
 ## 特性
 
 - **二进制指纹缓存，避免复测。** 测试结果按编译后的二进制文件 hash 和测量参数持久化保存。代码没改时，再跑 `cargo bench` 直接从缓存读取，不再重测。bench 中途打断也能断点续测；不需要手动管理 baseline。
-- **交替执行 A/B 对比。** `cargo bench -- --compare latest` 会同时拉起缓存的旧版二进制文件和新版，A/B 交错执行。性能波动会同时落到两边，相互抵消。（思路借鉴自 [tango](https://github.com/bazhenov/tango)）
+- **交替执行 A/B 对比。** bench 按对交替运行：既可用 `cargo bench -- --compare latest` 对比新旧两个 build，也可用 `tourbillon::ab_pair` 在同一进程内对比同一负载的两个实现。波动同时落到两边，相互抵消。（思路借鉴自 [tango](https://github.com/bazhenov/tango)）
 - **自适应停止采样。** 先用短探针确定每次批处理的迭代次数，再按批采样，直到 95% 置信区间达到目标精度（默认 ±2%）。波动较大的测试会持续采样至 `--max-time` 上限（默认 10 秒）；仍然不收敛会如实标为 `imprecise`。
 - **接入简单，输出克制。** 可用 `#[tourbillon::bench]` 注册测试，支持直接测源码里的 private 函数。输出只有终端表格或单个 JSON 文件，不生成 HTML、图表或 CSV。
 
@@ -87,18 +87,49 @@ sort
 
 ### 把初始化放到计时循环之外
 
-构造开销较大的输入数据时，可以用 `bench_with_setup` 注册并传给 `main_with`。通过 `#[tourbillon::bench]` 静态注册的测试依然会一起运行。
+构造开销较大的输入数据时，可以用 `bench_with_setup` 注册并传给 `main_with`。通过 `#[tourbillon::bench]` 静态注册的测试依然会一起运行。计时主体拿到的是输入的引用：计时循环内不做任何 clone，输入类型只需满足 `'static`，并且签名把“主体只读”变成编译期保证。
 
 ```rust
 fn main() {
     let registry = tourbillon::RegistryBuilder::new().bench(tourbillon::bench_with_setup(
         "sort/setup_sum",
         || (0..65_536).map(u64::from).collect::<Vec<u64>>(),             // 只跑一次，不计时
-        |data: Vec<u64>| std::hint::black_box(data.iter().sum::<u64>()), // 计时的主体逻辑
+        |data: &Vec<u64>| std::hint::black_box(data.iter().sum::<u64>()), // 计时的主体逻辑
     ));
     tourbillon::main_with(registry);
 }
 ```
+
+会原地修改输入的主体（排序、原地压缩）每次执行都需要一份新输入：请用 `bench_with_setup_mut`，主体每次拿到一份 clone —— 这个 clone 本身就是诚实测量的一部分。按输入是否可变来选择形式，不要凭巧合。
+
+### 对比两个实现
+
+`--compare` 配对的是同一个 bench 的两个 build。要在进程内对比同一负载的两个不同实现——同一时段执行、共享输入、波动抵消——注册一个 A/B pair：
+
+```rust
+fn main() {
+    let registry = tourbillon::RegistryBuilder::new()
+        // 只读负载：两个实现借用同一份共享输入，clone 开销不进入被测的
+        // 比率，`Fn(&I)` 签名把“主体不得修改输入”变成编译期保证。
+        .ab_pair(tourbillon::ab_pair(
+            "codec/decode",
+            || corpus(),                                          // 共享输入，只构建一次
+            |data: &Vec<u8>| std::hint::black_box(decode_a(data)),
+            |data: &Vec<u8>| std::hint::black_box(decode_b(data)),
+        ))
+        // 原地修改型负载：每个 arm 每次执行拿到共享输入的一份新 clone
+        //（两边对称）。
+        .ab_pair(tourbillon::ab_pair_mut(
+            "sort/pdq_vs_heap",
+            || (0..20_000).rev().collect::<Vec<u32>>(),
+            |mut data: Vec<u32>| { data.sort_unstable(); std::hint::black_box(data); },
+            |mut data: Vec<u32>| { heapsort(&mut data); std::hint::black_box(data); },
+        ));
+    tourbillon::main_with(registry);
+}
+```
+
+第一个闭包是 candidate，第二个是 baseline；报告会输出独立的 A/B 表格，带交替执行的比率和 verdict，pair 回归时同样以退出码 1 阻断 `cargo bench`。与 setup 形式同理，按输入是否可变来选：只读负载用 `ab_pair`，原地修改输入的负载用 `ab_pair_mut`。
 
 ### 测试 `src/` 中的私有函数
 
