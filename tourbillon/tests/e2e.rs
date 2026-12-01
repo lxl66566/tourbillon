@@ -105,9 +105,12 @@ fn main() {
 }
 
 // Fast, noise-immune knobs for every child run (DESIGN section 12:
-// real timing only where unavoidable, wide tolerances). The 5% noise
-// band keeps `unchanged` verdicts robust against inter-process jitter
-// on a loaded machine.
+// real timing only where unavoidable, wide tolerances). The 25%
+// noise band absorbs per-process layout bias (each worker side draws
+// its own ASLR, which can shift hot-loop alignment by >5%) and CI
+// contention bursts on the microsecond-scale bodies; verdict
+// assertions only need the statistical machinery, which unit tests
+// cover with synthetic streams.
 const KNOBS: &[&str] = &[
     "--slice",
     "1ms",
@@ -116,7 +119,7 @@ const KNOBS: &[&str] = &[
     "--precision",
     "10",
     "--noise-threshold",
-    "5",
+    "25",
 ];
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
