@@ -240,7 +240,7 @@ cargo bench -- --compare latest --json report.json --quiet
 
 ## Notes and limitations
 
-- **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing.
+- **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing. Bodies may print and read stdin like any code: during measurement stdout is redirected to stderr (worker subprocesses do the same at startup), so a stray `println!`/`dbg!` cannot corrupt a comparison or the `--json -` document, and a worker body reading stdin sees EOF instead of stealing protocol commands.
 - **Precision vs. comparison**: The default `--precision 2` (±2%) targets fast daily runs. Pass `--precision 1` (or `0.5`) when you need tighter solo estimates. To detect small (~1%) changes, use `--compare` instead of raising solo precision.
 - **CI coverage under sequential stopping**: sampling stops as soon as the CI looks tight, which biases the interval slightly toward looking precise. Batch granularity bounds this; for publish-grade numbers use `--precision 1`, and for comparisons rely on the confirmation re-measurement.
 - **Local cache**: History lives in your machine's user cache directory, keyed by workspace path and binary fingerprint. Cross-machine comparisons are rejected, and upgrading `tourbillon` invalidates older caches. By default the newest 8 executables are kept (`--gc`); if a baseline executable has been pruned, `--compare` falls back to stored samples and marks the result as low-confidence.

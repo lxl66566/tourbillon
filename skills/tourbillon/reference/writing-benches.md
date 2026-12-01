@@ -10,6 +10,15 @@ Everything inside the bench body is timed: allocations, construction, drops. The
 - Bodies must be deterministic. Comparison pairs two builds of the binary and fair pairing assumes identical work. Use fixed seeds or fixed input data (a `LazyLock` static is idiomatic for expensive inputs).
 - The iteration count is fixed for the whole run so samples stay comparable; body cost must not depend on a call counter.
 
+### Body I/O is free but never reaches the harness's channels
+
+A bench body may print and read stdin like any other code — the harness never makes "the body must be silent" part of the contract:
+
+- During measurement, stdout is redirected to stderr. A `println!`/`dbg!` in the body (or in a dependency it calls) lands on stderr, where it stays visible; it never mixes into the report tables or the `--json -` document, which stay pure on stdout.
+- In `--compare` runs, bodies execute in worker subprocesses whose stdin/stdout are the RPC channel. At worker startup the channel is moved to private stream copies, stdin points at the null device and stdout at stderr: a body reading stdin sees EOF instead of stealing protocol commands or hanging, its prints go to stderr, and protocol lines carry a per-spawn random token so stray output on the channel itself is ignored rather than parsed as a reply.
+
+Printing inside the timing loop is still part of the measured work, which is reason enough to keep bodies quiet.
+
 ## Plain bench
 
 ```rust

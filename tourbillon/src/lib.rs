@@ -65,6 +65,16 @@
 //! cloned inside the timing loop, while [`bench_with_setup_mut`] and
 //! [`ab_pair_mut`] clone the input per execution for bodies that modify
 //! it in place (the clone is then part of the honest measurement).
+//!
+//! Body I/O is free but never touches the harness's channels: bodies
+//! may print and read stdin like any code — during measurement stdout
+//! is redirected to stderr (the worker processes of a `--compare` run
+//! do the same at startup), and a worker body reading stdin sees EOF —
+//! so `println!`/`dbg!` reach the user instead of corrupting the
+//! comparison, and stdout stays reserved for the report tables and the
+//! `--json -` document. Writing to the timing loop's own stdout is
+//! still measured like any other work, which is reason enough to keep
+//! bodies quiet.
 
 use std::{
     sync::{Arc, Mutex, OnceLock},
@@ -88,6 +98,7 @@ pub mod types;
 pub use tourbillon_macros::{bench, bench_group, main};
 
 mod environment;
+mod stdio;
 
 /// Hidden argv marker dispatching a subprocess of this binary into worker
 /// mode (DESIGN section 5.1): the parent passes the plan index of the bench
@@ -692,23 +703,54 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
         eprintln!("worker error: no benchmark at plan index {index}");
         return 2;
     };
+    // Body I/O isolation, before any body code can run (DESIGN section
+    // 5.1): the real stdin/stdout — the parent's RPC pipes — are
+    // duplicated for the protocol, stdin points at the null device and
+    // stdout at stderr. A bench body that prints reaches the user on
+    // stderr instead of corrupting the channel, and one that reads stdin
+    // sees EOF instead of consuming `probe`/`run` commands or
+    // deadlocking on the global stdin lock. The frame token passed by
+    // the parent (engine `Frame`) keeps stray output on the channel
+    // itself — code that ran before this entry point — from being parsed
+    // as protocol either.
+    let frame = engine::Frame::from_env();
+    let isolated = stdio::isolate_worker_stdio();
     let mut body = (bench.start)();
-    // stdin/stdout are the parent's pipes (DESIGN section 5.1): the serve
-    // loop reads commands from stdin and writes replies to stdout. The
-    // bench id is part of the handshake, so a parent addressing the
-    // wrong plan index is rejected instead of serving the wrong body.
-    match engine::worker_serve(
-        std::io::stdin().lock(),
-        std::io::stdout().lock(),
-        &bench.meta.id,
-        &mut *body,
-    ) {
+    let result = match isolated {
+        Ok((reader, writer)) => serve(reader, writer, &bench.meta.id, frame.as_ref(), &mut *body),
+        Err(err) => {
+            eprintln!(
+                "worker warning: cannot isolate stdio ({err}); the bench body's own I/O may \
+                 disturb the RPC channel"
+            );
+            serve(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                &bench.meta.id,
+                frame.as_ref(),
+                &mut *body,
+            )
+        },
+    };
+    match result {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("{err}");
             2
         },
     }
+}
+
+/// `run_worker`'s serve call, generic over the protocol streams: the
+/// isolated ones, or the global stdio of the degraded path.
+fn serve<R: std::io::BufRead, W: std::io::Write>(
+    reader: R,
+    writer: W,
+    bench_id: &str,
+    frame: Option<&engine::Frame>,
+    body: BenchFn<'_>,
+) -> Result<(), Error> {
+    engine::worker_serve(reader, writer, bench_id, frame, body)
 }
 
 /// The full run plan (DESIGN section 3): all benchmarks in dispatch order —
@@ -895,6 +937,13 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // length.
     let mut layout_pad = engine::LayoutPadRng::from_clock();
     let mut comparisons: Vec<Option<ComparisonOutcome>> = Vec::with_capacity(selected.len());
+    // Body I/O isolation for the in-process measurement section (solo
+    // benches, clone probes, and A/B pair arms run here): stdout points
+    // at stderr for as long as any body can run, so a bench body's
+    // `println!` lands on stderr and stdout stays reserved for the
+    // report tables and the `--json -` document. Restored before the
+    // reports are written below.
+    let stdout_guard = measurement_stdout_guard();
     for bench in selected {
         let meta = bench.meta;
         let key = history::bench_key(&meta.id);
@@ -1077,6 +1126,8 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 .iter()
                 .any(|(_, outcome)| outcome.verdict == Verdict::Regressed),
     );
+    // Measurement is over: stdout carries the reports again.
+    drop(stdout_guard);
 
     // TUI table. Suppressed by `--quiet`, and by `--json -` so stdout
     // carries exactly one machine-readable document.
@@ -1131,6 +1182,23 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     }
 
     exit
+}
+
+/// `run_benches`'s measurement guard: redirects stdout to stderr while
+/// bench bodies run. `None` — with a warning, never a failed run — when
+/// the platform redirect is unavailable, leaving body output able to
+/// mix into stdout.
+fn measurement_stdout_guard() -> Option<stdio::StdoutRedirect> {
+    match stdio::StdoutRedirect::new() {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            eprintln!(
+                "warning: cannot redirect stdout during measurement ({err}); bench bodies' output \
+                 may mix into it"
+            );
+            None
+        },
+    }
 }
 
 /// Attach the clone share of a cloning shared-input entry (DESIGN

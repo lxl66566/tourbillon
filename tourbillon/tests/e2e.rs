@@ -18,7 +18,7 @@ use std::{
     process::{Command, Output},
     sync::{
         LazyLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -68,6 +68,7 @@ const ALL_IDS: &[&str] = &[
     "lazy_bench",
     "setup_mb",
     "setup_tiny",
+    "noisy_bench",
     "ab/asym/candidate",
     "ab/asym/baseline",
     "ab/mut/candidate",
@@ -167,6 +168,22 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                 black_box(acc);
             },
         ))
+        .bench(tourbillon::bench_fn("noisy_bench", || {
+            // Body I/O contract: the body prints to stdout and, in worker
+            // mode, reads stdin — before stdio isolation either broke the
+            // comparison (a non-JSON reply, a stolen probe command) or
+            // deadlocked the worker on its stdin lock. Both are harmless
+            // now and stay visible on stderr.
+            static NOISED: AtomicBool = AtomicBool::new(false);
+            if !NOISED.swap(true, Ordering::Relaxed) {
+                println!("noisy_bench says hello");
+                if std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG) {
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                }
+            }
+            black_box((0..2048u64).map(|i| i.wrapping_mul(3)).sum::<u64>());
+        }))
         // Cross-implementation A/B pairs (DESIGN 5.5). Both pairs share
         // one input build; both arms count the set bits of identical
         // input bytes by genuinely different implementations: popcount
@@ -495,6 +512,10 @@ fn run_tests() -> i32 {
             lazy_init_bench_reaches_steady_state,
         ),
         (
+            "noisy_body_output_stays_off_the_report_channels",
+            noisy_body_output_stays_off_the_report_channels,
+        ),
+        (
             "ab_pairs_measure_report_and_json",
             ab_pairs_measure_report_and_json,
         ),
@@ -806,6 +827,38 @@ fn regressed_verdict_exits_one() {
         ab_record(&doc, "ab/env")["verdict"],
         "unchanged",
         "pairs run in the parent process"
+    );
+}
+
+fn noisy_body_output_stays_off_the_report_channels() {
+    let ws = TempWorkspace::new("noisy");
+    // Solo: the body's `println!` must not mix into the `--json -`
+    // document — stdout is redirected to stderr for the measurement.
+    let out = ws.run(&["noisy_bench", "--json", "-"]);
+    assert_success(&out);
+    json_stdout(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("noisy_bench says hello"),
+        "the body's print must stay visible on stderr:\n{err}"
+    );
+    // Compare: both sides serve the same body in real worker subprocesses,
+    // where the print and the stdin read hit the RPC channel's doorstep —
+    // isolation keeps them off the channel, so the replay pairing runs to
+    // an unchanged verdict instead of a malformed reply, a stolen command,
+    // or a deadlock on the worker's stdin lock.
+    let out = ws.run(&["noisy_bench", "--compare", "latest", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let results = results_of(&doc);
+    assert_eq!(results.len(), 1, "positional filter selected one bench");
+    let comparison = &results[0]["comparison"];
+    assert_eq!(comparison["mode"], "replay_interleave", "{doc}");
+    assert_eq!(comparison["verdict"], "unchanged", "{doc}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("noisy_bench says hello"),
+        "both workers' prints must stay visible on stderr:\n{err}"
     );
 }
 

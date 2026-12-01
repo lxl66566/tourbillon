@@ -5,7 +5,10 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -28,11 +31,103 @@ use crate::{
 pub const WORKER_ARG: &str = "__tourbillon-worker";
 
 /// Line-JSON protocol version, exchanged in both directions at startup.
-/// Version 2 adds the canonical bench id to the `hello` handshake: each
+/// Version 2 added the canonical bench id to the `hello` handshake: each
 /// side verifies it, so a plan index can never silently address the
-/// wrong bench body (DESIGN section 5.1). A version mismatch selects
-/// the loaded fallback, never an unverified pairing.
-const PROTOCOL_VERSION: u64 = 2;
+/// wrong bench body (DESIGN section 5.1). Version 3 token-frames every
+/// protocol line (see [`Frame`]): only framed lines carry commands and
+/// replies, so stray worker output can never corrupt the channel. A
+/// version mismatch selects the loaded fallback, never an unverified
+/// pairing.
+const PROTOCOL_VERSION: u64 = 3;
+
+/// Internal environment key carrying the per-spawn RPC framing token
+/// (see [`Frame`]). Like the layout-pad key, it is never routed through
+/// the public [`WorkerEnv`] API.
+const RPC_TOKEN_KEY: &str = "__TOURBILLON_RPC_TOKEN";
+
+/// Hex digits of a framing token.
+const TOKEN_LEN: usize = 16;
+
+/// Per-spawn framing token isolating RPC lines from worker output (the
+/// P0-5 fix): the parent draws one per spawned worker, passes it through
+/// the [`RPC_TOKEN_KEY`] environment variable, and every protocol line
+/// in both directions is `<token> <json>\n`. Only matching lines are
+/// protocol; anything else the worker writes is routed to the parent's
+/// stderr, never parsed. A `println!`/`dbg!` in a bench body — or in a
+/// dependency, or in code that runs before the worker entry point —
+/// therefore cannot turn a comparison into `malformed reply` and exit
+/// 2, and `--json -` keeps its single-document promise.
+///
+/// The worker side reads the token with [`Frame::from_env`]: `None`
+/// means no framing (an unmodified in-process call, or a parent built
+/// before the token existed), and the serve loop falls back to bare
+/// line-JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    token: String,
+}
+
+impl Frame {
+    /// Draw a fresh token. The token needs to be unique per worker
+    /// process and uncollideable with stray output, not unguessable: the
+    /// wall clock seeded with a per-process spawn counter, mixed with
+    /// the same Stafford mix13 the layout-pad RNG uses, is plenty of
+    /// both.
+    #[must_use]
+    fn new() -> Self {
+        static SPAWNS: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let mut state = nanos
+            ^ SPAWNS
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            | 1;
+        state ^= state >> 30;
+        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        state ^= state >> 27;
+        state = state.wrapping_mul(0x94d0_49bb_1331_11eb);
+        state ^= state >> 31;
+        Self {
+            token: format!("{state:016x}"),
+        }
+    }
+
+    /// The token the child reads from [`RPC_TOKEN_KEY`]: `None` when the
+    /// key is unset (no framing) and a warning when it holds anything a
+    /// parent would not have written.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let token = std::env::var(RPC_TOKEN_KEY).ok()?;
+        if token.len() != TOKEN_LEN || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            eprintln!("worker warning: ignoring malformed {RPC_TOKEN_KEY}");
+            return None;
+        }
+        Some(Self { token })
+    }
+
+    /// The wire prefix, `<token> `.
+    fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// The JSON payload of a framed `line`, or `None` when the line is
+    /// stray worker output.
+    fn strip<'line>(&self, line: &'line str) -> Option<&'line str> {
+        line.strip_prefix(self.token.as_str())?.strip_prefix(' ')
+    }
+}
+
+/// One stdout line from a worker, classified against the framing token.
+enum Line {
+    /// Carries the token: a protocol reply, JSON payload included.
+    Framed(String),
+    /// Stray worker output; routed to stderr, never parsed.
+    Unframed(String),
+    /// The stdout pipe broke; `recv` reports it as a worker error.
+    Failed(io::Error),
+}
 
 /// One environment override applied to a spawned worker: set `key` to
 /// `value`, or remove `key` from the child's environment when `value`
@@ -148,13 +243,17 @@ impl Msg {
     }
 }
 
-/// Child-process endpoint of the comparison RPC: line-JSON over stdio
-/// pipes. Dropping the endpoint kills the child.
+/// Child-process endpoint of the comparison RPC: token-framed line-JSON
+/// over stdio pipes. Dropping the endpoint kills the child.
 pub struct Worker {
     child: Child,
     stdin: ChildStdin,
-    replies: mpsc::Receiver<io::Result<String>>,
+    replies: mpsc::Receiver<Line>,
     label: String,
+    token: String,
+    /// Whether the handshake completed: after it, unframed lines are
+    /// stray worker output only (see [`recv`]).
+    handshaked: bool,
 }
 
 impl Worker {
@@ -178,15 +277,20 @@ impl Worker {
         arm_copy: Option<usize>,
     ) -> Result<Worker, Error> {
         let mut command = worker_command(exe, bench_index, env, pad_len, arm_copy);
+        let frame = Frame::new();
+        command.env(RPC_TOKEN_KEY, frame.token());
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let (tx, replies) = mpsc::channel();
+        let frame_token = frame.token().to_owned();
         let mut worker = Worker {
             child,
             stdin,
             replies,
             label: exe.display().to_string(),
+            token: frame.token().to_owned(),
+            handshaked: false,
         };
         // Watchdog: a dedicated reader thread turns blocking pipe reads
         // into a channel recv_timeout, the only portable deadline for a
@@ -194,7 +298,7 @@ impl Worker {
         // thread.
         thread::Builder::new()
             .name("worker-replies".to_owned())
-            .spawn(move || read_loop(stdout, &tx))
+            .spawn(move || read_loop(stdout, &tx, &frame_token))
             // worker is dropped on the error path, killing the child.
             .map_err(Error::from)?;
         worker.handshake(bench_id)?;
@@ -217,6 +321,9 @@ impl Worker {
             "bench_id": bench_id,
         }))?;
         let reply = self.recv()?;
+        // The exchange itself proves the child frames its replies, so
+        // later unframed lines are stray output by definition.
+        self.handshaked = true;
         let ok = reply.get("type").and_then(Value::as_str) == Some(Msg::Hello.to_wire())
             && reply.get("version").and_then(Value::as_u64) == Some(PROTOCOL_VERSION)
             && reply.get("bench_id").and_then(Value::as_str) == Some(bench_id);
@@ -230,6 +337,7 @@ impl Worker {
 
     fn send(&mut self, msg: &Value) -> Result<(), Error> {
         let mut line = serde_json::to_string(msg).expect("Value serializes");
+        line = format!("{} {line}", self.token);
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
@@ -238,21 +346,47 @@ impl Worker {
     }
 
     fn recv(&mut self) -> Result<Value, Error> {
-        let line = match self.replies.recv_timeout(READ_TIMEOUT) {
-            Ok(Ok(line)) => line,
-            Ok(Err(err)) => {
-                return Err(self.fail(format!("stdout read failed: {err}")));
-            },
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(self.fail(format!("no reply within {} s", READ_TIMEOUT.as_secs())));
-            },
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(
-                    self.fail("stdout closed before a reply arrived (child crashed or exited)")
-                );
-            },
-        };
-        serde_json::from_str(&line).map_err(|err| self.fail(format!("malformed reply: {err}")))
+        loop {
+            let line = match self.replies.recv_timeout(READ_TIMEOUT) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(self.fail(format!("no reply within {} s", READ_TIMEOUT.as_secs())));
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        self.fail("stdout closed before a reply arrived (child crashed or exited)")
+                    );
+                },
+            };
+            match line {
+                Line::Framed(payload) => {
+                    return serde_json::from_str(&payload)
+                        .map_err(|err| self.fail(format!("malformed reply: {err}")));
+                },
+                Line::Failed(err) => {
+                    return Err(self.fail(format!("stdout read failed: {err}")));
+                },
+                Line::Unframed(line) => {
+                    // Before the handshake completes, an unframed
+                    // protocol-shaped line still surfaces as a reply: a
+                    // baseline executable built before the framing
+                    // cannot parse the framed hello and answers with an
+                    // unframed error, which must degrade to the loaded
+                    // fallback instead of hanging to the timeout.
+                    if !self.handshaked
+                        && let Ok(value) = serde_json::from_str::<Value>(&line)
+                        && value
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .and_then(Msg::from_wire)
+                            .is_some()
+                    {
+                        return Ok(value);
+                    }
+                    eprintln!("worker {}: stray stdout: {}", self.label, line.trim_end());
+                },
+            }
+        }
     }
 
     fn expect(&self, reply: &Value, want: Msg) -> Result<(), Error> {
@@ -354,9 +488,11 @@ fn worker_command(
     command
 }
 
-/// Forward the child's stdout lines to the parent. Ends at EOF, on a read
-/// error, or once the receiving side is gone.
-fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<io::Result<String>>) {
+/// Forward the child's stdout lines to the parent, classified against
+/// the framing token: framed lines are replies, anything else is stray
+/// worker output (see [`Frame`]). Ends at EOF, on a read error, or once
+/// the receiving side is gone.
+fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<Line>, token: &str) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     loop {
@@ -367,12 +503,20 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<io::Result<Str
                 if line.trim().is_empty() {
                     continue;
                 }
-                if tx.send(Ok(line.clone())).is_err() {
+                let framed = line
+                    .strip_prefix(token)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .map(str::to_owned);
+                let classified = match framed {
+                    Some(payload) => Line::Framed(payload),
+                    None => Line::Unframed(line.clone()),
+                };
+                if tx.send(classified).is_err() {
                     break; // parent side dropped
                 }
             },
             Err(err) => {
-                let _ = tx.send(Err(err));
+                let _ = tx.send(Line::Failed(err));
                 break;
             },
         }
@@ -383,11 +527,12 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<io::Result<Str
 /// line-JSON commands from `reader`, execute them against the bench body
 /// `f`, write one line-JSON reply per command to `writer`.
 ///
-/// `bench_id` is the canonical id of the served bench: the `hello`
-/// handshake must address exactly that id, so a parent passing a wrong
-/// plan index is rejected here instead of serving the wrong body. A
-/// mismatch aborts with Err and an error reply, so a desynced parent can
-/// never hang the child.
+/// `frame` token-prefixes every protocol line and skips unframed input
+/// (see [`Frame`]); `None` serves bare line-JSON. `bench_id` is the
+/// canonical id of the served bench: the `hello` handshake must address
+/// exactly that id, so a parent passing a wrong plan index is rejected
+/// here instead of serving the wrong body. A mismatch aborts with Err
+/// and an error reply, so a desynced parent can never hang the child.
 ///
 /// Commands: `hello {version, bench_id}` (version and bench-id
 /// handshake, first), `probe {slice_ns}`, `run {iters}`, `ping`; `done`
@@ -399,6 +544,7 @@ pub fn worker_serve(
     mut reader: impl BufRead,
     mut writer: impl Write,
     bench_id: &str,
+    frame: Option<&Frame>,
     f: BenchFn<'_>,
 ) -> Result<(), Error> {
     // Timing closure around the erased body, mirroring the solo flow.
@@ -407,7 +553,7 @@ pub fn worker_serve(
 
     // Version and bench-id handshake, both directions, before any
     // command.
-    match read_command(&mut reader, &mut line) {
+    match read_command(&mut reader, &mut line, frame) {
         Ok(None) => return Ok(()), // EOF: parent closed the stream
         Ok(Some(cmd)) => {
             let ok = cmd.get("type").and_then(Value::as_str) == Some(Msg::Hello.to_wire())
@@ -415,6 +561,7 @@ pub fn worker_serve(
             if !ok {
                 return Err(serve_error(
                     &mut writer,
+                    frame,
                     format!("hello handshake mismatch: {cmd}"),
                 ));
             }
@@ -423,6 +570,7 @@ pub fn worker_serve(
                 addressed => {
                     return Err(serve_error(
                         &mut writer,
+                        frame,
                         format!(
                             "bench id mismatch: handshake addresses {addressed:?}, this worker \
                              serves `{bench_id}`"
@@ -431,10 +579,11 @@ pub fn worker_serve(
                 },
             }
         },
-        Err(err) => return Err(serve_error(&mut writer, err.to_string())),
+        Err(err) => return Err(serve_error(&mut writer, frame, err.to_string())),
     }
     write_reply(
         &mut writer,
+        frame,
         &json!({
             "type": Msg::Hello.to_wire(),
             "version": PROTOCOL_VERSION,
@@ -443,10 +592,10 @@ pub fn worker_serve(
     )?;
 
     loop {
-        let cmd = match read_command(&mut reader, &mut line) {
+        let cmd = match read_command(&mut reader, &mut line, frame) {
             Ok(None) => return Ok(()), // EOF
             Ok(Some(cmd)) => cmd,
-            Err(err) => return Err(serve_error(&mut writer, err.to_string())),
+            Err(err) => return Err(serve_error(&mut writer, frame, err.to_string())),
         };
         match cmd
             .get("type")
@@ -457,6 +606,7 @@ pub fn worker_serve(
                 let Some(slice_ns) = cmd.get("slice_ns").and_then(Value::as_u64) else {
                     return Err(serve_error(
                         &mut writer,
+                        frame,
                         format!("probe command missing u64 slice_ns: {cmd}"),
                     ));
                 };
@@ -474,6 +624,7 @@ pub fn worker_serve(
                 );
                 write_reply(
                     &mut writer,
+                    frame,
                     &json!({
                         "type": Msg::ProbeResult.to_wire(),
                         "iters": iters,
@@ -484,12 +635,14 @@ pub fn worker_serve(
                 let Some(iters) = cmd.get("iters").and_then(Value::as_u64) else {
                     return Err(serve_error(
                         &mut writer,
+                        frame,
                         format!("run command missing u64 iters: {cmd}"),
                     ));
                 };
                 let ns = measure(iters);
                 write_reply(
                     &mut writer,
+                    frame,
                     &json!({
                         "type": Msg::Sample.to_wire(),
                         "ns": ns,
@@ -498,18 +651,28 @@ pub fn worker_serve(
             },
             Some(Msg::Done) => return Ok(()),
             Some(Msg::Ping) => {
-                write_reply(&mut writer, &json!({ "type": Msg::Pong.to_wire() }))?;
+                write_reply(&mut writer, frame, &json!({ "type": Msg::Pong.to_wire() }))?;
             },
             _ => {
-                return Err(serve_error(&mut writer, format!("unknown command: {cmd}")));
+                return Err(serve_error(
+                    &mut writer,
+                    frame,
+                    format!("unknown command: {cmd}"),
+                ));
             },
         }
     }
 }
 
-/// Read one line-JSON command. `Ok(None)` is EOF; malformed JSON is an
-/// error. Blank lines are tolerated.
-fn read_command(reader: &mut impl BufRead, line: &mut String) -> Result<Option<Value>, Error> {
+/// Read one line-JSON command. `Ok(None)` is EOF. With a [`Frame`],
+/// only framed lines are commands and anything else is reported and
+/// skipped; unframed, blank lines are tolerated and a non-JSON line is
+/// an error.
+fn read_command(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    frame: Option<&Frame>,
+) -> Result<Option<Value>, Error> {
     loop {
         line.clear();
         let n = reader
@@ -518,7 +681,16 @@ fn read_command(reader: &mut impl BufRead, line: &mut String) -> Result<Option<V
         if n == 0 {
             return Ok(None);
         }
-        if line.trim().is_empty() {
+        if let Some(frame) = frame {
+            let Some(payload) = frame.strip(line) else {
+                // The parent writes only framed commands, so an
+                // unframed line is foreign output reaching this
+                // channel; keep it visible, never parse it.
+                eprintln!("worker: ignoring unframed input: {}", line.trim_end());
+                continue;
+            };
+            *line = payload.to_owned();
+        } else if line.trim().is_empty() {
             continue;
         }
         return serde_json::from_str(line)
@@ -526,8 +698,11 @@ fn read_command(reader: &mut impl BufRead, line: &mut String) -> Result<Option<V
     }
 }
 
-fn write_reply(writer: &mut impl Write, msg: &Value) -> Result<(), Error> {
+fn write_reply(writer: &mut impl Write, frame: Option<&Frame>, msg: &Value) -> Result<(), Error> {
     let mut line = serde_json::to_string(msg).expect("Value serializes");
+    if let Some(frame) = frame {
+        line = format!("{} {line}", frame.token());
+    }
     line.push('\n');
     writer
         .write_all(line.as_bytes())
@@ -537,13 +712,16 @@ fn write_reply(writer: &mut impl Write, msg: &Value) -> Result<(), Error> {
 
 /// Reply with an error message and hand the error back to the caller.
 /// The reply is best effort: the stream may already be broken.
-fn serve_error(writer: &mut impl Write, msg: String) -> Error {
+fn serve_error(writer: &mut impl Write, frame: Option<&Frame>, msg: String) -> Error {
     let err = Error::Worker(msg);
     let mut line = serde_json::to_string(&json!({
         "type": Msg::Error.to_wire(),
         "message": err.to_string(),
     }))
     .expect("Value serializes");
+    if let Some(frame) = frame {
+        line = format!("{} {line}", frame.token());
+    }
     line.push('\n');
     let _ = writer
         .write_all(line.as_bytes())
@@ -1440,14 +1618,29 @@ mod tests {
     use super::*;
 
     /// Run the serve loop over an in-memory command script; returns the
-    /// reply lines and the loop result.
+    /// reply lines and the loop result. With a frame, every reply must
+    /// carry the token and the script's unframed lines are stray noise.
     fn serve(script: &str, bench_id: &str, f: BenchFn<'_>) -> (Vec<Value>, Result<(), Error>) {
+        serve_framed(script, bench_id, None, f)
+    }
+
+    fn serve_framed(
+        script: &str,
+        bench_id: &str,
+        frame: Option<&Frame>,
+        f: BenchFn<'_>,
+    ) -> (Vec<Value>, Result<(), Error>) {
         let mut out = Vec::new();
-        let result = worker_serve(Cursor::new(script.to_owned()), &mut out, bench_id, f);
-        let replies: Vec<Value> = String::from_utf8(out)
-            .expect("serve wrote utf-8")
+        let result = worker_serve(Cursor::new(script.to_owned()), &mut out, bench_id, frame, f);
+        let text = String::from_utf8(out).expect("serve wrote utf-8");
+        let replies: Vec<Value> = text
             .lines()
-            .map(|line| serde_json::from_str(line).expect("serve wrote line-JSON"))
+            .map(|line| {
+                let payload = frame.map_or(line, |frame| {
+                    frame.strip(line).expect("serve framed every reply")
+                });
+                serde_json::from_str(payload).expect("serve wrote line-JSON")
+            })
             .collect();
         (replies, result)
     }
@@ -1459,7 +1652,7 @@ mod tests {
     #[test]
     fn serve_handshake_probe_run_done() {
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}\n",
             "{\"type\":\"probe\",\"slice_ns\":1000}\n",
             "{\"type\":\"run\",\"iters\":3}\n",
             "{\"type\":\"done\"}\n",
@@ -1469,7 +1662,7 @@ mod tests {
         result.expect("serve ended cleanly on done");
         assert_eq!(replies.len(), 3);
         assert_eq!(kind(&replies[0]), "hello");
-        assert_eq!(replies[0]["version"], 2);
+        assert_eq!(replies[0]["version"], 3);
         // The hello reply identifies the served bench, so the parent can
         // verify the pairing (DESIGN section 5.1).
         assert_eq!(replies[0]["bench_id"], "prog");
@@ -1497,7 +1690,7 @@ mod tests {
             }
         };
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"lazy\"}\n",
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"lazy\"}\n",
             "{\"type\":\"probe\",\"slice_ns\":1000000}\n",
             "{\"type\":\"done\"}\n",
         );
@@ -1512,7 +1705,7 @@ mod tests {
     #[test]
     fn serve_ping_then_eof() {
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}\n",
             "{\"type\":\"ping\"}\n",
             "{\"type\":\"ping\"}\n",
         );
@@ -1525,9 +1718,42 @@ mod tests {
     }
 
     #[test]
+    fn serve_framed_tolerates_stray_lines_on_the_command_stream() {
+        // Stray output reaching the worker's stdin — plain noise, and a
+        // protocol-shaped decoy — never reaches the command dispatch:
+        // only framed lines are commands, and every reply carries the
+        // token.
+        let frame = Frame::new();
+        let token = frame.token();
+        let script = format!(
+            "noise before the handshake\n{token} \
+             {{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}}\n{{\"type\":\"ping\"}}\\
+             n{token} {{\"type\":\"done\"}}\n"
+        );
+        let mut body = || {};
+        let (replies, result) = serve_framed(&script, "prog", Some(&frame), &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(kind(&replies[0]), "hello");
+        assert_eq!(replies[0]["bench_id"], "prog");
+    }
+
+    #[test]
+    fn frame_tokens_are_unique_and_classify_lines() {
+        let a = Frame::new();
+        let b = Frame::new();
+        assert_ne!(a.token(), b.token(), "each spawn draws its own token");
+        // The token carries no delimiter, so classification is exact.
+        assert!(a.token().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let line = format!("{} {{}}", a.token());
+        assert_eq!(a.strip(&line), Some("{}"));
+        assert_eq!(b.strip(&line), None);
+    }
+
+    #[test]
     fn serve_rejects_unknown_command() {
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}\n",
             "{\"type\":\"bogus\"}\n",
         );
         let mut body = || {};
@@ -1541,7 +1767,7 @@ mod tests {
 
     #[test]
     fn serve_rejects_version_mismatch() {
-        let script = "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}\n";
+        let script = "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n";
         let mut body = || {};
         let (replies, result) = serve(script, "prog", &mut body);
         let Err(Error::Worker(msg)) = &result else {
@@ -1556,7 +1782,7 @@ mod tests {
         // A parent addressing a different bench id must never get this
         // worker's body: the guard is what makes a desynced plan index a
         // loud failure instead of a silently mispaired comparison.
-        let script = "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"other/bench\"}\n";
+        let script = "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"other/bench\"}\n";
         let mut body = || {};
         let (replies, result) = serve(script, "prog", &mut body);
         let Err(Error::Worker(msg)) = &result else {
