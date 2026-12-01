@@ -818,8 +818,9 @@ fn expand_main(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStrea
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use quote::quote;
+
+    use super::*;
 
     /// Run `expand_bench` over quoted attribute and item streams; the
     /// error text is the user-facing diagnostic.
@@ -837,10 +838,7 @@ mod tests {
     }
 
     /// `expand_bench_group`'s counterpart for group modules.
-    fn expand_bench_group_str(
-        attr: TokenStream2,
-        item: TokenStream2,
-    ) -> Result<String, String> {
+    fn expand_bench_group_str(attr: TokenStream2, item: TokenStream2) -> Result<String, String> {
         expand_bench_group(attr, item)
             .map(|tokens| tokens.to_string())
             .map_err(|err| err.to_string())
@@ -850,9 +848,11 @@ mod tests {
     fn duplicate_args_values_are_rejected() {
         let err = expand_bench_str(
             quote!(args = [1, 1]),
-            quote!(fn f(n: u64) {
-                std::hint::black_box(n);
-            }),
+            quote!(
+                fn f(n: u64) {
+                    std::hint::black_box(n);
+                }
+            ),
         )
         .expect_err("duplicate args values must fail expansion");
         assert!(err.contains("duplicate `args` value"), "{err}");
@@ -863,9 +863,11 @@ mod tests {
     fn duplicate_types_entries_are_rejected() {
         let err = expand_bench_str(
             quote!(types = [u32, u32]),
-            quote!(fn f<T: Default>() {
-                std::hint::black_box(T::default());
-            }),
+            quote!(
+                fn f<T: Default>() {
+                    std::hint::black_box(T::default());
+                }
+            ),
         )
         .expect_err("duplicate types entries must fail expansion");
         assert!(err.contains("duplicate `types` entry"), "{err}");
@@ -874,19 +876,26 @@ mod tests {
 
     #[test]
     fn main_with_a_written_body_is_rejected() {
-        let err = expand_main_str(quote!(fn main() {
-            do_something();
-        }))
+        let err = expand_main_str(quote!(
+            fn main() {
+                do_something();
+            }
+        ))
         .expect_err("a written main body must fail expansion");
         assert!(err.contains("ignores the fn body"), "{err}");
-        expand_main_str(quote!(fn main() {})).expect("an empty stub expands");
+        expand_main_str(quote!(
+            fn main() {}
+        ))
+        .expect("an empty stub expands");
     }
 
     #[test]
     fn duplicate_group_names_are_rejected() {
         let err = expand_bench_group_str(
             quote!(name = "a", name = "b"),
-            quote!(mod m {}),
+            quote!(
+                mod m {}
+            ),
         )
         .expect_err("a repeated `name` option must fail expansion");
         assert!(err.contains("more than once"), "{err}");
@@ -896,9 +905,11 @@ mod tests {
     fn throughput_referencing_a_destructured_param_is_rejected() {
         let err = expand_bench_str(
             quote!(args = [Point { x: 1 }], bytes = 8 * x),
-            quote!(fn f(Point { x }: Point) {
-                std::hint::black_box(&x);
-            }),
+            quote!(
+                fn f(Point { x }: Point) {
+                    std::hint::black_box(&x);
+                }
+            ),
         )
         .expect_err("a throughput on a destructured `args` parameter must fail");
         assert!(err.contains("simple identifier"), "{err}");
@@ -906,9 +917,11 @@ mod tests {
         // expands.
         expand_bench_str(
             quote!(args = [Point { x: 1 }], bytes = 8),
-            quote!(fn f(Point { x }: Point) {
-                std::hint::black_box(&x);
-            }),
+            quote!(
+                fn f(Point { x }: Point) {
+                    std::hint::black_box(&x);
+                }
+            ),
         )
         .expect("unreferenced throughput on a destructured pattern expands");
     }
@@ -921,10 +934,12 @@ mod tests {
         // stripped identifier.
         let tokens = expand_bench_group_str(
             quote!(),
-            quote!(mod r#match {
-                #[tourbillon::bench]
-                fn leaf() {}
-            }),
+            quote!(
+                mod r#match {
+                    #[tourbillon::bench]
+                    fn leaf() {}
+                }
+            ),
         )
         .expect("raw ident group modules expand");
         assert!(tokens.contains("\"r#match\""), "{tokens}");
@@ -938,13 +953,14 @@ mod tests {
         // not the spaced-out token-stream display.
         let tokens = expand_bench_str(
             quote!(args = [Point { x: 1 }, 1 + 1]),
-            quote!(fn f(p: Point) {
-                std::hint::black_box(&p);
-            }),
+            quote!(
+                fn f(p: Point) {
+                    std::hint::black_box(&p);
+                }
+            ),
         )
         .expect("distinct args values expand");
         assert!(tokens.contains("f/Point{x:1}"), "{tokens}");
         assert!(tokens.contains("f/1+1"), "{tokens}");
     }
 }
-

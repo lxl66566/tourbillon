@@ -27,7 +27,8 @@ Benchmark harness options:
                             clears the variable; the baseline is unaffected)
   --no-resume               Re-measure even when cached results match
   --rerun <substr>          Re-measure matching benches, resume the rest
-  --gc <keep-n>             Prune history, keeping the newest n fingerprints
+  --gc <keep-n>             Prune cached baseline executables, keeping the
+                            newest n fingerprints (result files are kept)
 
   --slice <dur>             Probe target duration (default: 5ms, min: 100us;
                             the default is raised on a coarse clock so a
@@ -93,7 +94,8 @@ pub struct Cli {
     pub no_resume: bool,
     /// `--rerun <substr>`: re-measure matching benches, resume the rest.
     pub rerun: Option<String>,
-    /// `--gc <keep-n>`: prune history, keep the newest n fingerprints.
+    /// `--gc <keep-n>`: prune cached baseline executables, keep the
+    /// newest n fingerprints. Result files are never deleted.
     pub gc: Option<usize>,
     /// `--slice`: probe target duration (default 5 ms, min 100 us).
     pub slice: Duration,
@@ -311,7 +313,9 @@ fn parse_worker_env(raw: &str) -> Result<crate::engine::WorkerEnv, Error> {
     }
     if key.starts_with(crate::engine::INTERNAL_ENV_PREFIX) {
         return Err(Error::Usage(format!(
-            "--worker-env keys may not use the reserved internal prefix              `{}`; these keys steer the harness (layout copy, pad, RPC              token), not the bench environment, got `{key}`",
+            "--worker-env keys may not use the reserved internal prefix              `{}`; these \
+             keys steer the harness (layout copy, pad, RPC              token), not the bench \
+             environment, got `{key}`",
             crate::engine::INTERNAL_ENV_PREFIX
         )));
     }
@@ -331,10 +335,8 @@ fn parse_pct(flag: &str, raw: &str, zero: bool) -> Result<f64, Error> {
         ))
     })?;
     if !pct.is_finite() || pct < 0.0 || !zero && pct == 0.0 || pct >= 100.0 {
-        return Err(Error::Usage(format!(
-            "{flag} must be {}0 and 100, got `{raw}`",
-            if zero { "between " } else { "greater than " }
-        )));
+        let range = if zero { "between 0 and 100" } else { "greater than 0 and less than 100" };
+        return Err(Error::Usage(format!("{flag} must be {range}, got `{raw}`")));
     }
     Ok(pct / 100.0)
 }

@@ -7,7 +7,7 @@
 //! targets fail compilation from the registration macros in
 //! [`crate::__private`].
 
-use std::sync::{OnceLock};
+use std::sync::OnceLock;
 
 use crate::{
     __private::{bench_raws, group_raws},
@@ -106,19 +106,25 @@ impl Registry {
         &GLOBAL
     }
 
-    /// Iterate all registered entries in registration order.
+    /// Iterate the statically registered entries in registration order;
+    /// see the free [`entries`] for the composition and programmatic
+    /// entries' absence.
     pub fn entries(&self) -> impl Iterator<Item = &'static RegistryEntry> {
         entries()
     }
 }
 
-/// Iterate all registered entries in registration order.
+/// Iterate the statically registered entries in registration order:
+/// the attribute macros' pre-main collection only. Programmatic
+/// `RegistryBuilder` specs never appear here — `main_with` consumes the
+/// builder into its own plan before the first call, and worker
+/// subprocesses re-execute the same builder to reproduce the plan
+/// indexes.
 ///
 /// Group paths are composed from the collected `#[bench_group]` statics by
 /// module-path matching, so nesting composes without attribute rewriting.
 /// The composition runs once on the first call and is cached for the
-/// process; programmatic registration through `RegistryBuilder` is consumed
-/// by `main_with` before the first call.
+/// process.
 pub fn entries() -> impl Iterator<Item = &'static RegistryEntry> {
     static COMPOSED: OnceLock<Vec<RegistryEntry>> = OnceLock::new();
     COMPOSED.get_or_init(compose).iter()

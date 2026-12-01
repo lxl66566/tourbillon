@@ -812,9 +812,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 index: entry.index,
                 throughput: None,
             },
-            throughput: entry
-                .throughput_thunk()
-                .map(DeferredThroughput::Thunk),
+            throughput: entry.throughput_thunk().map(DeferredThroughput::Thunk),
             start: Box::new(move || entry.runner()),
             clone_probe: None,
         })
@@ -1657,7 +1655,15 @@ fn redraw_pair(
         // through a `body_copy` instantiation the first draw never
         // measured, a shape change unrelated to layout.
         let arm_copy = (copies >= 2).then_some(copy);
-        engine::Worker::spawn(&exe, meta.index, &meta.id, &[], pad_len, arm_copy, read_timeout)
+        engine::Worker::spawn(
+            &exe,
+            meta.index,
+            &meta.id,
+            &[],
+            pad_len,
+            arm_copy,
+            read_timeout,
+        )
     };
     let cand = (0..copies)
         .map(|k| spawn(candidate, k))
@@ -2211,15 +2217,12 @@ mod tests {
         // resolves on the measured or reported bench, so a worker
         // process building the plan never evaluates another entry's
         // throughput thunk (which may force its `args` value).
-        let builder = RegistryBuilder::new()
-            .bench(bench_fn("a", || {}).throughput(Throughput::Bytes(1)));
+        let builder =
+            RegistryBuilder::new().bench(bench_fn("a", || {}).throughput(Throughput::Bytes(1)));
         let (benches, _) = plan(Some(builder));
         assert_eq!(benches[0].meta.throughput, None);
         assert_eq!(
-            benches[0]
-                .throughput
-                .clone()
-                .map(DeferredThroughput::eval),
+            benches[0].throughput.clone().map(DeferredThroughput::eval),
             Some(Throughput::Bytes(1))
         );
     }

@@ -6,7 +6,7 @@ Ground-up replacement for criterion.rs. No backwards compatibility with criterio
 
 Goals:
 
-- Lean: ~10 transitive runtime crates (criterion ≈ 90, divan = 34). No rayon, no regex, no plotters, no HTML, no gnuplot, no CSV.
+- Lean: ~13 transitive runtime crates, the macro crate's build-time proc-macro dependencies excluded (criterion ≈ 90, divan = 34). No rayon, no regex, no plotters, no HTML, no gnuplot, no CSV.
 - Fast: adaptive measurement driven by a confidence target, not by fixed budgets. No minimum sample count, no forced warm-up time. For an obvious answer, seconds; for a marginal one, stop when the CI is tight enough, with a hard cap.
 - Drift-resistant: interleaved paired A/B comparison (tango's core idea) with sequential stopping (tango's missing piece).
 - Never re-measure the same code twice: fingerprint-keyed persistent history; interrupted runs resume; any branch compares against any historical baseline without user-named baselines.
@@ -391,7 +391,7 @@ Bench function contract: `FnMut()`, no arguments unless instantiated via `args`/
 
 ## 11. Dependencies
 
-Runtime (5 direct, ~10 transitive): `xxhash-rust` (xxh3-128: fingerprint, keys), `serde_json` (no derive; JSON write+read), `unicode-width` (table), `terminal_size` (width; brings windows-sys on Windows), `lexopt` (CLI), `libc` (Unix only: getrusage, section 4.5), plus `memmap2` only if masking needs it (not planned — streaming read is fine for MB-scale). Proc-macro crate only: `syn` 2 + `quote` + `proc-macro2`. Everything else hand-rolled.
+Runtime (6 direct, ~13 transitive): `xxhash-rust` (xxh3-128: fingerprint, keys), `serde_json` (no derive; JSON write+read), `unicode-width` (table), `terminal_size` (width; brings `rustix` + `bitflags` + `linux-raw-sys` on Linux), `lexopt` (CLI), `libc` (Unix only: getrusage, section 4.5). Proc-macro crate only: `syn` 2 + `quote` + `proc-macro2`. Everything else hand-rolled.
 
 ## 12. Error handling and testing
 

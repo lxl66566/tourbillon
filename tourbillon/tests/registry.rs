@@ -155,7 +155,10 @@ fn registers_every_attribute_entry() {
 #[test]
 fn throughput_attributes_attach_to_entries() {
     assert_eq!(find("plain").throughput(), None);
-    assert_eq!(find("with_bytes").throughput(), Some(Throughput::Bytes(4096)));
+    assert_eq!(
+        find("with_bytes").throughput(),
+        Some(Throughput::Bytes(4096))
+    );
     assert_eq!(
         find("with_decimal_bytes").throughput(),
         Some(Throughput::BytesDecimal(1000))
@@ -208,7 +211,10 @@ fn throughput_reads_are_stable_across_repeats() {
     // every entry's `args` value), so this accessor is the only
     // evaluation path.
     for _ in 0..3 {
-        assert_eq!(find("per_arg_bytes/2").throughput(), Some(Throughput::Bytes(8)));
+        assert_eq!(
+            find("per_arg_bytes/2").throughput(),
+            Some(Throughput::Bytes(8))
+        );
     }
     assert_eq!(
         find("per_arg_bytes/2").meta().throughput,
@@ -252,10 +258,10 @@ fn groups_compose_from_nested_bench_group() {
     // strips the `r#` prefix while the registered module path keeps
     // it, matching what `module_path!()` prints inside the module.
     assert_eq!(find("match/leaf").group, vec!["match".to_owned()]);
-    assert_eq!(
-        find("shapes/type/inner").group,
-        vec!["shapes".to_owned(), "type".to_owned()]
-    );
+    assert_eq!(find("shapes/type/inner").group, vec![
+        "shapes".to_owned(),
+        "type".to_owned()
+    ]);
 }
 
 #[test]
@@ -273,14 +279,13 @@ fn tags_merge_group_and_bench_tags() {
 fn tags_reach_the_meta() {
     // The meta carries the merged tags of bench and enclosing groups,
     // like the registry entry does.
-    assert_eq!(
-        find("renamed").meta().tags,
-        vec!["slow".to_owned(), "nightly".to_owned()]
-    );
-    assert_eq!(
-        find("sort/nested/leaf").meta().tags,
-        vec!["core".to_owned()]
-    );
+    assert_eq!(find("renamed").meta().tags, vec![
+        "slow".to_owned(),
+        "nightly".to_owned()
+    ]);
+    assert_eq!(find("sort/nested/leaf").meta().tags, vec![
+        "core".to_owned()
+    ]);
 }
 
 #[test]

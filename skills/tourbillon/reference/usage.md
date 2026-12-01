@@ -84,7 +84,7 @@ What happens per bench:
 
 Comparisons stop early when the CI is precise or clearly outside the ±noise band, so a 30% regression shows a verdict after a handful of pairs. Verdict semantics and the settling of a change verdict by confirmation draws (the machinery behind `--layout-copies` and `--confirm-draws`) are covered in [fine-control.md](fine-control.md); how verdicts render in table and JSON is covered in [output.md](output.md). The exit code (1 on any `regressed` verdict) makes `--compare` a drop-in CI gate.
 
-`--worker-env KEY=VAL` (repeatable) sets environment variables in the candidate worker only, e.g. A/B a runtime config flag against the cached baseline that keeps the parent's environment: `--worker-env RAYON_NUM_THREADS=1`. `KEY=` with an empty value clears the variable. It has no effect in the loaded fallback, where the candidate side is the parent's own run.
+`--worker-env KEY=VAL` (repeatable) sets environment variables in the candidate worker only, e.g. A/B a runtime config flag against the cached baseline that keeps the parent's environment: `--worker-env RAYON_NUM_THREADS=1`. `KEY=` with an empty value clears the variable. Keys under the reserved `__TOURBILLON_` prefix are rejected — they steer the harness (layout copy selection, the layout pad, the RPC token), not the bench. It has no effect in the loaded fallback, where the candidate side is the parent's own run.
 
 ## Flag reference
 
@@ -131,7 +131,7 @@ git checkout - && git stash pop
 cargo bench -- --compare latest      # A/B against main's cached binary
 ```
 
-Any historical run works as a baseline: run it once on this machine in this workspace, then compare by `latest` or fingerprint prefix. The cached baseline executable makes the comparison drift-free as long as it survives `--gc` (newest 8 runs by default).
+Any historical run works as a baseline: run it once on this machine in this workspace, then compare by `latest` or fingerprint prefix. The cached baseline executable makes the comparison drift-free as long as it survives `--gc` (newest 8 fingerprints by default; results files are never pruned).
 
 ### Re-measuring after changing a knob
 

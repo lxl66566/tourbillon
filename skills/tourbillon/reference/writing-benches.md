@@ -65,7 +65,7 @@ One entry per listed type, ids suffixed with the rendered type (`accumulate/u32`
 
 `name = "..."` overrides the id segment. `#[tourbillon::bench_group(name = "sort", tags = [...])]` on a module prefixes all benches inside; nested groups accumulate (`sort/stable/quick`). The default group name is the module name; benches record their `module_path!()`, so a group applies to everything lexically inside the module. Full ids look like `group/subgroup/name/value`.
 
-`tags = ["slow"]` is stored in the registry and reserved for filtering; it has no CLI effect in v1.
+`tags = ["slow"]` is stored (on the registry entry and the bench meta, for attribute and programmatic entries alike) and reserved for filtering; it has no CLI effect in v1.
 
 Macro limitations to know: async fns, extern-ABI fns, and methods are rejected at compile time; generated code references `::tourbillon` by absolute path, so renaming the dependency is not supported.
 

@@ -217,10 +217,7 @@ const READ_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
 /// all fit inside it.
 #[must_use]
 pub fn worker_read_timeout(cfg: &MeasureConfig) -> Duration {
-    let scaled_ns = cfg
-        .slice_ns
-        .saturating_mul(8)
-        .max(cfg.max_time_ns / 4);
+    let scaled_ns = cfg.slice_ns.saturating_mul(8).max(cfg.max_time_ns / 4);
     READ_TIMEOUT_FLOOR.max(Duration::from_nanos(scaled_ns))
 }
 
@@ -383,10 +380,7 @@ impl Worker {
             let line = match self.replies.recv_timeout(self.read_timeout) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(self.fail(format!(
-                        "no reply within {:?}",
-                        self.read_timeout
-                    )));
+                    return Err(self.fail(format!("no reply within {:?}", self.read_timeout)));
                 },
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(
@@ -1438,14 +1432,17 @@ fn pair_loop(
         base_kept.push(b_ns[i] as f64 / div_base);
     }
     let cand_mean = cand_kept.mean();
-    let cand_ci =
-        match stats::t_interval(cand_mean, cand_kept.variance(), cand_kept.count(), cfg.confidence)
-        {
-            Ok(ci) => ci,
-            // Fewer than two kept pairs: the interval is undefined, the
-            // point pair stands.
-            Err(_) => (cand_mean, cand_mean),
-        };
+    let cand_ci = match stats::t_interval(
+        cand_mean,
+        cand_kept.variance(),
+        cand_kept.count(),
+        cfg.confidence,
+    ) {
+        Ok(ci) => ci,
+        // Fewer than two kept pairs: the interval is undefined, the
+        // point pair stands.
+        Err(_) => (cand_mean, cand_mean),
+    };
     let copy_evidence = copy_diff
         .iter()
         .zip(&copy_base)
@@ -2689,35 +2686,21 @@ mod tests {
             slice_ns: 100_000_000,
             ..cfg(240_000_000)
         };
-        let skipped = confirm_verdict(
-            Verdict::Regressed,
-            1.0,
-            0,
-            1,
-            1,
-            &big_slice,
-            || panic!("no confirmation draw"),
-        );
+        let skipped = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &big_slice, || {
+            panic!("no confirmation draw")
+        });
         assert_eq!(skipped, Some(Confirmation::Skipped));
         let small = MeasureConfig {
             slice_ns: 1_000,
             ..cfg(240_000_000)
         };
-        let attempted = confirm_verdict(
-            Verdict::Regressed,
-            1.0,
-            0,
-            1,
-            1,
-            &small,
-            || {
-                Ok(ConfirmDraw {
-                    verdict: Verdict::Regressed,
-                    pct: 1.0,
-                    ci: (0.0, 2.0),
-                })
-            },
-        );
+        let attempted = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &small, || {
+            Ok(ConfirmDraw {
+                verdict: Verdict::Regressed,
+                pct: 1.0,
+                ci: (0.0, 2.0),
+            })
+        });
         assert!(
             matches!(attempted, Some(Confirmation::Confirmed { .. })),
             "{attempted:?}"
