@@ -18,8 +18,11 @@ pub struct RawBench {
     pub name: &'static str,
     /// Tags declared on the bench.
     pub tags: &'static [&'static str],
-    /// Optional per-iteration work volume for throughput reporting.
-    pub throughput: Option<crate::types::Throughput>,
+    /// Per-iteration work volume thunk for throughput reporting, evaluated
+    /// once at registry composition. `args`/`types` benches bind or
+    /// monomorphize their declared expression per entry, so one thunk
+    /// exists per entry.
+    pub throughput: Option<fn() -> crate::types::Throughput>,
     /// Erased entry point; see `RegistryEntry::f` for the calling convention.
     pub f: fn(&mut dyn FnMut()),
 }
@@ -32,6 +35,9 @@ pub struct RawGroup {
     pub name: &'static str,
     /// Tags declared on the group; merged into every contained entry.
     pub tags: &'static [&'static str],
+    /// Per-iteration work volume thunk applied to every contained bench
+    /// that does not declare its own throughput.
+    pub throughput: Option<fn() -> crate::types::Throughput>,
 }
 
 /// One collected `RawBench` with its registration index.
@@ -214,12 +220,19 @@ macro_rules! __tourbillon_register_bench {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __tourbillon_register_group {
-    (module_path: $module_path:expr,name: $name:expr,tags: $tags:expr $(,)?) => {
+    (
+        module_path:
+        $module_path:expr,name:
+        $name:expr,tags:
+        $tags:expr,throughput:
+        $throughput:expr $(,)?
+    ) => {
         const _: () = {
             static RAW: $crate::__private::RawGroup = $crate::__private::RawGroup {
                 module_path: $module_path,
                 name: $name,
                 tags: $tags,
+                throughput: $throughput,
             };
 
             unsafe extern "C" fn __tourbillon_init() {

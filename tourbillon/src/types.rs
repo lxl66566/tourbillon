@@ -243,13 +243,24 @@ pub struct MeasureConfig {
 }
 
 /// Per-iteration work volume used to derive throughput from the measured
-/// time/iter.
+/// time/iter. The unit taxonomy follows criterion: binary (IEC 1024) bytes
+/// under `Bytes`, SI 1000 bytes under `BytesDecimal`, SI 1000 bits under
+/// `Bits`, and SI 1000 elements under `Elements`. `Bytes` follows the IEC
+/// convention of memory sizes (a `bytes = 1024` bench reading `1 KiB/s`),
+/// so network-style decimal rates belong in `BytesDecimal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Throughput {
-    /// Bytes processed per iteration (SI 1000-based: B/s, KB/s, MB/s, GB/s, TB/s).
+    /// Bytes processed per iteration, IEC 1024-based
+    /// (B/s, KiB/s, MiB/s, GiB/s, TiB/s, PiB/s).
     Bytes(u64),
-    /// Elements processed per iteration (SI 1000-based: elem/s, Kelem/s, Melem/s, Gelem/s,
-    /// Telem/s).
+    /// Bytes processed per iteration, SI 1000-based
+    /// (B/s, KB/s, MB/s, GB/s, TB/s, PB/s).
+    BytesDecimal(u64),
+    /// Bits processed per iteration, SI 1000-based
+    /// (b/s, Kb/s, Mb/s, Gb/s, Tb/s, Pb/s).
+    Bits(u64),
+    /// Elements processed per iteration, SI 1000-based
+    /// (elem/s, Kelem/s, Melem/s, Gelem/s, Telem/s, Pelem/s).
     Elements(u64),
 }
 
@@ -258,7 +269,7 @@ impl Throughput {
     #[must_use]
     pub const fn count(self) -> u64 {
         match self {
-            Self::Bytes(n) | Self::Elements(n) => n,
+            Self::Bytes(n) | Self::BytesDecimal(n) | Self::Bits(n) | Self::Elements(n) => n,
         }
     }
 
@@ -274,6 +285,22 @@ impl Throughput {
         }
         let rate = count as f64 * 1e9 / mean_ns;
         rate.is_finite().then_some(rate)
+    }
+
+    /// Rate CI `(lo, hi)` mapped monotonically from the time CI on the
+    /// mean: `count * 1e9 / ci.hi .. count * 1e9 / ci.lo`. Returns `None`
+    /// when the count is zero or either time bound is non-positive or
+    /// non-finite, so degenerate estimates fall back to the point rate.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn per_sec_ci(self, ci: (f64, f64)) -> Option<(f64, f64)> {
+        let count = self.count();
+        if count == 0 || !ci.0.is_finite() || !ci.1.is_finite() || ci.0 <= 0.0 || ci.1 <= 0.0 {
+            return None;
+        }
+        let lo = count as f64 * 1e9 / ci.1;
+        let hi = count as f64 * 1e9 / ci.0;
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 }
 

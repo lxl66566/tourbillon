@@ -132,27 +132,50 @@ fn pad_decimals(a: String, b: String) -> (String, String) {
     (a, b)
 }
 
-/// SI unit suffixes for [`format_throughput`], smallest first (1000-based).
-const BYTE_UNITS: [&str; 6] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s"];
-const ELEM_UNITS: [&str; 6] = [
-    "elem/s", "Kelem/s", "Melem/s", "Gelem/s", "Telem/s", "Pelem/s",
-];
+/// Unit ladder for one throughput kind: scale step and suffixes, smallest
+/// first. Bytes follow the IEC convention of memory sizes, decimal bytes
+/// and bits follow SI, elements follow SI.
+struct RateUnits {
+    step: f64,
+    suffixes: [&'static str; 6],
+}
 
-/// Format a throughput rate derived from `throughput` and `mean_ns` with
-/// SI 1000-based scaling and 4 significant digits (trailing fractional zeros
-/// stripped). Non-positive or non-finite inputs yield `"—"`.
-pub(super) fn format_throughput(throughput: Throughput, mean_ns: f64) -> String {
-    let Some(rate) = throughput.per_sec(mean_ns) else {
-        return "—".to_owned();
-    };
-    let units = match throughput {
-        Throughput::Bytes(_) => &BYTE_UNITS,
-        Throughput::Elements(_) => &ELEM_UNITS,
-    };
+const IEC_BYTES: RateUnits = RateUnits {
+    step: 1024.0,
+    suffixes: ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"],
+};
+const SI_BYTES: RateUnits = RateUnits {
+    step: 1000.0,
+    suffixes: ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s"],
+};
+const SI_BITS: RateUnits = RateUnits {
+    step: 1000.0,
+    suffixes: ["b/s", "Kb/s", "Mb/s", "Gb/s", "Tb/s", "Pb/s"],
+};
+const ELEMENTS: RateUnits = RateUnits {
+    step: 1000.0,
+    suffixes: [
+        "elem/s", "Kelem/s", "Melem/s", "Gelem/s", "Telem/s", "Pelem/s",
+    ],
+};
+
+fn units_of(throughput: Throughput) -> &'static RateUnits {
+    match throughput {
+        Throughput::Bytes(_) => &IEC_BYTES,
+        Throughput::BytesDecimal(_) => &SI_BYTES,
+        Throughput::Bits(_) => &SI_BITS,
+        Throughput::Elements(_) => &ELEMENTS,
+    }
+}
+
+/// Scale one rate onto its ladder: `(number, suffix)` with 4 significant
+/// digits, trailing fractional zeros stripped. Rounding across a ladder
+/// step promotes the suffix instead of printing `1000 KB/s`.
+fn scaled(rate: f64, units: &RateUnits) -> (String, &'static str) {
     let mut idx = 0;
     let mut val = rate;
-    while val >= 1000.0 && idx + 1 < units.len() {
-        val /= 1000.0;
+    while val >= units.step && idx + 1 < units.suffixes.len() {
+        val /= units.step;
         idx += 1;
     }
     loop {
@@ -161,12 +184,12 @@ pub(super) fn format_throughput(throughput: Throughput, mean_ns: f64) -> String 
         } else if val < 100.0 {
             2
         } else {
-            i32::from(val < 1000.0)
+            i32::from(val < units.step)
         };
         let pow = 10_f64.powi(frac);
         let rounded = (val * pow).round() / pow;
-        if idx + 1 < units.len() && rounded >= 1000.0 {
-            val = rounded / 1000.0;
+        if idx + 1 < units.suffixes.len() && rounded >= units.step {
+            val = rounded / units.step;
             idx += 1;
             continue;
         }
@@ -179,7 +202,43 @@ pub(super) fn format_throughput(throughput: Throughput, mean_ns: f64) -> String 
                 num.pop();
             }
         }
-        return format!("{num} {}", units[idx]);
+        return (num, units.suffixes[idx]);
+    }
+}
+
+/// Relative rate-CI half-width at or above which the table shows the
+/// bracket: below it the point rate carries the information and the
+/// column stays as compact as before the CI existed.
+const RATE_CI_REL_HALF: f64 = 0.005;
+
+/// Format a throughput rate derived from `throughput` and `mean_ns`. The
+/// time CI `ci` on the mean maps monotonically to a rate bracket
+/// (`count * 1e9 / ci.hi .. count * 1e9 / ci.lo`), shown only when its
+/// relative half-width reaches [`RATE_CI_REL_HALF`]; a tighter or
+/// degenerate CI prints the point rate alone. Non-positive or non-finite
+/// inputs yield `"—"`.
+pub(super) fn format_throughput(throughput: Throughput, mean_ns: f64, ci: (f64, f64)) -> String {
+    let Some(rate) = throughput.per_sec(mean_ns) else {
+        return "—".to_owned();
+    };
+    let units = units_of(throughput);
+    let (num, unit) = scaled(rate, units);
+    let bracket = throughput.per_sec_ci(ci).and_then(|(lo, hi)| {
+        if hi <= 0.0 || (hi - lo) / 2.0 < RATE_CI_REL_HALF * rate {
+            return None;
+        }
+        let (lo_n, lo_u) = scaled(lo, units);
+        let (hi_n, hi_u) = scaled(hi, units);
+        Some(if lo_u == hi_u {
+            let (lo_n, hi_n) = pad_decimals(lo_n, hi_n);
+            format!("[{lo_n}..{hi_n}]")
+        } else {
+            format!("[{lo_n} {lo_u} .. {hi_n} {hi_u}]")
+        })
+    });
+    match bracket {
+        Some(bracket) => format!("{num} {unit} {bracket}"),
+        None => format!("{num} {unit}"),
     }
 }
 
@@ -246,30 +305,85 @@ mod tests {
     }
 
     #[test]
-    fn throughput_scales_bytes_and_elements() {
-        assert_eq!(format_throughput(Throughput::Bytes(100), 1e9), "100 B/s");
+    fn throughput_scales_iec_bytes_decimal_bytes_bits_and_elements() {
+        // No CI: a degenerate time interval prints the point rate only.
+        let none = (0.0, 0.0);
         assert_eq!(
-            format_throughput(Throughput::Bytes(65_536), 100_000.0),
-            "655.4 MB/s"
+            format_throughput(Throughput::Bytes(100), 1e9, none),
+            "100 B/s"
+        );
+        // 65536 B per 100 µs = 655.36 MB/s = 625 MiB/s under IEC 1024.
+        assert_eq!(
+            format_throughput(Throughput::Bytes(65_536), 100_000.0, none),
+            "625 MiB/s"
         );
         assert_eq!(
-            format_throughput(Throughput::Bytes(1_000_000), 1_000_000.0),
+            format_throughput(Throughput::BytesDecimal(1_000_000), 1_000_000.0, none),
             "1 GB/s"
         );
         assert_eq!(
-            format_throughput(Throughput::Elements(1_000), 1_000.0),
+            format_throughput(Throughput::Bits(1_000_000), 1_000_000.0, none),
+            "1 Gb/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Bits(125_000_000), 1e9, none),
+            "125 Mb/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Elements(1_000), 1_000.0, none),
             "1 Gelem/s"
         );
         assert_eq!(
-            format_throughput(Throughput::Elements(500), 1_000_000.0),
+            format_throughput(Throughput::Elements(500), 1_000_000.0, none),
             "500 Kelem/s"
         );
-        // Rounding across a unit boundary promotes the unit instead of printing `1000 KB/s`.
-        assert_eq!(format_throughput(Throughput::Bytes(999_999), 1e9), "1 MB/s");
+        // Rounding across a ladder step promotes the unit instead of
+        // printing `1000 KB/s`.
+        assert_eq!(
+            format_throughput(Throughput::BytesDecimal(999_999), 1e9, none),
+            "1 MB/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Bytes(1_048_575), 1e9, none),
+            "1 MiB/s"
+        );
         // Degenerate inputs yield a dash.
-        assert_eq!(format_throughput(Throughput::Bytes(0), 100.0), "—");
-        assert_eq!(format_throughput(Throughput::Bytes(100), 0.0), "—");
-        assert_eq!(format_throughput(Throughput::Bytes(100), f64::NAN), "—");
+        assert_eq!(format_throughput(Throughput::Bytes(0), 100.0, none), "—");
+        assert_eq!(format_throughput(Throughput::Bytes(100), 0.0, none), "—");
+        assert_eq!(
+            format_throughput(Throughput::Bytes(100), f64::NAN, none),
+            "—"
+        );
+    }
+
+    #[test]
+    fn throughput_rate_ci_maps_monotonically_from_the_time_ci() {
+        // 65536 B per 100 µs: rate 625 MiB/s, CI [618.8..631.3] MiB/s from
+        // count*1e9/ci.hi .. count*1e9/ci.lo (the bounds invert).
+        assert_eq!(
+            format_throughput(Throughput::Bytes(65_536), 100_000.0, (99_000.0, 101_000.0)),
+            "625 MiB/s [618.8..631.3]"
+        );
+        // A meaningful interval on differing sides keeps both units.
+        assert_eq!(
+            format_throughput(Throughput::Bytes(1024), 1e9, (0.99e9, 1.01e9)),
+            "1 KiB/s [1013.9 B/s .. 1.01 KiB/s]"
+        );
+        // A tight interval (0.1% relative half-width) prints the point
+        // rate alone, keeping the column compact.
+        assert_eq!(
+            format_throughput(Throughput::Bytes(1_000), 1e9, (0.999e9, 1.001e9)),
+            "1000 B/s"
+        );
+        // A zero-width or non-positive interval falls back to the point.
+        assert_eq!(
+            format_throughput(Throughput::Bytes(1_000), 1e9, (1e9, 1e9)),
+            "1000 B/s"
+        );
+        assert_eq!(
+            format_throughput(Throughput::Bytes(1_000), 1e9, (0.0, 2e9)),
+            "1000 B/s"
+        );
     }
 
     #[test]

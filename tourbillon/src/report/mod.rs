@@ -229,15 +229,22 @@ fn time_cells(outcome: &BenchOutcome) -> (Cell, Cell) {
     )
 }
 
-/// Throughput cell: formatted rate right-aligned, or dimmed `—` when absent
-/// or when the measurement is degenerate (`Note::TooFast` / non-positive).
-fn throughput_cell(throughput: Option<Throughput>, mean_ns: f64, degenerate: bool) -> Cell {
+/// Throughput cell: formatted rate with its CI bracket (shown only when
+/// the bracket is wide enough to matter, `format::format_throughput`)
+/// right-aligned, or dimmed `—` when absent or when the measurement is
+/// degenerate (`Note::TooFast` / non-positive).
+fn throughput_cell(
+    throughput: Option<Throughput>,
+    mean_ns: f64,
+    ci: (f64, f64),
+    degenerate: bool,
+) -> Cell {
     if degenerate {
         return Cell::styled("—", Align::Right, Style::Dim);
     }
     match throughput {
         Some(tp) => {
-            let text = format::format_throughput(tp, mean_ns);
+            let text = format::format_throughput(tp, mean_ns, ci);
             if text == "—" {
                 Cell::styled(text, Align::Right, Style::Dim)
             } else {
@@ -334,6 +341,7 @@ fn solo_table(results: &[(BenchMeta, BenchOutcome)]) -> Table {
                 cells.push(throughput_cell(
                     meta.throughput,
                     outcome.estimate.mean,
+                    outcome.estimate.ci,
                     outcome.note == Note::TooFast,
                 ));
             }
@@ -534,6 +542,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         row_cells.push(throughput_cell(
                             meta.throughput,
                             outcome.estimate.mean,
+                            outcome.estimate.ci,
                             outcome.note == Note::TooFast,
                         ));
                     }
@@ -563,6 +572,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         row_cells.push(throughput_cell(
                             meta.throughput,
                             outcome.estimate.mean,
+                            outcome.estimate.ci,
                             outcome.note == Note::TooFast,
                         ));
                     }
@@ -723,7 +733,12 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
                 ),
             ];
             if has_throughput {
-                row_cells.push(throughput_cell(meta.throughput, outcome.cand_mean, false));
+                row_cells.push(throughput_cell(
+                    meta.throughput,
+                    outcome.cand_mean,
+                    outcome.cand_ci,
+                    false,
+                ));
             }
             row_cells.extend([
                 delta_cell,
@@ -1319,6 +1334,9 @@ sort
 
     #[test]
     fn solo_renders_throughput_column_when_present() {
+        // Column coverage (finding 6): a row with a wide-enough rate CI
+        // shows the bracket, a tight CI prints the point rate, an entry
+        // without throughput and a `too_fast` entry show the dimmed dash.
         let rows = [
             (
                 meta_tp("hash/sha256", &["hash"], Throughput::Bytes(65_536)),
@@ -1326,7 +1344,11 @@ sort
             ),
             (
                 meta_tp("hash/elems", &["hash"], Throughput::Elements(1_000)),
-                outcome(1_000.0, 990.0, 1_010.0, 20, Note::None),
+                outcome(10_000.0, 9_990.0, 10_010.0, 20, Note::None),
+            ),
+            (
+                meta_tp("hash/tiny", &["hash"], Throughput::Bytes(100)),
+                outcome(0.0, 0.0, 0.0, 4, Note::TooFast),
             ),
             (
                 meta("plain", &[]),
@@ -1335,22 +1357,56 @@ sort
         ];
         let out = solo_table(&rows).render(120, false);
         let expected = "\
-benchmark │ time/iter  95% CI     │  throughput │ samples
-──────────┼───────────────────────┼─────────────┼────────
-plain     │    890 ns  [885..896] │           — │      60
-hash
-├─ elems  │      1 µs  [990..1.01]│   1 Gelem/s │      20
-└─ sha256 │    100 µs  [99..101]  │ 655.4 MB/s  │      20";
-        // Verify header, values, and dash for entries without throughput.
-        assert!(out.contains("throughput"), "{out}");
-        assert!(out.contains("655.4 MB/s"), "{out}");
-        assert!(out.contains("1 Gelem/s"), "{out}");
-        let plain_line = out
+benchmark │ time/iter  95% CI        │               throughput │ samples │ note\n──────────┼──────────────────────────┼──────────────────────────┼─────────┼─────────\nplain     │    890 ns  [885..896]    │                        — │      60 │\nhash\n├─ elems  │     10 µs  [9.99..10.01] │              100 Melem/s │      20 │\n├─ sha256 │    100 µs  [99..101]     │ 625 MiB/s [618.8..631.3] │      20 │\n└─ tiny   │      0 ns  [0..0]        │                        — │       4 │ too fast";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn compare_table_renders_throughput_column_when_present() {
+        let rows = [
+            CompareRow::Compared {
+                meta: meta_tp("sort/quick", &["sort"], Throughput::Bytes(65_536)),
+                outcome: outcome(100_000.0, 99_000.0, 101_000.0, 60, Note::None),
+                comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+            CompareRow::Added {
+                meta: meta("sort/insertion", &["sort"]),
+                outcome: outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::None),
+            },
+            CompareRow::Removed("sort/gone".to_owned()),
+        ];
+        let (table, cross) = compare_table(&rows, "ab12");
+        assert!(!cross, "no cross-session rows");
+        let out = table.render(140, false);
+        assert!(
+            out.contains("625 MiB/s [618.8..631.3]"),
+            "rate with bracket rendered: {out}"
+        );
+        // Entries without throughput and one-sided rows show the dash.
+        let insertion = out
             .lines()
-            .find(|line| line.starts_with("plain"))
-            .expect("plain row");
-        assert!(plain_line.contains('—'), "{plain_line}");
-        let _ = expected;
+            .find(|line| line.contains("insertion"))
+            .expect("added row");
+        assert!(insertion.contains('—'), "{insertion}");
+        let gone = out
+            .lines()
+            .find(|line| line.contains("sort/gone"))
+            .expect("removed row");
+        assert!(gone.contains('—'), "{gone}");
+    }
+
+    #[test]
+    fn ab_table_renders_throughput_column_when_present() {
+        let (meta, mut outcome) = ab_table_rows(1.23, Verdict::Regressed);
+        let meta = meta_tp(&meta.id, &["sort"], Throughput::Bytes(65_536));
+        outcome.cand_mean = 100_000.0;
+        outcome.cand_ci = (99_000.0, 101_000.0);
+        let rows = [(meta, outcome)];
+        let out = ab_table(&rows).render(140, false);
+        assert!(
+            out.contains("625 MiB/s [618.8..631.3]"),
+            "candidate-arm rate with bracket rendered: {out}"
+        );
     }
 
     #[test]

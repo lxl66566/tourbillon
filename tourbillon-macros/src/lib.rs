@@ -11,7 +11,7 @@
 //! attributes.
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{ToTokens, format_ident, quote};
 use syn::{
     Expr, ExprLit, FnArg, ItemFn, ItemMod, Lit, LitStr, Meta, Type, parse::Parser, parse_quote,
@@ -23,8 +23,11 @@ use syn::{
 /// Options:
 /// - `name = "x"`: bench name (default: the fn name)
 /// - `tags = ["a", "b"]`: stored, reserved for filtering (no v1 CLI effect)
-/// - `bytes = <const u64 expr>`: bytes processed per iteration for throughput reporting
-/// - `elements = <const u64 expr>`: elements processed per iteration for throughput reporting
+/// - `bytes = <u64 expr>`: IEC bytes processed per iteration (B/s, KiB/s, MiB/s, ...) for
+///   throughput reporting
+/// - `bytes_decimal = <u64 expr>`: SI bytes processed per iteration (B/s, KB/s, MB/s, ...)
+/// - `bits = <u64 expr>`: SI bits processed per iteration (b/s, Kb/s, Mb/s, ...)
+/// - `elements = <u64 expr>`: SI elements processed per iteration (elem/s, Kelem/s, ...)
 /// - `args = [expr, ...]`: one entry per value; each call receives the value as its sole argument,
 ///   entry ids get a `/expr` suffix. Values are built once (lazily, on first use) and cloned per
 ///   execution, so the value type must be `Clone + 'static`
@@ -32,15 +35,24 @@ use syn::{
 ///   fn takes no runtime parameters, so values it needs are created inside its body (e.g.
 ///   `T::default()`)
 ///
-/// `args` and `types` are mutually exclusive; `bytes` and `elements` are mutually exclusive.
+/// A throughput expression may reference the parameter of an `args` bench (`bytes = 4 * n`) or
+/// the type parameter of a `types` bench (`bytes = size_of::<T>() as u64`): it is evaluated per
+/// entry, at registry composition, against the same lazily built value / concrete type the entry
+/// runs with.
+///
+/// `args` and `types` are mutually exclusive; the four throughput options are mutually
+/// exclusive.
 #[proc_macro_attribute]
 pub fn bench(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_bench(attr.into(), item.into())
         .map_or_else(|err| err.to_compile_error().into(), Into::into)
 }
 
-/// Attach a group name (and tags) to all benchmarks inside a module
-/// (DESIGN section 10). Nested `bench_group` modules compose.
+/// Attach a group name (and tags, and throughput) to all benchmarks
+/// inside a module (DESIGN section 10). Nested `bench_group` modules
+/// compose. A group-level throughput option applies to every bench in
+/// the group that does not declare its own; the innermost group wins
+/// among nested groups.
 #[proc_macro_attribute]
 pub fn bench_group(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_bench_group(attr.into(), item.into())
@@ -55,10 +67,60 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
         .map_or_else(|err| err.to_compile_error().into(), Into::into)
 }
 
-/// Parsed `#[bench]` throughput option.
+/// Parsed `#[bench]` / `#[bench_group]` throughput option.
 enum ThroughputOption {
     Bytes(Expr),
+    BytesDecimal(Expr),
+    Bits(Expr),
     Elements(Expr),
+}
+
+impl ThroughputOption {
+    fn expr(&self) -> &Expr {
+        match self {
+            Self::Bytes(expr)
+            | Self::BytesDecimal(expr)
+            | Self::Bits(expr)
+            | Self::Elements(expr) => expr,
+        }
+    }
+
+    /// `Throughput` variant constructing this unit, as an ident.
+    fn variant(&self) -> proc_macro2::Ident {
+        let name = match self {
+            Self::Bytes(_) => "Bytes",
+            Self::BytesDecimal(_) => "BytesDecimal",
+            Self::Bits(_) => "Bits",
+            Self::Elements(_) => "Elements",
+        };
+        proc_macro2::Ident::new(name, Span::call_site())
+    }
+}
+
+/// All throughput option keys, for shared parsing, exclusivity errors,
+/// and unknown-option messages.
+const THROUGHPUT_KEYS: [&str; 4] = ["bytes", "bytes_decimal", "bits", "elements"];
+
+/// Parse one throughput option from a `key = value` meta.
+fn parse_throughput(meta: &Meta, nv: &syn::MetaNameValue) -> syn::Result<ThroughputOption> {
+    let key = nv
+        .path
+        .get_ident()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    match key.as_str() {
+        "bytes" => Ok(ThroughputOption::Bytes(nv.value.clone())),
+        "bytes_decimal" => Ok(ThroughputOption::BytesDecimal(nv.value.clone())),
+        "bits" => Ok(ThroughputOption::Bits(nv.value.clone())),
+        "elements" => Ok(ThroughputOption::Elements(nv.value.clone())),
+        _ => Err(syn::Error::new_spanned(
+            meta,
+            format!(
+                "unknown throughput option; expected one of `{}`",
+                THROUGHPUT_KEYS.join("`, `")
+            ),
+        )),
+    }
 }
 
 /// Parsed `#[bench]` options.
@@ -74,6 +136,7 @@ struct BenchOptions {
 struct GroupOptions {
     name: Option<LitStr>,
     tags: Vec<LitStr>,
+    throughput: Option<ThroughputOption>,
 }
 
 impl BenchOptions {
@@ -142,31 +205,21 @@ impl BenchOptions {
                     }
                     options.types = Some(types);
                 },
-                "bytes" => {
+                "bytes" | "bytes_decimal" | "bits" | "elements" => {
                     if options.throughput.is_some() {
                         return Err(syn::Error::new_spanned(
                             meta,
-                            "`bytes` and `elements` are mutually exclusive and may only be \
-                             specified once",
+                            "throughput options are mutually exclusive and may only be specified \
+                             once",
                         ));
                     }
-                    options.throughput = Some(ThroughputOption::Bytes(nv.value.clone()));
-                },
-                "elements" => {
-                    if options.throughput.is_some() {
-                        return Err(syn::Error::new_spanned(
-                            meta,
-                            "`bytes` and `elements` are mutually exclusive and may only be \
-                             specified once",
-                        ));
-                    }
-                    options.throughput = Some(ThroughputOption::Elements(nv.value.clone()));
+                    options.throughput = Some(parse_throughput(&meta, nv)?);
                 },
                 _ => {
                     return Err(syn::Error::new_spanned(
                         meta,
-                        "unknown bench option; expected `name`, `tags`, `args`, `types`, `bytes`, \
-                         or `elements`",
+                        "unknown bench option; expected `name`, `tags`, `args`, `types`, or a \
+                         throughput option",
                     ));
                 },
             }
@@ -187,6 +240,7 @@ impl GroupOptions {
         let mut options = Self {
             name: None,
             tags: Vec::new(),
+            throughput: None,
         };
         for meta in metas {
             let Meta::NameValue(nv) = &meta else {
@@ -201,10 +255,18 @@ impl GroupOptions {
                 for elem in array_elems(&nv.value, "tags")? {
                     options.tags.push(expect_str_lit(elem, "tags")?);
                 }
+            } else if THROUGHPUT_KEYS.iter().any(|key| nv.path.is_ident(*key)) {
+                if options.throughput.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        meta,
+                        "throughput options are mutually exclusive and may only be specified once",
+                    ));
+                }
+                options.throughput = Some(parse_throughput(&meta, nv)?);
             } else {
                 return Err(syn::Error::new_spanned(
                     meta,
-                    "unknown bench_group option; expected `name` or `tags`",
+                    "unknown bench_group option; expected `name`, `tags`, or a throughput option",
                 ));
             }
         }
@@ -255,11 +317,56 @@ fn tags_expr(tags: &[LitStr]) -> TokenStream2 {
     if tags.is_empty() { quote!(&[]) } else { quote!(&[#(#tags),*]) }
 }
 
-/// One registry entry to generate: its id, entry fn name, and entry fn body.
+/// One registry entry to generate: its id, entry fn name, entry fn code,
+/// and its throughput thunk fn item.
 struct BenchEntry {
     id: String,
     name: proc_macro2::Ident,
     code: TokenStream2,
+    /// Throughput thunk: `fn() -> ::tourbillon::Throughput`, evaluated
+    /// once per entry at registry composition. `None` when the bench
+    /// declares no throughput.
+    tp_thunk: Option<TokenStream2>,
+}
+
+/// Whether `tokens` mention `ident` as a bare identifier, descending
+/// into delimiter groups.
+fn mentions_ident(tokens: &TokenStream2, ident: &str) -> bool {
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(found) if found == ident => return true,
+            TokenTree::Group(group) if mentions_ident(&group.stream(), ident) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// `tokens` with every bare `ident` replaced by `replacement`, descending
+/// into delimiter groups.
+fn substitute_ident(tokens: TokenStream2, ident: &str, replacement: &TokenStream2) -> TokenStream2 {
+    tokens
+        .into_iter()
+        .map(|tt| match tt {
+            TokenTree::Ident(found) if found == ident => replacement.clone(),
+            TokenTree::Group(group) => TokenTree::Group(proc_macro2::Group::new(
+                group.delimiter(),
+                substitute_ident(group.stream(), ident, replacement),
+            ))
+            .into(),
+            other => TokenStream2::from(other),
+        })
+        .collect()
+}
+
+/// Thunk fn item evaluating one entry's throughput once, at registry
+/// composition.
+fn throughput_thunk(name: &proc_macro2::Ident, body: &TokenStream2) -> TokenStream2 {
+    quote! {
+        fn #name() -> ::tourbillon::Throughput {
+            #body
+        }
+    }
 }
 
 fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
@@ -307,6 +414,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         .as_ref()
         .map_or_else(|| ident_name(&sig.ident), LitStr::value);
     let fn_ident = &sig.ident;
+    let tp_option = options.throughput.as_ref();
 
     let entries: Vec<BenchEntry> = if let Some(exprs) = &options.args {
         if sig.inputs.len() != 1 {
@@ -332,25 +440,68 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         } else {
             (*pat_type.ty).clone()
         };
+        // Named parameter a throughput expression may reference;
+        // destructuring patterns have no single name to bind.
+        let param_ident = match &*pat_type.pat {
+            syn::Pat::Ident(pat_ident) => Some(pat_ident.ident.clone()),
+            _ => None,
+        };
         exprs
             .iter()
             .enumerate()
             .map(|(i, expr)| {
                 let name = format_ident!("__tourbillon_entry_{i}");
+                // The arg value static is hoisted next to the entry so the
+                // throughput thunk reads the same lazily built value.
+                let arg_static = format_ident!("__tourbillon_arg_{i}");
                 let id = format!("{}/{}", base_name, expr.to_token_stream());
                 let code = quote! {
+                    static #arg_static: ::std::sync::LazyLock<#ty> =
+                        ::std::sync::LazyLock::new(|| #expr);
                     fn #name(run: &mut dyn FnMut()) {
-                        static ARG: ::std::sync::LazyLock<#ty> =
-                            ::std::sync::LazyLock::new(|| #expr);
                         run();
-                        let value = ::std::hint::black_box(::core::clone::Clone::clone(&*ARG));
+                        let value =
+                            ::std::hint::black_box(::core::clone::Clone::clone(&*#arg_static));
                         ::std::hint::black_box(#fn_ident(value));
                     }
                 };
-                BenchEntry { id, name, code }
+                let tp_thunk = tp_option.map(|option| {
+                    let tp_name = format_ident!("__tourbillon_tp_{i}");
+                    let variant = option.variant();
+                    let tp_expr = option.expr();
+                    // Bind the parameter to a clone of the lazily built
+                    // arg value, so the expression sees what the entry
+                    // runs with; evaluated once, at registry composition.
+                    let body = match &param_ident {
+                        Some(param)
+                            if mentions_ident(&tp_expr.to_token_stream(), &param.to_string()) =>
+                        {
+                            quote! {
+                                let #param =
+                                    ::core::clone::Clone::clone(&*#arg_static);
+                                ::tourbillon::Throughput::#variant(#tp_expr)
+                            }
+                        },
+                        _ => quote! { ::tourbillon::Throughput::#variant(#tp_expr) },
+                    };
+                    throughput_thunk(&tp_name, &body)
+                });
+                BenchEntry {
+                    id,
+                    name,
+                    code,
+                    tp_thunk,
+                }
             })
             .collect()
     } else if let Some(types) = &options.types {
+        let Some(syn::GenericParam::Type(tp)) = sig.generics.params.first() else {
+            return Err(syn::Error::new_spanned(
+                &sig.generics,
+                "`types = [...]` requires the bench fn to be generic over a type parameter",
+            ));
+        };
+        let type_param = tp.ident.to_string();
         types
             .iter()
             .enumerate()
@@ -363,7 +514,24 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                         ::std::hint::black_box(#fn_ident::<#ty>());
                     }
                 };
-                BenchEntry { id, name, code }
+                let tp_thunk = tp_option.map(|option| {
+                    let tp_name = format_ident!("__tourbillon_tp_{i}");
+                    let variant = option.variant();
+                    // The expression sees the concrete type of this entry.
+                    let expr = substitute_ident(
+                        option.expr().to_token_stream(),
+                        &type_param,
+                        &ty.to_token_stream(),
+                    );
+                    let body = quote! { ::tourbillon::Throughput::#variant(#expr) };
+                    throughput_thunk(&tp_name, &body)
+                });
+                BenchEntry {
+                    id,
+                    name,
+                    code,
+                    tp_thunk,
+                }
             })
             .collect()
     } else {
@@ -380,29 +548,40 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                 ::std::hint::black_box(#fn_ident());
             }
         };
+        let tp_thunk = tp_option.map(|option| {
+            let tp_name = format_ident!("__tourbillon_tp_0");
+            let variant = option.variant();
+            let expr = option.expr();
+            let body = quote! { ::tourbillon::Throughput::#variant(#expr) };
+            throughput_thunk(&tp_name, &body)
+        });
         vec![BenchEntry {
             id: base_name.clone(),
             name,
             code,
+            tp_thunk,
         }]
     };
 
     let tags = tags_expr(&options.tags);
-    let throughput = match &options.throughput {
-        Some(ThroughputOption::Bytes(expr)) => {
-            quote!(::core::option::Option::Some(::tourbillon::Throughput::Bytes(#expr)))
-        },
-        Some(ThroughputOption::Elements(expr)) => {
-            quote!(::core::option::Option::Some(::tourbillon::Throughput::Elements(#expr)))
-        },
-        None => quote!(::core::option::Option::None),
-    };
-    let mut fns = Vec::with_capacity(entries.len());
+    let mut fns = Vec::with_capacity(2 * entries.len());
     let mut registers = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    for (i, entry) in entries.iter().enumerate() {
         let id = LitStr::new(&entry.id, Span::call_site());
         let name = &entry.name;
         fns.push(&entry.code);
+        if let Some(thunk) = &entry.tp_thunk {
+            fns.push(thunk);
+        }
+        // A generated thunk fn item coerces to the registry's fn-pointer
+        // field; a bench without throughput registers `None` and carries
+        // no thunk at all.
+        let tp_name = format_ident!("__tourbillon_tp_{i}");
+        let throughput = if entry.tp_thunk.is_some() {
+            quote!(::core::option::Option::Some(#tp_name))
+        } else {
+            quote!(::core::option::Option::None)
+        };
         registers.push(quote! {
             ::tourbillon::__tourbillon_register_bench! {
                 module_path: ::core::module_path!(),
@@ -440,13 +619,30 @@ fn expand_bench_group(attr: TokenStream2, item: TokenStream2) -> syn::Result<Tok
     let mod_name = LitStr::new(&mod_name, Span::call_site());
     let group_name = LitStr::new(&group_name, Span::call_site());
     let tags = tags_expr(&options.tags);
+    // Group-level throughput: one thunk evaluated at registry composition,
+    // applied to every contained bench that does not declare its own.
+    let (thunk, throughput) = match &options.throughput {
+        Some(option) => {
+            let tp = format_ident!("__tourbillon_group_tp");
+            let variant = option.variant();
+            let expr = option.expr();
+            let body = quote! { ::tourbillon::Throughput::#variant(#expr) };
+            (
+                throughput_thunk(&tp, &body),
+                quote!(::core::option::Option::Some(#tp)),
+            )
+        },
+        None => (TokenStream2::new(), quote!(::core::option::Option::None)),
+    };
     Ok(quote! {
         #module
         const _: () = {
+            #thunk
             ::tourbillon::__tourbillon_register_group! {
                 module_path: ::core::concat!(::core::module_path!(), "::", #mod_name),
                 name: #group_name,
                 tags: #tags,
+                throughput: #throughput,
             }
         };
     })

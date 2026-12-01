@@ -19,7 +19,8 @@ Non-goals (documented, not implemented):
 - Charts of any kind.
 - Multi-threaded contention benchmarks (divan's `--threads`).
 - Allocation counting (global allocator hook) — deferred; the public estimate types leave room for an `alloc` field per sample.
-- Throughput counting — a simple `Bytes`/`Items` annotation may land post-v1; the JSON schema reserves an optional `throughput` object.
+
+Throughput counting landed as a reporting layer (section 4.6) after originally being deferred as a non-goal; the JSON schema carries an optional `throughput` object per result.
 
 ## 2. Workspace layout
 
@@ -118,7 +119,7 @@ Stopping rules, checked after each batch (batch_len = 4 pairs minimum, chosen so
 2. Hard cap: wall time > `--max-time` (default 10 s per benchmark) or samples > 100_000 → report as `imprecise` with whatever CI was achieved. Never silently pretend confidence.
 3. Degenerate: all samples within one measured timer tick → report `too_fast` (suggest `--slice` smaller, larger `iters` handled automatically by the probe).
 
-Confidence level default 95% (`--confidence`), used by all CIs. The CI is a t-interval over the trimmed sample set (Tukey 1.5×IQR fences, symmetric trim, floor of IQR ≥ one measured timer tick against resolution degeneracy — tango's guard). Outlier trimming is on by default; raw untrimmed samples are always persisted, and the estimate records how many samples were trimmed.
+Confidence level default 95% (`--confidence`), used by all CIs. The CI is a t-interval over the trimmed sample set (Tukey 1.5×IQR fences, symmetric trim, floor of IQR ≥ one measured timer tick against resolution degeneracy — tango's guard). Outlier trimming is on by default; raw untrimmed samples are always persisted, and the estimate records how many samples were trimmed, the raw extremes (min/max, hyperfine's honesty signal: the minimum is the least-contaminated single wall-clock number), and the Tukey-fenced extremes (pytest-benchmark's ld15iqr/hd15iqr: the lowest/highest sample inside the fences, robust against the outliers the mean discards).
 
 For sub-microsecond functions the per-iteration estimate uses the mean over samples (batch means are already per-iter normalized), and the reported estimate is the trimmed mean; median and MAD are reported alongside as robustness signals.
 
@@ -143,6 +144,23 @@ The cloning shared-input entries — `bench_with_setup_mut` and the `ab_pair_mut
 Unix runs wrap each bench's sampling in a `getrusage(RUSAGE_SELF)` pair — two syscalls per bench, never per sample — and report the kernel-mode fraction of the sampled wall time as `kernel_share` on the outcome (tango's `cpu_sys` warning and hyperfine's per-run user/system metrics are the models). A significant share (≥ 5%) annotates the row's note column (`kernel N%`); the exact fraction persists in the per-bench result file and the run document (`kernel_share_pct`, percent) so cached rows keep it. Informational only, like the clone share: the estimate is never adjusted.
 
 Scope: solo benches (around the sampling loop; the probe is warm-up and excluded) and in-process A/B pairs (around the interleaved pair measurement, after the arm probes). Replay comparisons measure the bodies in worker processes whose rusage the parent cannot observe — the parent's own kernel time there is pipe-waiting — so `--compare` rows report none; per-batch off-CPU detection and a worker-side rusage report are deliberate non-goals of this round. Non-Unix platforms report no share: Windows GetProcessTimes would add a platform surface for one honesty signal, and v1 declines (revisit if Windows users ask).
+
+### 4.6 Throughput reporting
+
+A bench or group may declare a per-iteration work volume; the report divides it by the measured time/iter to surface a rate next to the time, in the table and the JSON document. It is a reporting layer only: the declaration never affects measurement or any cache key.
+
+Units follow criterion's taxonomy: `Bytes` is IEC 1024 (B/s, KiB/s, MiB/s...), `BytesDecimal` is SI 1000 (B/s, KB/s, MB/s...), `Bits` is SI 1000 (b/s, Kb/s, Mb/s...), and `Elements` is SI 1000 (elem/s, Kelem/s...). Bytes default to the IEC convention of memory sizes, so a `bytes = 1024` bench reads `1 KiB/s` and a migrating criterion user's `MB/s` spelling changes number values under `BytesDecimal` — a deliberate rename: the crate is pre-1.0 and carries no criterion compatibility.
+
+The rate inherits the time estimate's uncertainty: the CI on the mean maps monotonically to a rate CI (`count * 1e9 / ci.hi .. count * 1e9 / ci.lo`), reported as `per_sec_lo`/`per_sec_hi` in JSON whenever the time interval is positive-finite. The table shows the bracket only when its relative half-width reaches 0.5%, so tight rates keep the column as compact as a point value; a degenerate estimate (`too_fast`, non-positive mean) reports the point rate only or nothing.
+
+Declaration surfaces:
+
+- `#[bench(bytes|bytes_decimal|bits|elements = <u64 expr>)]` — one option per bench, mutually exclusive; the expression is evaluated once, at registry composition.
+- `#[bench_group(bytes|... = ...)]` — applies to every bench in the group; a bench-level declaration overrides it, and the innermost group wins among nested groups.
+- `args`/`types` benches may reference the parameter (`bytes = 4 * n`) or the type parameter (`bytes = size_of::<T>() as u64`): the expression is evaluated per entry against the same lazily built value / concrete type the entry runs with.
+- Programmatic specs: `.throughput(Throughput::...)` on `BenchSpec`/`AbPairSpec`.
+
+On cloning shared-input entries (`bench_with_setup_mut`, the `ab_pair_mut` arms) the rate includes the clone: the clone runs inside the timing loop by design (4.4), so work+clone is what a rate over the estimate means; the `clone N%` note and `clone_share_pct` field carry the share for anyone who needs to subtract it mentally. Entries that pass the input by reference report a clean rate by construction.
 
 ## 5. Comparison protocol (impl-core)
 
@@ -239,7 +257,7 @@ Machine-local user cache (Windows `%LOCALAPPDATA%`, elsewhere `XDG_CACHE_HOME` o
 
 `meta.json` (versioned, `schema_version: 1`): fingerprint, harness version, `rustc -vV`, target triple, profile flags if observable, `Cargo.lock` hash if present, argv, session start/end, host info (CPU model string, OS version), list of benchmark ids of the binary's full plan, independent of any run filter (the selection is recoverable from argv), and the run-start environment warnings (3.1) when the census found any. All annotations are informational, never part of any key.
 
-`results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, CI lo/hi/level, trimmed count), duration, wall start, and — for cloning shared-input entries — the clone share `clone_share` (4.4), and for Unix runs the kernel-time share `kernel_share` (4.5), both so cached rows render them without re-measuring. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
+`results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, raw extremes min/max, Tukey-fenced extremes ld15iqr/hd15iqr, CI lo/hi/level, trimmed count — the extreme fields are additive; records written before they existed backfill from the persisted raw samples), duration, wall start, and — for cloning shared-input entries — the clone share `clone_share` (4.4), and for Unix runs the kernel-time share `kernel_share` (4.5), both so cached rows render them without re-measuring. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
 
 Write discipline: temp file + rename (remove-then-rename on Windows). A corrupt entry is skipped with a warning; it never aborts the run (criterion's summary abort is the anti-pattern). The executable copy is written once after the first successful benchmark of a run.
 
@@ -276,7 +294,7 @@ benchmark                      time/iter (95% CI)      Δ vs <fp-prefix>   verdi
 sort/quick/n=1000              890.1 ns [885..896]     +1.2% [±0.4%]      regressed  40
 ```
 
-`note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback), and the share annotations: `clone N%` (4.4: shared-input clone at or above 5% of the per-iteration estimate) and `kernel N%` (4.5: kernel time at or above 5% of the sampled wall time); below their thresholds both shares stay in the JSON document. The verdict cell carries the layout-confirmation story (5.3): `inconclusive` names its stop reason (`inconclusive (cap)` / `inconclusive (unconfirmed)`; plain when no reason was recorded), and a change verdict whose confirmation draw failed is suffixed `(confirm failed)`; confirmed change verdicts stay clean. Group headers when ids form groups; long names truncated against terminal width, never wrapped. Under width pressure whole low-value columns drop rightmost first (`note`, then `samples`) so the id column truncates last, with an 8-column floor. Sorted by group then name; `--sort time|name` optional post-v1.
+A `throughput` column appears directly after the CI when at least one bench declares a work volume (4.6); a rate whose CI bracket is meaningful renders as `625 MiB/s [618.8..631.3]`. The sample extremes (min/max, fenced ld15iqr/hd15iqr) stay in the persisted estimate and the JSON document only: the table already carries the spread story through median/CI, and another column would not fit the width budget. `note` covers `imprecise` (cap hit), `too_fast`, `cached`, `cross-session` (comparison fallback), and the share annotations: `clone N%` (4.4: shared-input clone at or above 5% of the per-iteration estimate) and `kernel N%` (4.5: kernel time at or above 5% of the sampled wall time); below their thresholds both shares stay in the JSON document. The verdict cell carries the layout-confirmation story (5.3): `inconclusive` names its stop reason (`inconclusive (cap)` / `inconclusive (unconfirmed)`; plain when no reason was recorded), and a change verdict whose confirmation draw failed is suffixed `(confirm failed)`; confirmed change verdicts stay clean. Group headers when ids form groups; long names truncated against terminal width, never wrapped. Under width pressure whole low-value columns drop rightmost first (`note`, then `samples`) so the id column truncates last, with an 8-column floor. Sorted by group then name; `--sort time|name` optional post-v1.
 
 A run with A/B pairs (section 5.5) appends a second table section, `A/B pairs — interleaved candidate vs baseline`, with one row per pair: the candidate arm's interleaved time/iter with its CI, the ratio against the baseline arm with a CI bracket, the verdict, and the pair count:
 
@@ -286,12 +304,12 @@ sort/n20000 │  174.1 µs  [170.0..178.1] │ -85.13% [±0.60%] │ improved �
 
 ### 7.2 JSON
 
-One JSON document per run to `--json <path>` (or `stdout` with `--json -`): schema-versioned, containing run metadata (same fields as `meta.json`, plus the run-start `environment_warnings` array when the census found anything, 3.1), the list of results (same shape as the per-benchmark files plus `cached`/`measured` provenance, the clone share as `clone_share_pct` in percent, present only on cloning shared-input entries, 4.4, and the kernel-time share as `kernel_share_pct` in percent where one was measured, 4.5), for compare runs the full comparison records, and for runs with A/B pairs an `ab` array with one record per pair (pair and arm ids, per-arm iteration counts, candidate mean and CI, diff/pct/CI, verdict, pair count, the pair's kernel share under the same `kernel_share_pct` name, and the raw per-pair sample arrays — pairs persist nowhere else, section 5.5). Comparison records and A/B pair records carry two optional layout-confirmation fields (5.3): `inconclusive_reason` (`cap` | `unconfirmed`) on inconclusive verdicts, and `confirmation` (`{status: confirmed, second_pct, second_ci}` | `{status: unconfirmed, second_verdict, second_pct, second_ci}` | `{status: failed, reason}` | `{status: skipped}`) when a change verdict was confirmed, downgraded, or its confirmation failed or was skipped. The `ab` field is absent when no pairs ran, so pair-less documents keep their exact shape. Stable field names; floats via serde_json. Machine-readability is a contract: field renames require a schema version bump; additive fields do not.
+One JSON document per run to `--json <path>` (or `stdout` with `--json -`): schema-versioned, containing run metadata (same fields as `meta.json`, plus the run-start `environment_warnings` array when the census found anything, 3.1), the list of results (same shape as the per-benchmark files plus `cached`/`measured` provenance, the clone share as `clone_share_pct` in percent, present only on cloning shared-input entries, 4.4, the kernel-time share as `kernel_share_pct` in percent where one was measured, 4.5, and the optional `throughput` object of 4.6: unit (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, and the rate CI `per_sec_lo`/`per_sec_hi` whenever the time CI maps), for compare runs the full comparison records, and for runs with A/B pairs an `ab` array with one record per pair (pair and arm ids, per-arm iteration counts, candidate mean and CI, diff/pct/CI, verdict, pair count, the pair's kernel share under the same `kernel_share_pct` name, and the raw per-pair sample arrays — pairs persist nowhere else, section 5.5). Comparison records and A/B pair records carry two optional layout-confirmation fields (5.3): `inconclusive_reason` (`cap` | `unconfirmed`) on inconclusive verdicts, and `confirmation` (`{status: confirmed, second_pct, second_ci}` | `{status: unconfirmed, second_verdict, second_pct, second_ci}` | `{status: failed, reason}` | `{status: skipped}`) when a change verdict was confirmed, downgraded, or its confirmation failed or was skipped. The `ab` field is absent when no pairs ran, so pair-less documents keep their exact shape. Stable field names; floats via serde_json. Machine-readability is a contract: field renames require a schema version bump; additive fields do not.
 
 ## 8. Shared contract types (src/types.rs — frozen during parallel phase)
 
 ```rust
-pub struct Estimate { pub mean: f64, pub median: f64, pub mad: f64, pub ci: (f64, f64), pub confidence: f64, pub trimmed: usize }
+pub struct Estimate { pub mean: f64, pub median: f64, pub mad: f64, pub min: f64, pub max: f64, pub fenced_lo: f64, pub fenced_hi: f64, pub ci: (f64, f64), pub confidence: f64, pub trimmed: usize }   // raw extremes over all samples; fenced extremes (ld15iqr/hd15iqr) are the lowest/highest sample inside the Tukey fences
 pub struct SampleSet { pub iters: u64, pub ns: Vec<u64> }                    // raw, untrimmed
 pub struct BenchOutcome { pub estimate: Estimate, pub samples: SampleSet, pub note: Note, pub clone_share: Option<f64>, pub kernel_share: Option<f64> }   // clone_share: fraction of the per-iteration estimate for cloning shared-input entries (section 4.4); kernel_share: fraction of the sampled wall time spent in kernel mode (section 4.5); None otherwise
 pub enum Note { None, Imprecise, TooFast, Cached }
@@ -302,7 +320,8 @@ pub enum Confirmation { Confirmed { second_pct: f64, second_ci: (f64, f64) }, Un
 pub enum CompareMode { ReplayInterleave, LoadedCrossSession }
 pub struct AbOutcome { pub id: String, pub candidate: String, pub baseline: String, pub cand_iters: u64, pub base_iters: u64, pub cand_mean: f64, pub cand_ci: (f64, f64), pub diff_mean: f64, pub pct: f64, pub ci: (f64, f64), pub confidence: f64, pub verdict: Verdict, pub inconclusive_reason: Option<InconclusiveReason>, pub confirmation: Option<Confirmation>, pub pairs: usize, pub cand_samples: Vec<u64>, pub base_samples: Vec<u64>, pub kernel_share: Option<f64> }   // in-process pair result (section 5.5); label fields filled by the dispatch layer; kernel_share as on BenchOutcome (section 4.5)
 pub struct MeasureConfig { pub slice_ns: u64, pub precision: f64, pub confidence: f64, pub max_time_ns: u64, pub noise_threshold: f64, pub timer_resolution_ns: u64 }   // knobs hashed into config_hash (6.2); timer_resolution_ns is measured machine state (4.1), excluded from the hash like every host fact
-pub struct BenchMeta { pub id: String, pub group: Vec<String>, pub index: usize }
+pub enum Throughput { Bytes(u64), BytesDecimal(u64), Bits(u64), Elements(u64) }   // per-iteration work volume for throughput reporting (section 4.6): IEC bytes, SI bytes, SI bits, SI elements
+pub struct BenchMeta { pub id: String, pub group: Vec<String>, pub index: usize, pub throughput: Option<Throughput> }
 ```
 
 Engine API (impl-core provides):

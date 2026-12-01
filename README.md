@@ -137,12 +137,36 @@ An `improved`/`regressed` verdict — from a pair or from `--compare` — is set
 
 ### Throughput
 
-Attach per-iteration work volume to display a `throughput` column (SI 1000-based: `B/s`..`PB/s` or `elem/s`..`Pelem/s`) in the table and a `throughput` object (`unit`, `count`, `per_sec`) in JSON output. The column appears only when at least one bench declares throughput.
+Declare a per-iteration work volume and the report derives a rate from the measured time/iter: a `throughput` column in the table and a `throughput` object in JSON output. The column appears only when at least one bench declares throughput.
+
+Four units, one option per bench (mutually exclusive):
+
+| option | unit | scaling |
+| --- | --- | --- |
+| `bytes` | `Throughput::Bytes` | IEC 1024 (`B/s`, `KiB/s`, `MiB/s`, `GiB/s`...) |
+| `bytes_decimal` | `Throughput::BytesDecimal` | SI 1000 (`B/s`, `KB/s`, `MB/s`, `GB/s`...) |
+| `bits` | `Throughput::Bits` | SI 1000 (`b/s`, `Kb/s`, `Mb/s`, `Gb/s`...) |
+| `elements` | `Throughput::Elements` | SI 1000 (`elem/s`, `Kelem/s`, `Melem/s`...) |
+
+`bytes` follows the IEC convention of memory sizes (`bytes = 1024` reads `1 KiB/s`); disk and network rates belong in `bytes_decimal` or `bits`.
 
 ```rust
-// Attribute form: `bytes` or `elements` (mutually exclusive, const u64 expression).
-#[tourbillon::bench(bytes = 8192 * 8)]
+#[tourbillon::bench(bytes = 8192 * 8)] // 64 KiB per iteration
 fn sum_u64s() {
+    /* ... */
+}
+
+// `args`/`types` expressions may reference the parameter / type
+// parameter; the volume is evaluated per entry.
+#[tourbillon::bench(args = [64, 1024], elements = n)]
+fn takes_n(n: u64) {
+    /* ... */
+}
+
+// Group-level declaration: applies to every bench inside that does not
+// declare its own; the innermost group wins among nested groups.
+#[tourbillon::bench_group(name = "hash", bits = 4096)]
+mod hash {
     /* ... */
 }
 
@@ -150,6 +174,10 @@ fn sum_u64s() {
 let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
     .throughput(tourbillon::Throughput::Elements(65_536));
 ```
+
+The rate carries the time estimate's uncertainty: the CI on the mean maps monotonically to a rate CI, reported as `per_sec_lo`/`per_sec_hi` in the JSON `throughput` object, and in the table as a bracket when it is wide enough to matter (`625 MiB/s [618.8..631.3]`); tighter rates print the point value alone, and a `too_fast` entry prints a dash.
+
+On cloning shared-input entries (`bench_with_setup_mut`, the `ab_pair_mut` arms) the rate includes the clone: the clone runs inside the timing loop by design, so the reported rate is over work+clone. The `clone N%` note and the `clone_share_pct` JSON field carry the share, so a clone-dominated rate is visible without profiling.
 
 ### Benching private functions in `src/`
 
@@ -216,6 +244,7 @@ cargo bench -- --compare latest --json report.json --quiet
 - On Linux, a once-per-run sysfs census warns when CPU frequency management would distort timings: a non-`performance` cpufreq governor, an active scaling range, or enabled turbo. Warnings go to stderr and persist in `meta.json` and the JSON run document (`environment_warnings`). Missing sysfs paths (VMs, non-Intel machines) are skipped silently; other platforms are a no-op.
 
 - On Unix, two `getrusage` syscalls per bench measure how much of its sampled wall time the process spent in kernel mode. At or above 5% the row is annotated `kernel N%` and the exact share is reported as `kernel_share_pct` in the JSON document and cached with the result: a wall clock dominated by page faults and syscalls is not measuring the bench body. Non-Unix platforms report no share.
+- Every result's JSON estimate carries the sample extremes alongside the mean and CI: the raw `min_ns`/`max_ns` (the minimum is the least-contaminated single wall-clock number) and the Tukey-fenced `fenced_lo_ns`/`fenced_hi_ns` (pytest-benchmark's `ld15iqr`/`hd15iqr`: the lowest/highest sample inside the outlier fences). The table keeps to time/CI; the extremes are JSON-only.
 
 ## Notes and limitations
 

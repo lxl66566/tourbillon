@@ -11,10 +11,14 @@
 //!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
 //!   DESIGN 4.1).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `estimate` (`mean_ns`,
-//!   `median_ns`, `mad_ns`, `ci` as `[lo, hi]`, `confidence`, `trimmed`), `samples` (`iters`,
-//!   `count`), `note` (`"none"` | `"imprecise"` | `"too_fast"` | `"cached"`), `clone_share_pct`
-//!   (optional; percent of the per-iteration estimate spent cloning the shared input, present only
-//!   on cloning shared-input entries, DESIGN 4.4), and for compare runs `comparison`.
+//!   `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`, `fenced_hi_ns`, `ci` as `[lo, hi]`,
+//!   `confidence`, `trimmed`), `samples` (`iters`, `count`), `note` (`"none"` | `"imprecise"` |
+//!   `"too_fast"` | `"cached"`), `throughput` (optional; `unit` (`"bytes"` IEC 1024 |
+//!   `"bytes_decimal"` SI | `"bits"` SI | `"elements"` SI), `count`, `per_sec`, plus the rate CI
+//!   `per_sec_lo`/`per_sec_hi` mapped monotonically from the time CI when it is positive-finite),
+//!   `clone_share_pct` (optional; percent of the per-iteration estimate spent cloning the shared
+//!   input, present only on cloning shared-input entries, DESIGN 4.4), and for compare runs
+//!   `comparison`.
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
@@ -28,9 +32,10 @@
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
 //!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, `pairs`,
-//!   `kernel_share_pct` (optional; percent of the pair's sampled wall time spent in kernel mode,
-//!   DESIGN 4.5), `cand_samples`, `base_samples` (raw per-pair wall times; pairs persist nowhere
-//!   else, so the run document carries the raw data).
+//!   `throughput` (optional; same object as the results' `throughput`, rate derived from the
+//!   candidate arm), `kernel_share_pct` (optional; percent of the pair's sampled wall time spent in
+//!   kernel mode, DESIGN 4.5), `cand_samples`, `base_samples` (raw per-pair wall times; pairs
+//!   persist nowhere else, so the run document carries the raw data).
 
 use std::{
     io::{self, Write},
@@ -149,8 +154,12 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         "note": note_value(outcome.note),
     });
     if let Some(tp) = entry.throughput {
-        let per_sec = if outcome.note == Note::TooFast { None } else { tp.per_sec(estimate.mean) };
-        value["throughput"] = throughput_value(tp, per_sec);
+        // A degenerate (`too_fast`) estimate reports no rate, point or CI;
+        // the time CI maps to a rate CI whenever it is positive-finite.
+        let degenerate = outcome.note == Note::TooFast;
+        let per_sec = if degenerate { None } else { tp.per_sec(estimate.mean) };
+        let per_sec_ci = if degenerate { None } else { tp.per_sec_ci(estimate.ci) };
+        value["throughput"] = throughput_value(tp, per_sec, per_sec_ci);
     }
     if let Some(share) = outcome.clone_share {
         // Percent units, matching the document's `pct` fields; the
@@ -275,16 +284,26 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
     value
 }
 
-fn throughput_value(tp: Throughput, per_sec: Option<f64>) -> Value {
+/// The `throughput` object: unit, per-iteration count, point rate, and
+/// the rate CI `per_sec_lo`/`per_sec_hi` when the time CI maps (additive:
+/// degenerate estimates carry neither).
+fn throughput_value(tp: Throughput, per_sec: Option<f64>, per_sec_ci: Option<(f64, f64)>) -> Value {
     let (unit, count) = match tp {
         Throughput::Bytes(n) => ("bytes", n),
+        Throughput::BytesDecimal(n) => ("bytes_decimal", n),
+        Throughput::Bits(n) => ("bits", n),
         Throughput::Elements(n) => ("elements", n),
     };
-    json!({
+    let mut value = json!({
         "unit": unit,
         "count": count,
         "per_sec": per_sec,
-    })
+    });
+    if let Some((lo, hi)) = per_sec_ci {
+        value["per_sec_lo"] = json!(lo);
+        value["per_sec_hi"] = json!(hi);
+    }
+    value
 }
 
 /// A/B pair record in the run document (DESIGN section 5.5). The raw
@@ -320,7 +339,11 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         value["kernel_share_pct"] = json!(share * 100.0);
     }
     if let Some(tp) = throughput {
-        value["throughput"] = throughput_value(tp, tp.per_sec(outcome.cand_mean));
+        value["throughput"] = throughput_value(
+            tp,
+            tp.per_sec(outcome.cand_mean),
+            tp.per_sec_ci(outcome.cand_ci),
+        );
     }
     value
 }
@@ -820,15 +843,29 @@ mod tests {
     }
 
     #[test]
-    fn throughput_is_optional_and_carries_unit_count_and_rate() {
+    fn throughput_is_optional_and_carries_unit_count_rate_and_ci() {
         let mut out = outcome(Note::None);
         out.estimate.mean = 1000.0; // 1 µs/iter
+        let mut degenerate = outcome(Note::TooFast);
+        degenerate.estimate.mean = 1000.0;
         let entries = [
             ReportEntry {
                 id: "hash/bytes",
                 outcome: &out,
                 comparison: None,
                 throughput: Some(Throughput::Bytes(4096)),
+            },
+            ReportEntry {
+                id: "net/decimal",
+                outcome: &out,
+                comparison: None,
+                throughput: Some(Throughput::BytesDecimal(1500)),
+            },
+            ReportEntry {
+                id: "net/bits",
+                outcome: &out,
+                comparison: None,
+                throughput: Some(Throughput::Bits(1500)),
             },
             ReportEntry {
                 id: "hash/elems",
@@ -842,6 +879,12 @@ mod tests {
                 comparison: None,
                 throughput: None,
             },
+            ReportEntry {
+                id: "degenerate",
+                outcome: &degenerate,
+                comparison: None,
+                throughput: Some(Throughput::Bytes(4096)),
+            },
         ];
         let info = RunInfo {
             session_start: None,
@@ -852,13 +895,22 @@ mod tests {
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
+        // The rate CI maps monotonically from the time CI (885..896 ns):
+        // bounds invert and order by magnitude.
         assert_eq!(results[0]["throughput"]["unit"], "bytes");
         assert_eq!(results[0]["throughput"]["count"], 4096);
         assert_eq!(results[0]["throughput"]["per_sec"], 4_096_000_000.0);
-        assert_eq!(results[1]["throughput"]["unit"], "elements");
-        assert_eq!(results[1]["throughput"]["count"], 100);
-        assert_eq!(results[1]["throughput"]["per_sec"], 100_000_000.0);
-        assert!(results[2].get("throughput").is_none());
+        assert_eq!(results[0]["throughput"]["per_sec_lo"], 4096e9 / 896.0);
+        assert_eq!(results[0]["throughput"]["per_sec_hi"], 4096e9 / 885.0);
+        assert_eq!(results[1]["throughput"]["unit"], "bytes_decimal");
+        assert_eq!(results[2]["throughput"]["unit"], "bits");
+        assert_eq!(results[3]["throughput"]["unit"], "elements");
+        assert_eq!(results[3]["throughput"]["per_sec"], 100_000_000.0);
+        assert!(results[4].get("throughput").is_none());
+        // A degenerate estimate reports a null rate and no CI bounds.
+        assert_eq!(results[5]["throughput"]["per_sec"], Value::Null);
+        assert!(results[5]["throughput"].get("per_sec_lo").is_none());
+        assert!(results[5]["throughput"].get("per_sec_hi").is_none());
     }
 
     #[test]

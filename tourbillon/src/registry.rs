@@ -25,6 +25,9 @@ pub struct RegistryEntry {
     /// for filtering, no CLI effect in v1.
     pub tags: Vec<String>,
     /// Optional per-iteration work volume for throughput reporting.
+    /// Attribute-declared expressions are evaluated once at registry
+    /// composition (per entry for `args`/`types` benches); a bench-level
+    /// declaration overrides its group's.
     pub throughput: Option<Throughput>,
     /// Erased entry point; one call performs one execution of the bench
     /// body.
@@ -119,11 +122,20 @@ fn compose() -> Vec<RegistryEntry> {
             } else {
                 format!("{}/{}", group.join("/"), bench.raw.name)
             };
+            // Throughput: the bench's own declaration wins over the
+            // innermost enclosing group's; thunks run once here, so an
+            // `args` expression referencing the entry's value is
+            // evaluated exactly once per entry.
+            let throughput = bench
+                .raw
+                .throughput
+                .or(matched.last().and_then(|g| g.throughput))
+                .map(|f| f());
             RegistryEntry {
                 id,
                 group,
                 tags,
-                throughput: bench.raw.throughput,
+                throughput,
                 f: bench.raw.f,
                 index: bench.index,
             }

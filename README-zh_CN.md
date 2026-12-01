@@ -135,12 +135,34 @@ fn main() {
 
 ### 吞吐量输出
 
-为 benchmark 声明每次迭代的处理量后，终端表格会自动显示 `throughput` 列（SI 十进制单位：`B/s`..`PB/s` 或 `elem/s`..`Pelem/s`），JSON 报告中也会包含对应的 `throughput` 字段（`unit`、`count`、`per_sec`）。只有当至少一个 bench 声明了吞吐量时才会显示该列。
+声明每次迭代的处理量后，报告会从测得的 time/iter 推导速率：终端表格多出 `throughput` 列，JSON 输出多出 `throughput` 对象。只有当至少一个 bench 声明了吞吐量时才会显示该列。
+
+四个单位，每个 bench 只能选一个（互斥）：
+
+| 选项 | 枚举 | 进制 |
+| --- | --- | --- |
+| `bytes` | `Throughput::Bytes` | IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`…） |
+| `bytes_decimal` | `Throughput::BytesDecimal` | SI 1000（`B/s`、`KB/s`、`MB/s`、`GB/s`…） |
+| `bits` | `Throughput::Bits` | SI 1000（`b/s`、`Kb/s`、`Mb/s`、`Gb/s`…） |
+| `elements` | `Throughput::Elements` | SI 1000（`elem/s`、`Kelem/s`、`Melem/s`…） |
+
+`bytes` 采用内存容量惯用的 IEC 记法（`bytes = 1024` 显示为 `1 KiB/s`）；磁盘与网络速率应使用 `bytes_decimal` 或 `bits`。
 
 ```rust
-// 属性宏形式：`bytes` 或 `elements`（二选一，const u64 表达式）。
-#[tourbillon::bench(bytes = 8192 * 8)]
+#[tourbillon::bench(bytes = 8192 * 8)] // 每次迭代处理 64 KiB
 fn sum_u64s() {
+    /* ... */
+}
+
+// `args`/`types` 的表达式可以引用参数 / 类型参数，处理量按条目逐一求值。
+#[tourbillon::bench(args = [64, 1024], elements = n)]
+fn takes_n(n: u64) {
+    /* ... */
+}
+
+// 组级声明：作用于组内所有未自行声明的 bench；嵌套组以内层为准。
+#[tourbillon::bench_group(name = "hash", bits = 4096)]
+mod hash {
     /* ... */
 }
 
@@ -148,6 +170,10 @@ fn sum_u64s() {
 let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
     .throughput(tourbillon::Throughput::Elements(65_536));
 ```
+
+速率继承时间估计的不确定度：均值的 CI 单调映射为速率 CI，写入 JSON `throughput` 对象的 `per_sec_lo`/`per_sec_hi`；在表格里，只有当区间宽度有信息量时才显示括号（如 `625 MiB/s [618.8..631.3]`），较窄时只显示点值，`too_fast` 条目显示破折号。
+
+克隆共享输入的条目（`bench_with_setup_mut`、`ab_pair_mut` 两个实现）的速率包含克隆开销：克隆按设计在计时循环内执行，报告的是工作加克隆的速率。`clone N%` 注记和 `clone_share_pct` JSON 字段会给出占比，无需 profiler 就能看出被克隆主导的速率。
 
 ### 测试 `src/` 中的私有函数
 
@@ -214,6 +240,7 @@ cargo bench -- --compare latest --json report.json --quiet
 - 在 Linux 上，每次运行开始会读取 sysfs，当 CPU 频率管理会干扰计时报出警告：非 `performance` 的 cpufreq governor、生效中的频率范围、或开启的 turbo。警告输出到 stderr，并随 `meta.json` 和 JSON 运行文档的 `environment_warnings` 字段持久化。缺失的 sysfs 路径（虚拟机、非 Intel 机器）静默跳过；其他平台为空操作。
 
 - 在 Unix 上，每个测试前后各做一次 `getrusage` 调用（共两次），测量采样墙上时间中内核态所占的比例。达到或超过 5% 时，表格行会标注 `kernel N%`，精确比例写入 JSON 文档的 `kernel_share_pct` 字段并随结果缓存：被缺页和系统调用占据的墙上时间测的不是函数体本身。非 Unix 平台不提供该比例。
+- 每个结果的 JSON estimate 除了均值与 CI，还携带样本极值：原始 `min_ns`/`max_ns`（最小值是受污染最少的单个墙上时钟读数）与 Tukey 围栏内的 `fenced_lo_ns`/`fenced_hi_ns`（pytest-benchmark 的 `ld15iqr`/`hd15iqr`：离群值围栏内最低/最高的样本）。表格只保留 time/CI，极值仅在 JSON 中输出。
 
 ## 注意事项与限制
 

@@ -18,8 +18,24 @@ fn plain() {}
 #[tourbillon::bench(bytes = 4096)]
 fn with_bytes() {}
 
+#[tourbillon::bench(bytes_decimal = 1000)]
+fn with_decimal_bytes() {}
+
+#[tourbillon::bench(bits = 8000)]
+fn with_bits() {}
+
 #[tourbillon::bench(elements = 1024)]
 fn with_elements() {}
+
+#[tourbillon::bench(args = [2, 10], bytes = 4 * n)]
+fn per_arg_bytes(n: u64) {
+    std::hint::black_box(n + 1);
+}
+
+#[tourbillon::bench(types = [u32, u64], bytes = ::std::mem::size_of::<T>() as u64 * 4)]
+fn per_type_bytes<T>() {
+    std::hint::black_box(::std::mem::size_of::<T>());
+}
 
 #[tourbillon::bench(name = "renamed", tags = ["slow", "nightly"])]
 fn named() {}
@@ -56,6 +72,30 @@ mod sort {
     }
 }
 
+#[tourbillon::bench_group(name = "shapes", bytes = 4096)]
+mod shapes {
+    #[tourbillon::bench]
+    fn inherits() {}
+
+    #[tourbillon::bench(bytes = 8)]
+    fn overrides() {}
+
+    #[tourbillon::bench(elements = 4)]
+    fn overrides_unit() {}
+}
+
+#[tourbillon::bench_group(name = "outer", bits = 1)]
+mod outer {
+    #[tourbillon::bench]
+    fn from_outer() {}
+
+    #[tourbillon::bench_group(name = "inner", bits = 2)]
+    mod inner {
+        #[tourbillon::bench]
+        fn from_inner() {}
+    }
+}
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static ARG_SEEN: AtomicU64 = AtomicU64::new(0);
 
@@ -71,7 +111,13 @@ fn registers_every_attribute_entry() {
     for expected in [
         "plain",
         "with_bytes",
+        "with_decimal_bytes",
+        "with_bits",
         "with_elements",
+        "per_arg_bytes/2",
+        "per_arg_bytes/10",
+        "per_type_bytes/u32",
+        "per_type_bytes/u64",
         "renamed",
         "takes_value/10",
         "takes_value/100",
@@ -81,10 +127,15 @@ fn registers_every_attribute_entry() {
         "arg_probe/7",
         "sort/insertion",
         "sort/nested/leaf",
+        "shapes/inherits",
+        "shapes/overrides",
+        "shapes/overrides_unit",
+        "outer/from_outer",
+        "outer/inner/from_inner",
     ] {
         assert!(ids.contains(&expected), "missing `{expected}` in {ids:?}");
     }
-    assert_eq!(ids.len(), 12);
+    assert_eq!(ids.len(), 23);
 }
 
 #[test]
@@ -92,12 +143,72 @@ fn throughput_attributes_attach_to_entries() {
     assert_eq!(find("plain").throughput, None);
     assert_eq!(find("with_bytes").throughput, Some(Throughput::Bytes(4096)));
     assert_eq!(
+        find("with_decimal_bytes").throughput,
+        Some(Throughput::BytesDecimal(1000))
+    );
+    assert_eq!(find("with_bits").throughput, Some(Throughput::Bits(8000)));
+    assert_eq!(
         find("with_elements").throughput,
         Some(Throughput::Elements(1024))
     );
     assert_eq!(
         find("with_bytes").meta().throughput,
         Some(Throughput::Bytes(4096))
+    );
+}
+
+#[test]
+fn group_throughput_applies_and_the_bench_level_overrides() {
+    // The group's declaration covers every contained bench.
+    assert_eq!(
+        find("shapes/inherits").throughput,
+        Some(Throughput::Bytes(4096))
+    );
+    // A bench-level declaration overrides the group's, unit included.
+    assert_eq!(
+        find("shapes/overrides").throughput,
+        Some(Throughput::Bytes(8))
+    );
+    assert_eq!(
+        find("shapes/overrides_unit").throughput,
+        Some(Throughput::Elements(4))
+    );
+    // Among nested groups the innermost wins; benches outside stay
+    // untouched.
+    assert_eq!(
+        find("outer/from_outer").throughput,
+        Some(Throughput::Bits(1))
+    );
+    assert_eq!(
+        find("outer/inner/from_inner").throughput,
+        Some(Throughput::Bits(2))
+    );
+    assert_eq!(find("sort/insertion").throughput, None);
+}
+
+#[test]
+fn per_arg_throughput_evaluates_per_value() {
+    // The expression references the arg parameter and is evaluated per
+    // entry against the same lazily built value the entry runs with.
+    assert_eq!(
+        find("per_arg_bytes/2").throughput,
+        Some(Throughput::Bytes(8))
+    );
+    assert_eq!(
+        find("per_arg_bytes/10").throughput,
+        Some(Throughput::Bytes(40))
+    );
+}
+
+#[test]
+fn per_type_throughput_substitutes_the_type() {
+    assert_eq!(
+        find("per_type_bytes/u32").throughput,
+        Some(Throughput::Bytes(16))
+    );
+    assert_eq!(
+        find("per_type_bytes/u64").throughput,
+        Some(Throughput::Bytes(32))
     );
 }
 

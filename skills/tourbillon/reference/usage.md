@@ -105,6 +105,53 @@ One entry per listed type, ids suffixed with the rendered type (`accumulate/u32`
 
 Macro limitations to know: async fns, extern-ABI fns, and methods are rejected at compile time; generated code references `::tourbillon` by absolute path, so renaming the dependency is not supported.
 
+### Throughput declaration
+
+A per-iteration work volume turns the measured time/iter into a rate, reported in the `throughput` table column and the JSON `throughput` object. Four units, one option per bench (mutually exclusive):
+
+```rust
+#[tourbillon::bench(bytes = 8192 * 8)]        // IEC 1024: B/s, KiB/s, MiB/s, GiB/s, ...
+fn sum_u64s() {}
+
+#[tourbillon::bench(bytes_decimal = 1500)]    // SI 1000: B/s, KB/s, MB/s, GB/s, ...
+fn disk_rate() {}
+
+#[tourbillon::bench(bits = 8000)]             // SI 1000: b/s, Kb/s, Mb/s, Gb/s, ...
+fn net_rate() {}
+
+#[tourbillon::bench(elements = 1024)]        // SI 1000: elem/s, Kelem/s, Melem/s, ...
+fn item_rate() {}
+```
+
+`bytes` follows the IEC convention of memory sizes — `bytes = 1024` reads `1 KiB/s` — so disk and network rates, which the industry quotes in SI thousands, belong in `bytes_decimal` or `bits`. Picking the wrong ladder changes the number, not just the suffix.
+
+`args` and `types` entries may reference the parameter or the type parameter; the expression is evaluated once per entry, at registry composition, against the same lazily built value / concrete type the entry runs with:
+
+```rust
+#[tourbillon::bench(args = [64, 1024], bytes = 4 * n)]
+fn over_buffer(n: u64) {}
+
+#[tourbillon::bench(types = [u32, u64], bytes = ::std::mem::size_of::<T>() as u64 * 4)]
+fn over_words<T>() {}
+```
+
+A group-level declaration covers every contained bench that declares none of its own; the innermost group wins among nested groups:
+
+```rust
+#[tourbillon::bench_group(name = "hash", bits = 4096)]
+mod hash {
+    #[tourbillon::bench]
+    fn inherits() {}
+
+    #[tourbillon::bench(bits = 512)] // bench-level overrides
+    fn own() {}
+}
+```
+
+The rate inherits the time estimate's uncertainty: the CI on the mean maps monotonically to a rate CI (`count * 1e9 / ci.hi .. count * 1e9 / ci.lo`), reported as `per_sec_lo`/`per_sec_hi` in the JSON `throughput` object. The table shows it as a bracket when its relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); tighter rates print the point value, `too_fast` entries a dash, and entries without a declaration a dash in the same column.
+
+On cloning shared-input entries (`bench_with_setup_mut`, `ab_pair_mut` arms) the rate includes the clone — the clone runs inside the timing loop by design, so the honest rate is over work+clone; the `clone N%` note and `clone_share_pct` JSON field carry the share.
+
 ### Programmatic registration
 
 For dynamic cases the attribute cannot express, build specs and pass them to `main_with`:
@@ -344,11 +391,11 @@ sort
 └─ insertion   │    611 ns  [610..612]     │       4
 ```
 
-Compare runs insert `Δ vs <fp>` and a verdict column after time/iter. Colors: green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color never` disables, `auto` follows the terminal. The note column appears only when at least one bench has one, and carries `imprecise` (cap hit), `too fast`, `cached`, `†cross-session` (with a footer explaining the low-confidence caveat), `clone N%` (the shared-input clone share of the estimate at or above 5%; a significant share styles yellow), and `kernel N%` (kernel time at or above 5% of the sampled wall time).
+Compare runs insert `Δ vs <fp>` and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (see [Throughput declaration](#throughput-declaration)). Colors: green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color never` disables, `auto` follows the terminal. The note column appears only when at least one bench has one, and carries `imprecise` (cap hit), `too fast`, `cached`, `†cross-session` (with a footer explaining the low-confidence caveat), `clone N%` (the shared-input clone share of the estimate at or above 5%; a significant share styles yellow), and `kernel N%` (kernel time at or above 5% of the sampled wall time).
 
 On narrow terminals the table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, keeping an 8-column floor. On a standard 80-column compare table with notes, the note column drops instead of the id column collapsing.
 
-Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, `config` including the measured `timer_resolution_ns`, baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management), per-bench results with raw samples and provenance (`measured`/`cached`), an optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries), an optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
+Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries run metadata (fingerprint, `config` including the measured `timer_resolution_ns`, baseline, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management), per-bench results with raw samples and provenance (`measured`/`cached`), each estimate's spread fields (`median_ns`, `mad_ns`, the raw extremes `min_ns`/`max_ns`, the Tukey-fenced extremes `fenced_lo_ns`/`fenced_hi_ns` — pytest-benchmark's `ld15iqr`/`hd15iqr`; the table keeps only time/CI, the extremes are JSON-only), an optional `throughput` object per result (`unit`: `bytes` IEC | `bytes_decimal` | `bits` | `elements`; `count`; `per_sec`; `per_sec_lo`/`per_sec_hi` rate CI), an optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries), an optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%), full comparison records, and an `ab` array for A/B pair records (see the pairs section). Field names are stable per schema version, so scripts can key on them.
 
 ## Flag reference
 

@@ -1,12 +1,14 @@
 ---
 id: throughput-report-gaps
 description: throughput reporting has no CI and false precision, SI-only Bytes/Elements units, and no group-level or per-arg declaration
-status: open
+status: done
 priority: 2
 type: task
 tags: [throughput, report, api]
+assignee: lane-c
 created_at: 2026-12-01T19:18:41.162633059Z
-updated_at: 2026-12-01T19:18:41.162633059Z
+updated_at: 2026-12-02T05:41:13.80342904Z
+done_at: 2026-12-02T05:41:13.80342904Z
 ---
 Review findings on the throughput feature as landed in the working tree.
 
@@ -17,3 +19,16 @@ Review findings on the throughput feature as landed in the working tree.
 5. Cloning shared-input entries report throughput of work+clone without annotation; `clone_share` is visible in the note, but README/usage never say the rate includes the clone.
 6. Table surface: a mostly-empty `throughput` column of `—` appears for every row once one bench declares throughput (acceptable, but consider blank); no table tests cover the column/presence/`too_fast` dash (`solo_table`/`compare_table`/`ab_table` render tests all use `throughput: None`).
 7. Docs: `docs/DESIGN.md` still lists throughput as a non-goal (section 1) and names it `Bytes`/`Items`; `skills/tourbillon/reference/usage.md` has no throughput section (SKILL.md and both READMEs do).
+
+## Resolution (2026-12-02, lane-c)
+
+All 7 findings landed on branch throughput. Rate CI: monotone map of the time CI
+(Throughput::per_sec_ci), JSON per_sec_lo/per_sec_hi, table bracket at >=0.5%
+relative half-width. Units: Bytes is now IEC 1024, BytesDecimal/Bits added
+(breaking rename of the old SI Bytes, noted in the commit message). Group-level
+declaration on bench_group with bench-override and innermost-group-wins. Per-arg
+and per-type throughput via per-entry thunks evaluated at registry composition.
+Clone annotation documented in README/usage. Table render tests cover the
+column, bracket, dash, and too_fast paths. DESIGN section 1 no longer lists
+throughput as a non-goal; section 4.6 added; READMEs, SKILL.md, and usage.md
+rewritten to the new taxonomy.
