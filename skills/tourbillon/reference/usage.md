@@ -194,6 +194,8 @@ Durations accept `s`, `ms`, `us`/`µs`, `ns`, `m`, or a plain number (seconds): 
 
 Precision guidance: sampling time scales quadratically with precision — halving the target costs roughly 4x the samples. ±2% is for everyday development data; treat it as such. Pre-release or publish-grade runs should pass `--precision 1` (or `0.5`) and budget the quadratic time. Detecting ≈1% changes is the compare flow's job: interleaved A/B cancels machine drift and reaches 1% resolution in about a second per bench, which solo sampling cannot match at any sane budget.
 
+Coverage caveat: the stopping rules peek at the CI after every batch of 4, so the reported interval is conditional on the stopping rule. Batch granularity bounds the peeking but does not remove it — nanobench's simulation of the same problem reports 92.9% actual coverage for stopping on one growing sample, versus 96.0% for two-stage pilot+discard, at a nominal 95%. Publish-grade numbers therefore pair `--precision 1` with the comparison confirmation draw (a second, stopping-independent measurement); pilot-then-discard is a documented candidate, not shipped.
+
 `--noise-threshold` is independent of sampling precision: it is the band inside which a difference counts as `unchanged`. Set it to `0` to make any CI-excluded-from-zero difference significant, at the cost of flagging noise.
 
 ## History: keys, resume, retention

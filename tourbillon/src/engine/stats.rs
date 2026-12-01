@@ -180,6 +180,23 @@ pub(super) fn tukey_trim(sorted: &[f64], iqr_floor: f64) -> (usize, usize) {
     (lo, hi)
 }
 
+/// Tukey-fenced extremes `(lo, hi)` of a sorted sample
+/// (pytest-benchmark's `ld15iqr`/`hd15iqr`): the lowest and highest sample
+/// inside the 1.5-IQR fences — robust extremes that keep the fences
+/// instead of deleting anything. `iqr_floor` as in [`tukey_fences`].
+/// Empty input yields `(0.0, 0.0)`; an empty kept set falls back to the
+/// raw extremes, keeping `fenced_lo <= min` and `fenced_hi <= max`.
+pub(super) fn fenced_extremes(sorted: &[f64], iqr_floor: f64) -> (f64, f64) {
+    let (Some(&min), Some(&max)) = (sorted.first(), sorted.last()) else {
+        return (0.0, 0.0);
+    };
+    let (lo, hi) = tukey_trim(sorted, iqr_floor);
+    if lo >= hi {
+        return (min, max);
+    }
+    (sorted[lo], sorted[hi - 1])
+}
+
 /// ln(Gamma(x)) for x > 0 (Numerical Recipes 6.1 series).
 fn ln_gamma(xx: f64) -> f64 {
     const COF: [f64; 6] = [
@@ -570,6 +587,32 @@ mod tests {
     }
 
     #[test]
+    fn fenced_extremes_keep_the_inlier_ends() {
+        // Clean set: fences span everything, fenced equals raw.
+        let s = [10.0, 11.0, 12.0, 13.0, 14.0];
+        assert_eq!(fenced_extremes(&s, 0.0), (10.0, 14.0));
+
+        // Outliers on both ends: fences (4, 24) drop -50 and 200, and the
+        // fenced extremes are the inlier ends.
+        let s = [
+            -50.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 200.0,
+        ];
+        assert_eq!(tukey_trim(&s, 0.0), (1, 10));
+        assert_eq!(fenced_extremes(&s, 0.0), (10.0, 18.0));
+
+        // Constant set: IQR = 0 collapses the fences onto the value; every
+        // sample equals it, so both trim and extremes keep all of it, with
+        // and without the one-tick floor.
+        let s = [7.0; 8];
+        assert_eq!(fenced_extremes(&s, 0.0), (7.0, 7.0));
+        assert_eq!(fenced_extremes(&s, 1.0), (7.0, 7.0));
+
+        // Guards: empty input, single sample.
+        assert_eq!(fenced_extremes(&[], 1.0), (0.0, 0.0));
+        assert_eq!(fenced_extremes(&[42.0], 0.0), (42.0, 42.0));
+    }
+
+    #[test]
     fn t_interval_matches_published_tables() {
         // Critical values for two-sided confidence 0.90 / 0.95 / 0.99,
         // five significant digits, across df 1..30.
@@ -723,5 +766,6 @@ mod tests {
         assert!(mad(&s).is_nan());
         let _ = tukey_fences(&s, 1.0);
         let _ = tukey_trim(&s, 1.0);
+        let _ = fenced_extremes(&s, 1.0);
     }
 }

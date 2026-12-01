@@ -10,6 +10,17 @@ pub struct Estimate {
     pub median: f64,
     /// Median absolute deviation scaled by 1.4826 (robust spread signal).
     pub mad: f64,
+    /// Lowest raw per-iteration sample, ns. The least-contaminated single
+    /// wall-clock number hyperfine reports as its `min` column.
+    pub min: f64,
+    /// Highest raw per-iteration sample, ns.
+    pub max: f64,
+    /// Lowest kept sample inside the Tukey fences, ns
+    /// (pytest-benchmark's `ld15iqr`): a robust extreme that keeps the
+    /// fences instead of deleting data.
+    pub fenced_lo: f64,
+    /// Highest kept sample inside the Tukey fences, ns (`hd15iqr`).
+    pub fenced_hi: f64,
     /// Confidence interval on the mean, `(lo, hi)`.
     pub ci: (f64, f64),
     /// Confidence level in `[0, 1]`.

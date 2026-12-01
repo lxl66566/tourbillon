@@ -35,6 +35,10 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
             "mean": estimate.mean,
             "median": estimate.median,
             "mad": estimate.mad,
+            "min": estimate.min,
+            "max": estimate.max,
+            "fenced_lo": estimate.fenced_lo,
+            "fenced_hi": estimate.fenced_hi,
             "ci": [estimate.ci.0, estimate.ci.1],
             "confidence": estimate.confidence,
             "trimmed": estimate.trimmed,
@@ -184,7 +188,8 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     let config_hash = ConfigHash(parse_hex128(get_str(value, "config_hash")?)?);
     let iters = get_u64(value, "iters")?;
     let ns = get_u64_vec(value, "samples")?;
-    let estimate = parse_estimate(get_obj(value, "estimate")?)?;
+    let samples = SampleSet { iters, ns };
+    let estimate = parse_estimate(get_obj(value, "estimate")?, &samples)?;
     let note = parse_note(get_str(value, "note")?)?;
     // Optional since schema version 1: absent on entries that clone
     // nothing (by-ref shared input included); a non-number value reads
@@ -202,7 +207,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     Ok(StoredResult {
         outcome: BenchOutcome {
             estimate,
-            samples: SampleSet { iters, ns },
+            samples,
             note,
             clone_share,
             kernel_share,
@@ -215,15 +220,48 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     })
 }
 
-fn parse_estimate(value: &serde_json::Value) -> FieldResult<Estimate> {
-    Ok(Estimate {
+fn parse_estimate(value: &serde_json::Value, samples: &SampleSet) -> FieldResult<Estimate> {
+    let mut estimate = Estimate {
         mean: get_f64(value, "mean")?,
         median: get_f64(value, "median")?,
         mad: get_f64(value, "mad")?,
+        min: 0.0,
+        max: 0.0,
+        fenced_lo: 0.0,
+        fenced_hi: 0.0,
         ci: get_ci(value, "ci")?,
         confidence: get_f64(value, "confidence")?,
         trimmed: get_usize(value, "trimmed")?,
-    })
+    };
+    // The extreme fields (raw min/max, Tukey-fenced ld15iqr/hd15iqr) are
+    // additive: records written before they existed carry none of the
+    // four, and the persisted raw samples reproduce them — samples are
+    // untrimmed, so the raw extremes are exact and the fenced ones
+    // recompute with no IQR floor (the one-tick floor is measured machine
+    // state, not persisted, and only guards constant-sample degeneracy).
+    let extremes = [
+        get_f64(value, "min").ok(),
+        get_f64(value, "max").ok(),
+        get_f64(value, "fenced_lo").ok(),
+        get_f64(value, "fenced_hi").ok(),
+    ];
+    match extremes {
+        [Some(min), Some(max), Some(fenced_lo), Some(fenced_hi)] => {
+            estimate.min = min;
+            estimate.max = max;
+            estimate.fenced_lo = fenced_lo;
+            estimate.fenced_hi = fenced_hi;
+        },
+        _ => {
+            (
+                estimate.min,
+                estimate.max,
+                estimate.fenced_lo,
+                estimate.fenced_hi,
+            ) = crate::engine::sample_extremes(samples, 0.0);
+        },
+    }
+    Ok(estimate)
 }
 
 fn parse_comparison(value: &serde_json::Value) -> FieldResult<StoredComparison> {
@@ -441,6 +479,10 @@ mod tests {
                     mean: 12.5,
                     median: 12.4,
                     mad: 0.3,
+                    min: 12.125,
+                    max: 12.875,
+                    fenced_lo: 12.125,
+                    fenced_hi: 12.875,
                     ci: (12.1, 12.9),
                     confidence: 0.95,
                     trimmed: 3,
@@ -486,6 +528,48 @@ mod tests {
         } else {
             base
         }
+    }
+
+    #[test]
+    fn extreme_fields_round_trip_and_backfill_from_raw_samples() {
+        let stored = fixture_result(false);
+        let value = result_to_json(&stored);
+        assert_eq!(value["estimate"]["min"], 12.125);
+        assert_eq!(value["estimate"]["max"], 12.875);
+        assert_eq!(value["estimate"]["fenced_lo"], 12.125);
+        assert_eq!(value["estimate"]["fenced_hi"], 12.875);
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+
+        // A record written before the extreme fields existed loads without
+        // breaking: the raw samples backfill the extremes. The sample set
+        // is the fixture's — per-iteration 12.125..12.875 ns, no outliers,
+        // so the fences span everything and fenced equals raw.
+        let mut value = result_to_json(&stored);
+        value["estimate"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| !matches!(key.as_str(), "min" | "max" | "fenced_lo" | "fenced_hi"));
+        let parsed = result_from_json(&value).expect("parse");
+        let estimate = &parsed.outcome.estimate;
+        assert_eq!(estimate.min, 12.125);
+        assert_eq!(estimate.max, 12.875);
+        assert_eq!(estimate.fenced_lo, 12.125);
+        assert_eq!(estimate.fenced_hi, 12.875);
+
+        // A record with an outlier: the backfilled raw extremes keep it,
+        // the fenced ones (ld15iqr/hd15iqr) stay on the inlier ends.
+        let mut outlier = fixture_result(false);
+        outlier.outcome.samples.ns = vec![100, 101, 99, 102, 98, 100, 103, 400];
+        let mut value = result_to_json(&outlier);
+        value["estimate"]
+            .as_object_mut()
+            .expect("object")
+            .retain(|key, _| !matches!(key.as_str(), "min" | "max" | "fenced_lo" | "fenced_hi"));
+        let estimate = &result_from_json(&value).expect("parse").outcome.estimate;
+        assert_eq!(estimate.min, 12.25);
+        assert_eq!(estimate.max, 50.0);
+        assert_eq!(estimate.fenced_lo, 12.25);
+        assert_eq!(estimate.fenced_hi, 12.875);
     }
 
     #[test]

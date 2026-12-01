@@ -67,6 +67,7 @@ Run with `cargo bench --features bench`. An empty registry on a plain run means 
 Default stopping rule: CI half-width below 2% of the mean at 95% confidence. Sampling time scales quadratically — roughly 4x per halving of the target: ±2% takes ~25 samples on a quiet machine, ±1% ~100, ±0.5% ~400.
 
 - ±2% is for everyday development data. Do not treat it as publish-grade.
+- The stopping rules peek at the CI after every batch of 4, so the interval is conditional on the stopping rule: batch granularity bounds the peeking, it does not remove it (nanobench's simulation of the same problem: 92.9% coverage for stopping on one growing sample vs 96.0% for two-stage pilot+discard at a nominal 95%). Publish-grade work pairs `--precision 1` with the comparison confirmation draw; pilot-then-discard is a documented candidate, not shipped.
 - Pre-release and publish-grade benchmarking requires manually tightening precision: `cargo bench -- --precision 1` (or `0.5`), budgeting the quadratic time cost.
 - Detecting ≈1% changes is the compare flow's job, not solo's: `--compare latest` interleaves the cached baseline executable with the candidate, canceling machine drift, and reaches 1% in ~1 s per bench. The same property holds inside one binary for two different implementations via `ab_pair`.
 - `--noise-threshold` (default 1%) is the practical-significance band for verdicts, independent of sampling precision.

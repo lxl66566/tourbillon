@@ -221,6 +221,7 @@ cargo bench -- --compare latest --json report.json --quiet
 
 - **Benchmark contract**: Everything inside the bench body is timed. Pass inputs and outputs through `std::hint::black_box`, and keep work deterministic for fair A/B pairing.
 - **Precision vs. comparison**: The default `--precision 2` (±2%) targets fast daily runs. Pass `--precision 1` (or `0.5`) when you need tighter solo estimates. To detect small (~1%) changes, use `--compare` instead of raising solo precision.
+- **CI coverage under sequential stopping**: Sampling stops the moment the CI looks tight, checked after every batch of 4 samples, so the reported interval is conditional on the stopping rule. Batch granularity bounds the peeking but does not remove it (nanobench's simulation of the same problem: 92.9% actual coverage for stopping on one growing sample, 96.0% for two-stage pilot+discard, at a nominal 95%). For publish-grade numbers, use `--precision 1` and, for comparisons, the confirmation draw; a pilot-then-discard mode is a documented candidate, not shipped.
 - **Local cache**: History lives in your machine's user cache directory, keyed by workspace path and binary fingerprint. Cross-machine comparisons are rejected, and upgrading `tourbillon` invalidates older caches. By default the newest 8 executables are kept (`--gc`); if a baseline executable has been pruned, `--compare` falls back to stored samples and marks the result as low-confidence.
 
 ## Documentation

@@ -134,6 +134,10 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
             "mean_ns": estimate.mean,
             "median_ns": estimate.median,
             "mad_ns": estimate.mad,
+            "min_ns": estimate.min,
+            "max_ns": estimate.max,
+            "fenced_lo_ns": estimate.fenced_lo,
+            "fenced_hi_ns": estimate.fenced_hi,
             "ci": [estimate.ci.0, estimate.ci.1],
             "confidence": estimate.confidence,
             "trimmed": estimate.trimmed,
@@ -390,6 +394,10 @@ mod tests {
             mean: 890.1,
             median: 890.0,
             mad: 1.2,
+            min: 880.0,
+            max: 905.0,
+            fenced_lo: 883.0,
+            fenced_hi: 899.0,
             ci: (885.0, 896.0),
             confidence: 0.95,
             trimmed: 2,
@@ -485,6 +493,10 @@ mod tests {
         assert_eq!(results[0]["estimate"]["mean_ns"], 890.1);
         assert_eq!(results[0]["estimate"]["ci"][0], 885.0);
         assert_eq!(results[0]["estimate"]["trimmed"], 2);
+        assert_eq!(results[0]["estimate"]["min_ns"], 880.0);
+        assert_eq!(results[0]["estimate"]["max_ns"], 905.0);
+        assert_eq!(results[0]["estimate"]["fenced_lo_ns"], 883.0);
+        assert_eq!(results[0]["estimate"]["fenced_hi_ns"], 899.0);
         assert!(
             results[0].get("comparison").is_none(),
             "solo rows carry no comparison"

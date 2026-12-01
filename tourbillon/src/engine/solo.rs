@@ -124,15 +124,19 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
 }
 
 /// Trimmed point estimate and t-interval over per-iteration times (DESIGN
-/// section 4.2). Returns the estimate and the kept (post-trim) sample
-/// count; raw untrimmed samples stay with the caller. `iqr_floor_ns` is
-/// one measured timer tick, so sub-resolution noise on constant samples
-/// cannot collapse the Tukey fences.
+/// section 4.2), plus the raw and Tukey-fenced sample extremes. Returns
+/// the estimate and the kept (post-trim) sample count; raw untrimmed
+/// samples stay with the caller. `iqr_floor_ns` is one measured timer
+/// tick, so sub-resolution noise on constant samples cannot collapse the
+/// Tukey fences.
 fn estimate(ns: &[u64], iters: u64, confidence: f64, iqr_floor_ns: f64) -> (Estimate, usize) {
     let mut per_iter: Vec<f64> = ns.iter().map(|&t| t as f64 / iters as f64).collect();
     per_iter.sort_by(f64::total_cmp);
     let (lo, hi) = stats::tukey_trim(&per_iter, iqr_floor_ns);
     let kept = &per_iter[lo..hi];
+    // Raw and fenced extremes (ld15iqr/hd15iqr): computed from the
+    // already-sorted full set, so trimming and extremes share the fences.
+    let (fenced_lo, fenced_hi) = stats::fenced_extremes(&per_iter, iqr_floor_ns);
     let mut acc = stats::Welford::new();
     acc.extend(kept);
     let mean = acc.mean();
@@ -148,6 +152,10 @@ fn estimate(ns: &[u64], iters: u64, confidence: f64, iqr_floor_ns: f64) -> (Esti
             mean,
             median: stats::median(kept),
             mad: stats::mad(kept),
+            min: per_iter.first().copied().unwrap_or_default(),
+            max: per_iter.last().copied().unwrap_or_default(),
+            fenced_lo,
+            fenced_hi,
             ci,
             confidence,
             trimmed: ns.len() - kept.len(),
@@ -258,6 +266,14 @@ mod tests {
         assert_close(outcome.estimate.mean, 1500.0, 1e-15);
         assert_eq!(outcome.estimate.mad, 0.0);
         assert_eq!(outcome.estimate.trimmed, 0);
+        assert_eq!(
+            (outcome.estimate.min, outcome.estimate.max),
+            (1500.0, 1500.0)
+        );
+        assert_eq!(
+            (outcome.estimate.fenced_lo, outcome.estimate.fenced_hi),
+            (1500.0, 1500.0)
+        );
     }
 
     #[test]
@@ -346,5 +362,11 @@ mod tests {
         let half = (outcome.estimate.ci.1 - outcome.estimate.ci.0) / 2.0;
         assert!(half < 0.02 * outcome.estimate.mean);
         assert!(outcome.estimate.median < 1300.0);
+        // Extremes: raw min/max span the outliers, fenced extremes stay on
+        // the inlier ends (ld15iqr/hd15iqr).
+        assert_eq!(outcome.estimate.min, 1000.0);
+        assert_eq!(outcome.estimate.max, 5000.0);
+        assert_eq!(outcome.estimate.fenced_lo, 1000.0);
+        assert_eq!(outcome.estimate.fenced_hi, 1300.0);
     }
 }
