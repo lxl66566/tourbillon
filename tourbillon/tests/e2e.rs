@@ -245,6 +245,10 @@ fn run_tests() -> i32 {
             rerun_remeasures_only_matching,
         ),
         (
+            "filtered_run_keeps_full_plan_in_meta",
+            filtered_run_keeps_full_plan_in_meta,
+        ),
+        (
             "compare_latest_replays_interleave",
             compare_latest_replays_interleave,
         ),
@@ -256,6 +260,10 @@ fn run_tests() -> i32 {
         (
             "removed_baseline_rows_list_ghost_benches",
             removed_baseline_rows_list_ghost_benches,
+        ),
+        (
+            "compare_rejects_plan_disagreement_in_worker_handshake",
+            compare_rejects_plan_disagreement_in_worker_handshake,
         ),
         ("regressed_verdict_exits_one", regressed_verdict_exits_one),
     ];
@@ -372,6 +380,27 @@ fn rerun_remeasures_only_matching() {
         let expected = if id.contains("takes_n") { "measured" } else { "cached" };
         assert_eq!(result["provenance"], expected, "{id}");
     }
+}
+
+fn filtered_run_keeps_full_plan_in_meta() {
+    let ws = TempWorkspace::new("meta-plan");
+    assert_success(&ws.run(&[]));
+    // A filtered run must not rewrite the run's identity down to the
+    // selection: `meta.json` describes the binary's full plan, so
+    // run summaries and compare's removed-row detection keep seeing
+    // every bench.
+    assert_success(&ws.run(&["takes_n"]));
+    let meta_text =
+        std::fs::read_to_string(ws.run_dir().join("meta.json")).expect("read meta.json");
+    let meta: serde_json::Value = serde_json::from_str(&meta_text).expect("parse meta.json");
+    let ids: HashSet<&str> = meta["bench_ids"]
+        .as_array()
+        .expect("bench_ids array")
+        .iter()
+        .map(|id| id.as_str().expect("string id"))
+        .collect();
+    let expected: HashSet<&str> = ALL_IDS.iter().copied().collect();
+    assert_eq!(ids, expected);
 }
 
 fn compare_latest_replays_interleave() {
@@ -531,4 +560,57 @@ fn removed_baseline_rows_list_ghost_benches() {
     let text = stdout(&out);
     assert!(text.contains("ghost/bench"), "{text}");
     assert!(text.contains("removed"), "{text}");
+}
+
+fn compare_rejects_plan_disagreement_in_worker_handshake() {
+    let ws = TempWorkspace::new("plan-guard");
+    assert_success(&ws.run(&[]));
+    // Corrupt the recorded baseline plan so id-based index resolution
+    // addresses a different body than the cached executable serves
+    // (swap plan indexes 3 and 4 — the programmatic `prog`/
+    // `setup_bench` pair, the deterministic tail of the plan; static
+    // registration order is linker-dependent). This is the state a plan
+    // change between two builds produces on the baseline side. The
+    // pre-fix code borrowed the candidate's plan index for the baseline
+    // worker and had no identity check, so a plan disagreement silently
+    // timed wrong bodies and fabricated verdicts; with the guard it can
+    // never reach the pairing loop.
+    let meta_path = ws.run_dir().join("meta.json");
+    let meta_text = std::fs::read_to_string(&meta_path).expect("read meta.json");
+    let mut meta: serde_json::Value = serde_json::from_str(&meta_text).expect("parse meta.json");
+    meta["bench_ids"]
+        .as_array_mut()
+        .expect("bench_ids array")
+        .swap(3, 4);
+    std::fs::write(
+        &meta_path,
+        serde_json::to_string_pretty(&meta).expect("serialize meta"),
+    )
+    .expect("write meta.json");
+    let out = ws.run(&["--compare", "latest", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    for result in &results_of(&doc) {
+        let id = result["id"].as_str().expect("id");
+        // Benches whose recorded position shifted resolve into the
+        // wrong body: the handshake guard rejects the pairing and the
+        // comparison falls back to the labeled cross-session samples
+        // instead of fabricating a verdict. Unshifted benches keep
+        // replay interleave.
+        let expected = if id == "prog" || id == "setup_bench" {
+            "loaded_cross_session"
+        } else {
+            "replay_interleave"
+        };
+        assert_eq!(
+            result["comparison"]["mode"].as_str().expect("mode"),
+            expected,
+            "{result}"
+        );
+    }
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("falling back to a cross-session comparison"),
+        "the fallback must be announced:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

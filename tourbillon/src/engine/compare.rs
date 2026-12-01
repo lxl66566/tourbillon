@@ -24,7 +24,11 @@ use crate::{
 pub const WORKER_ARG: &str = "__tourbillon-worker";
 
 /// Line-JSON protocol version, exchanged in both directions at startup.
-const PROTOCOL_VERSION: u64 = 1;
+/// Version 2 adds the canonical bench id to the `hello` handshake: each
+/// side verifies it, so a plan index can never silently address the
+/// wrong bench body (DESIGN section 5.1). A version mismatch selects
+/// the loaded fallback, never an unverified pairing.
+const PROTOCOL_VERSION: u64 = 2;
 
 /// One environment override applied to a spawned worker: set `key` to
 /// `value`, or remove `key` from the child's environment when `value`
@@ -99,9 +103,16 @@ pub struct Worker {
 impl Worker {
     /// Spawn a worker subprocess for one side of a comparison. The child
     /// runs `exe` in worker mode for the benchmark at `bench_index` and
-    /// must complete the version handshake before the endpoint is usable.
-    /// `env` overrides the child's environment (see [`WorkerEnv`]).
-    pub fn spawn(exe: &Path, bench_index: usize, env: &[WorkerEnv]) -> Result<Worker, Error> {
+    /// must complete the version and bench-id handshake before the
+    /// endpoint is usable: the child serves the body of `bench_id`, and a
+    /// desynced index is rejected instead of silently pairing wrong
+    /// bodies. `env` overrides the child's environment (see [`WorkerEnv`]).
+    pub fn spawn(
+        exe: &Path,
+        bench_index: usize,
+        bench_id: &str,
+        env: &[WorkerEnv],
+    ) -> Result<Worker, Error> {
         let mut command = Command::new(exe);
         command
             .arg(WORKER_ARG)
@@ -137,7 +148,7 @@ impl Worker {
             .spawn(move || read_loop(stdout, &tx))
             // worker is dropped on the error path, killing the child.
             .map_err(Error::from)?;
-        worker.handshake()?;
+        worker.handshake(bench_id)?;
         Ok(worker)
     }
 
@@ -150,18 +161,19 @@ impl Worker {
         Error::Worker(format!("worker {}: {msg}", self.label))
     }
 
-    fn handshake(&mut self) -> Result<(), Error> {
+    fn handshake(&mut self, bench_id: &str) -> Result<(), Error> {
         self.send(&json!({
             "type": Msg::Hello.to_wire(),
             "version": PROTOCOL_VERSION,
+            "bench_id": bench_id,
         }))?;
         let reply = self.recv()?;
         let ok = reply.get("type").and_then(Value::as_str) == Some(Msg::Hello.to_wire())
-            && reply.get("version").and_then(Value::as_u64) == Some(PROTOCOL_VERSION);
+            && reply.get("version").and_then(Value::as_u64) == Some(PROTOCOL_VERSION)
+            && reply.get("bench_id").and_then(Value::as_str) == Some(bench_id);
         if !ok {
             return Err(Error::Protocol(format!(
-                "worker {}: hello handshake mismatch: {reply}",
-                self.label
+                "hello handshake mismatch for bench `{bench_id}`: {reply}"
             )));
         }
         Ok(())
@@ -281,15 +293,22 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<io::Result<Str
 /// line-JSON commands from `reader`, execute them against the bench body
 /// `f`, write one line-JSON reply per command to `writer`.
 ///
-/// Commands: `hello` (version handshake, first), `probe {slice_ns}`,
-/// `run {iters}`, `ping`; `done` or EOF ends the loop with Ok. An
-/// unknown or malformed command gets an error reply and aborts with Err,
-/// so a desynced parent can never hang the child. The probe doubles as
-/// warm-up (DESIGN section 4.1): its timing rounds run `f` before the
-/// paired samples start.
+/// `bench_id` is the canonical id of the served bench: the `hello`
+/// handshake must address exactly that id, so a parent passing a wrong
+/// plan index is rejected here instead of serving the wrong body. A
+/// mismatch aborts with Err and an error reply, so a desynced parent can
+/// never hang the child.
+///
+/// Commands: `hello {version, bench_id}` (version and bench-id
+/// handshake, first), `probe {slice_ns}`, `run {iters}`, `ping`; `done`
+/// or EOF ends the loop with Ok. An unknown or malformed command gets an
+/// error reply and aborts with Err. The probe doubles as warm-up (DESIGN
+/// section 4.1): its timing rounds run `f` before the paired samples
+/// start.
 pub fn worker_serve(
     mut reader: impl BufRead,
     mut writer: impl Write,
+    bench_id: &str,
     f: BenchFn<'_>,
 ) -> Result<(), Error> {
     // Timing closure around the erased body, mirroring the solo flow.
@@ -302,7 +321,8 @@ pub fn worker_serve(
     };
     let mut line = String::new();
 
-    // Version handshake, both directions, before any command.
+    // Version and bench-id handshake, both directions, before any
+    // command.
     match read_command(&mut reader, &mut line) {
         Ok(None) => return Ok(()), // EOF: parent closed the stream
         Ok(Some(cmd)) => {
@@ -314,6 +334,18 @@ pub fn worker_serve(
                     format!("hello handshake mismatch: {cmd}"),
                 ));
             }
+            match cmd.get("bench_id").and_then(Value::as_str) {
+                Some(addressed) if addressed == bench_id => {},
+                addressed => {
+                    return Err(serve_error(
+                        &mut writer,
+                        format!(
+                            "bench id mismatch: handshake addresses {addressed:?}, this worker \
+                             serves `{bench_id}`"
+                        ),
+                    ));
+                },
+            }
         },
         Err(err) => return Err(serve_error(&mut writer, err.to_string())),
     }
@@ -322,6 +354,7 @@ pub fn worker_serve(
         &json!({
             "type": Msg::Hello.to_wire(),
             "version": PROTOCOL_VERSION,
+            "bench_id": bench_id,
         }),
     )?;
 
@@ -729,9 +762,9 @@ mod tests {
 
     /// Run the serve loop over an in-memory command script; returns the
     /// reply lines and the loop result.
-    fn serve(script: &str, f: BenchFn<'_>) -> (Vec<Value>, Result<(), Error>) {
+    fn serve(script: &str, bench_id: &str, f: BenchFn<'_>) -> (Vec<Value>, Result<(), Error>) {
         let mut out = Vec::new();
-        let result = worker_serve(Cursor::new(script.to_owned()), &mut out, f);
+        let result = worker_serve(Cursor::new(script.to_owned()), &mut out, bench_id, f);
         let replies: Vec<Value> = String::from_utf8(out)
             .expect("serve wrote utf-8")
             .lines()
@@ -747,17 +780,20 @@ mod tests {
     #[test]
     fn serve_handshake_probe_run_done() {
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":1}\n",
+            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",
             "{\"type\":\"probe\",\"slice_ns\":1000}\n",
             "{\"type\":\"run\",\"iters\":3}\n",
             "{\"type\":\"done\"}\n",
         );
         let mut body = || {};
-        let (replies, result) = serve(script, &mut body);
+        let (replies, result) = serve(script, "prog", &mut body);
         result.expect("serve ended cleanly on done");
         assert_eq!(replies.len(), 3);
         assert_eq!(kind(&replies[0]), "hello");
-        assert_eq!(replies[0]["version"], 1);
+        assert_eq!(replies[0]["version"], 2);
+        // The hello reply identifies the served bench, so the parent can
+        // verify the pairing (DESIGN section 5.1).
+        assert_eq!(replies[0]["bench_id"], "prog");
         assert_eq!(kind(&replies[1]), "probe_result");
         // A no-op body reports sub-microsecond timings, so the probe
         // clamps to the minimum and picks one iteration.
@@ -769,12 +805,12 @@ mod tests {
     #[test]
     fn serve_ping_then_eof() {
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":1}\n",
+            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",
             "{\"type\":\"ping\"}\n",
             "{\"type\":\"ping\"}\n",
         );
         let mut body = || {};
-        let (replies, result) = serve(script, &mut body);
+        let (replies, result) = serve(script, "prog", &mut body);
         result.expect("serve ended cleanly on EOF");
         assert_eq!(replies.len(), 3);
         assert_eq!(kind(&replies[1]), "pong");
@@ -784,11 +820,11 @@ mod tests {
     #[test]
     fn serve_rejects_unknown_command() {
         let script = concat!(
-            "{\"type\":\"hello\",\"version\":1}\n",
+            "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"prog\"}\n",
             "{\"type\":\"bogus\"}\n",
         );
         let mut body = || {};
-        let (replies, result) = serve(script, &mut body);
+        let (replies, result) = serve(script, "prog", &mut body);
         let Err(Error::Worker(msg)) = &result else {
             panic!("expected a worker error, got {result:?}");
         };
@@ -798,9 +834,9 @@ mod tests {
 
     #[test]
     fn serve_rejects_version_mismatch() {
-        let script = "{\"type\":\"hello\",\"version\":2}\n";
+        let script = "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}\n";
         let mut body = || {};
-        let (replies, result) = serve(script, &mut body);
+        let (replies, result) = serve(script, "prog", &mut body);
         let Err(Error::Worker(msg)) = &result else {
             panic!("expected a worker error, got {result:?}");
         };
@@ -809,10 +845,28 @@ mod tests {
     }
 
     #[test]
+    fn serve_rejects_wrong_bench_id() {
+        // A parent addressing a different bench id must never get this
+        // worker's body: the guard is what makes a desynced plan index a
+        // loud failure instead of a silently mispaired comparison.
+        let script = "{\"type\":\"hello\",\"version\":2,\"bench_id\":\"other/bench\"}\n";
+        let mut body = || {};
+        let (replies, result) = serve(script, "prog", &mut body);
+        let Err(Error::Worker(msg)) = &result else {
+            panic!("expected a worker error, got {result:?}");
+        };
+        assert!(msg.contains("bench id mismatch"), "{msg}");
+        assert!(msg.contains("other/bench"), "{msg}");
+        assert!(msg.contains("prog"), "{msg}");
+        assert_eq!(kind(replies.last().expect("error reply written")), "error");
+        assert!(replies.len() == 1, "no hello reply before the guard fires");
+    }
+
+    #[test]
     fn serve_rejects_malformed_json() {
         let script = "this is not json\n";
         let mut body = || {};
-        let (replies, result) = serve(script, &mut body);
+        let (replies, result) = serve(script, "prog", &mut body);
         let Err(Error::Worker(msg)) = &result else {
             panic!("expected a worker error, got {result:?}");
         };

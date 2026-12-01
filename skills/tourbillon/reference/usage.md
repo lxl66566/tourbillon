@@ -126,7 +126,7 @@ fn main() {
 
 - `bench_fn(id, f)`: `f` is one execution of the body.
 - `bench_with_setup(id, setup, routine)`: `setup` runs once outside the timing loop; each timed call receives a `black_box`ed clone of its output, so the input type must be `Clone + 'static`.
-- Programmatic benches run after statically registered ones. The plan order must be identical on every execution of the binary: comparison workers are spawned as child processes that re-run the same entry point and are addressed by plan index. Never make programmatic registration depend on environment state or randomness.
+- Programmatic benches run after statically registered ones. The plan must be identical on every execution of the binary: comparison workers are spawned as child processes that re-run the same entry point, are addressed by plan index, and verify the served bench id in the handshake. Never make programmatic registration depend on environment state or randomness.
 
 ## Benching private code in `src/`
 
@@ -191,10 +191,12 @@ Results live in a machine-local cache, never in `target/` or the repo:
 
 ```
 <user cache>/tourbillon/workspaces/<ws-key>/runs/<fingerprint>/
-  meta.json                 run identity: argv, session times, bench id list
+  meta.json                 run identity: argv, session times, full-plan bench id list
   results/<bench-key>.json   one file per bench: raw samples, estimate, duration
   bin/bench-exec            cached executable copy, for replay interleave
 ```
+
+- `meta.json` describes the run's binary, not the last invocation: `bench_ids` is the full plan, and a filtered run never rewrites it down to the selection (the selection stays recoverable from `argv`).
 
 - `ws-key` derives from the workspace root's absolute path; linked git worktrees share the main repo's history. Moving the workspace orphans the history.
 - `fingerprint` is a normalized self-hash of the bench binary (volatile PE/ELF/Mach-O fields masked so rebuilds hash identically when code is identical).
@@ -222,7 +224,7 @@ cargo bench -- --compare latest --json - > after.json
 
 What happens per bench:
 
-1. Benches are paired by canonical id. Ids present only in the current run render as added rows; ids only in the baseline render as removed rows.
+1. Benches are paired by canonical id: the baseline worker's plan index is resolved from the baseline run's recorded plan, never borrowed from the candidate's, and both workers identify the served bench in the `hello` handshake. Inserting or removing benches between builds is therefore safe — shifted ids re-pair correctly, ids present only in the current run render as added rows, ids only in the baseline render as removed rows, and a recorded plan that disagrees with the cached baseline binary downgrades that bench to the loaded fallback with a warning instead of mispairing bodies.
 2. If the baseline's executable copy still exists in the cache, comparison runs as **replay interleave**: the current binary spawns two worker children over stdio pipes — a copy of itself and the cached baseline executable — and samples them in lock-step, alternating which side goes first per pair. Each side probes its own binary and both use the smaller iteration count. Per-pair differences feed a t-interval.
 3. Otherwise comparison falls back to **loaded mode**: stored raw samples vs a fresh run, Welch t-interval, labeled `cross-session, low-confidence` in the table and JSON. Cross-machine or cross-workspace fingerprints are listed, never compared.
 

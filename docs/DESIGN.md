@@ -117,11 +117,13 @@ Two modes, by precedence:
 1. **Replay interleave** (primary): both sides execute in the same seconds. The current binary is the parent orchestrator; it spawns (a) a copy of itself and (b) the cached baseline executable, each as `__tourbillon_worker` with an RPC channel on stdin/stdout. Both children share the flow: probe → fixed `iters = min(cand_probe, base_probe).max(1)` (each side probes its own binary) → lock-step alternated sampling. Per pair: parent tells side A `sample`, waits for the time, tells side B, waits — order alternates A,B / B,A per pair to cancel order asymmetry (tango proposed, never implemented). Child returns per-sample wall ns; the parent never measures.
 2. **Loaded comparison** (fallback): when the baseline executable is not cached (gc'd, cross-workspace, or `--no-replay`), compare stored raw samples against the fresh run with a Welch t-interval, labeled `cross-session, low-confidence` in every report surface. No attempt to fake drift cancellation.
 
-The comparison targets a previously measured fingerprint: `--compare <fp-prefix>` (or `--compare latest`). Benchmarks are paired by canonical id; ids present on only one side are listed as added/removed, not compared.
+The comparison targets a previously measured fingerprint: `--compare <fp-prefix>` (or `--compare latest`). Benchmarks are paired by canonical id; ids present on only one side are listed as added/removed, not compared. The baseline side's plan index is resolved by canonical id against the baseline run's recorded plan (`meta.json` bench_ids, section 6.3), never borrowed from the candidate, so a plan change between builds re-pairs by id instead of mispairing by position.
 
 ### 5.1 Worker RPC
 
 Line-JSON over stdio (parent → child: `probe`, `run {index, iters, batches...}`, `ping`; child → parent: `probe_result`, `sample {ns}`, `done`). The parent stops issuing `run` when the stopping rule fires and sends `done`; a child crash or read timeout aborts the comparison with a diagnostic. The protocol version is exchanged at startup; mismatch → fallback path with a warning.
+
+Identity guard (protocol version 2): the `hello` handshake carries the canonical bench id in both directions and each side verifies it against its own plan, so a plan index that addresses the wrong bench body is rejected before any sampling instead of silently pairing two different bodies. Any handshake disagreement — plan change, stale plan record, older protocol — downgrades the bench to the loaded fallback with a warning.
 
 ### 5.2 Pairing
 
@@ -174,7 +176,7 @@ Machine-local user cache (Windows `%LOCALAPPDATA%`, elsewhere `XDG_CACHE_HOME` o
     bin/bench-exec                         cached executable copy (for replay interleave)
 ```
 
-`meta.json` (versioned, `schema_version: 1`): fingerprint, harness version, `rustc -vV`, target triple, profile flags if observable, `Cargo.lock` hash if present, argv, session start/end, host info (CPU model string, OS version), list of benchmark ids. All annotations are informational, never part of any key.
+`meta.json` (versioned, `schema_version: 1`): fingerprint, harness version, `rustc -vV`, target triple, profile flags if observable, `Cargo.lock` hash if present, argv, session start/end, host info (CPU model string, OS version), list of benchmark ids of the binary's full plan, independent of any run filter (the selection is recoverable from argv). All annotations are informational, never part of any key.
 
 `results/<bench-key>.json` (versioned): canonical bench id, config_hash, iters_per_sample, raw samples `u64[]` (untrimmed), estimate (trimmed mean, median, MAD, CI lo/hi/level, trimmed count), duration, wall start. For compare runs: both raw sample vectors, paired diffs summary, verdict. Unknown schema versions on read → treat as absent and re-measure (safe direction).
 
@@ -190,7 +192,7 @@ Results JSON: kept forever (KB-scale per benchmark). Executable copies: keep the
 
 ### 6.6 Comparison semantics
 
-`--compare <fp-prefix|latest>`: resolve the fingerprint (prefix must be unique; ambiguous prefix lists candidates and exits non-zero). If `bin/bench-exec` exists for it and the protocol versions match → replay interleave. Otherwise → loaded comparison with the cross-session caveat, which must appear in both the table and the JSON (`"confidence": "low"`). Cross-workspace or cross-machine fingerprints are listed but not compared.
+`--compare <fp-prefix|latest>`: resolve the fingerprint (prefix must be unique; ambiguous prefix lists candidates and exits non-zero). If `bin/bench-exec` exists for it and the protocol versions match → replay interleave, with the baseline worker's plan index resolved by canonical id from the baseline run's recorded `bench_ids` (sections 5.1 and 6.3). Otherwise → loaded comparison with the cross-session caveat, which must appear in both the table and the JSON (`"confidence": "low"`). Cross-workspace or cross-machine fingerprints are listed but not compared.
 
 ## 7. Reports (impl-output)
 
@@ -239,10 +241,10 @@ Engine API (impl-core provides):
 pub fn measure(meta: &BenchMeta, f: BenchFn, cfg: &MeasureConfig) -> BenchOutcome;
 pub fn compare_live(a_child: Worker, b_child: Worker, cfg: &MeasureConfig) -> Result<ComparisonOutcome, Error>;
 pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> ComparisonOutcome;
-pub fn worker_serve(reader: impl std::io::BufRead, writer: impl std::io::Write, f: BenchFn) -> Result<(), Error>;
+pub fn worker_serve(reader: impl std::io::BufRead, writer: impl std::io::Write, bench_id: &str, f: BenchFn) -> Result<(), Error>;
 ```
 
-`worker_serve` is the child-side loop of the compare protocol: it reads line-JSON commands (`probe`, `run`) and executes them against `f`, so the worker loop stays inside the engine while dispatch (argument parsing, registry lookup) stays in `main()`. `compare_loaded` computes the cross-session fallback (Welch t-interval on stored vs fresh samples) and returns `mode: LoadedCrossSession`. `meta` in `measure` is used only for diagnostics/notes today but keeps the door open for per-bench config.
+`worker_serve` is the child-side loop of the compare protocol: it reads line-JSON commands (`probe`, `run`) and executes them against `f`, so the worker loop stays inside the engine while dispatch (argument parsing, registry lookup) stays in `main()`. The `bench_id` parameter is the canonical id of the bench being served, verified in the `hello` handshake (section 5.1), so a parent addressing the wrong plan index is rejected instead of serving the wrong body. `compare_loaded` computes the cross-session fallback (Welch t-interval on stored vs fresh samples) and returns `mode: LoadedCrossSession`. `meta` in `measure` is used only for diagnostics/notes today but keeps the door open for per-bench config.
 
 History consumption contract (impl-output provides, main loop consumes):
 

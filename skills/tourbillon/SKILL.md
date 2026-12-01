@@ -72,7 +72,8 @@ Default stopping rule: CI half-width below 2% of the mean at 95% confidence. Sam
 Results persist in a machine-local cache keyed by a normalized self-hash fingerprint of the bench binary: `<user cache>/tourbillon/workspaces/<ws-key>/runs/<fingerprint>/`. Linked git worktrees share one history tree (ws-key derives from the main repo root).
 
 - Same binary bytes + same measurement config → auto-cached, never re-measured. Interrupted runs resume per bench.
-- `--compare latest` or `--compare <fp-prefix>`: replay interleave re-runs the cached baseline executable interleaved with the candidate (drift-canceling). If the cached binary was pruned, falls back to stored-sample comparison labeled cross-session, low-confidence.
+- `--compare latest` or `--compare <fp-prefix>`: replay interleave re-runs the cached baseline executable interleaved with the candidate (drift-canceling). If the cached binary was pruned, falls back to stored-sample comparison labeled cross-session, low-confidence. Pairing is by bench id: the baseline side's plan index is resolved from the baseline's recorded plan and verified in the worker handshake, so inserting or removing benches between builds is safe — shifted ids re-pair correctly, new ids render as added, missing ones as removed, and any disagreement downgrades to a warned cross-session comparison instead of mispairing.
+- Run metadata (`meta.json`) records the binary's full bench plan, not a filtered selection; filters never rewrite it.
 - Exit codes: 0 normal (unchanged verdicts included), 1 any `regressed` verdict, 2 usage/IO error.
 - Measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are part of the cache key: changing them re-measures. Analysis-only knobs never do; raw samples are stored so analysis can be recomputed.
 - `--gc <n>` prunes cached baseline binaries, keeping the newest n (default 8).

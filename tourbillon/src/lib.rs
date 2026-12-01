@@ -245,10 +245,13 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
     };
     let mut body = (bench.start)();
     // stdin/stdout are the parent's pipes (DESIGN section 5.1): the serve
-    // loop reads commands from stdin and writes replies to stdout.
+    // loop reads commands from stdin and writes replies to stdout. The
+    // bench id is part of the handshake, so a parent addressing the
+    // wrong plan index is rejected instead of serving the wrong body.
     match engine::worker_serve(
         std::io::stdin().lock(),
         std::io::stdout().lock(),
+        &bench.meta.id,
         &mut *body,
     ) {
         Ok(()) => 0,
@@ -292,10 +295,13 @@ fn plan_benches(builder: Option<RegistryBuilder>) -> Vec<PlannedBench> {
 /// when `--compare` is requested, then report the TUI table and/or the
 /// JSON run document.
 fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
-    // Baseline-only benches are resolved against the full plan, so a
+    // The plan, not the filtered selection, is the run's identity: it is
+    // what `meta.json` records (so run summaries describe the full plan)
+    // and what baseline-only benches are resolved against, so a
     // positional filter does not fabricate `removed` rows.
-    let plan_ids: std::collections::HashSet<String> =
-        benches.iter().map(|bench| bench.meta.id.clone()).collect();
+    let plan_ids: Vec<String> = benches.iter().map(|bench| bench.meta.id.clone()).collect();
+    let plan_id_set: std::collections::HashSet<&str> =
+        plan_ids.iter().map(String::as_str).collect();
     let selected: Vec<PlannedBench> = benches
         .into_iter()
         .filter(|bench| selected_by(cli, &bench.meta.id))
@@ -435,14 +441,13 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>) -> i32 {
         (Some(target), Some(history)) => history
             .run_bench_ids(&target.fp)
             .into_iter()
-            .filter(|id| !plan_ids.contains(id))
+            .filter(|id| !plan_id_set.contains(id.as_str()))
             .collect(),
         _ => Vec::new(),
     };
 
     if let Some((history, fp)) = history.as_ref().zip(fp) {
-        let bench_ids = results.iter().map(|(meta, _)| meta.id.clone()).collect();
-        persist_run(history, fp, exe.as_deref(), session_start, bench_ids, cli);
+        persist_run(history, fp, exe.as_deref(), session_start, plan_ids, cli);
     }
 
     // Any regressed verdict exits 1 (DESIGN section 9).
@@ -523,10 +528,23 @@ struct CompareTarget {
     /// Cached baseline executable for replay interleave; `None` selects
     /// the loaded cross-session fallback.
     exe: Option<std::path::PathBuf>,
+    /// Bench ids recorded in the baseline run's `meta.json`: the baseline
+    /// binary's plan in dispatch order. The baseline worker's plan index
+    /// is resolved by id against this list, so a plan change between
+    /// builds can never mispair two different bench bodies.
+    bench_ids: Vec<String>,
     /// Candidate executable and fingerprint: worker spawn source and the
     /// `a` side label.
     cand_exe: std::path::PathBuf,
     cand_fp: history::Fingerprint,
+}
+
+impl CompareTarget {
+    /// Baseline-side plan index for `id`, resolved against the recorded
+    /// baseline plan.
+    fn base_index(&self, id: &str) -> Option<usize> {
+        self.bench_ids.iter().position(|bench| bench == id)
+    }
 }
 
 /// Resolve `--compare <fp-prefix|latest>` into a [`CompareTarget`].
@@ -551,6 +569,7 @@ fn compare_target(
     let fp = history.resolve_compare(spec)?;
     Ok(CompareTarget {
         exe: history.cached_executable(&fp),
+        bench_ids: history.run_bench_ids(&fp),
         fp,
         cand_exe: cand_exe.to_owned(),
         cand_fp,
@@ -559,12 +578,20 @@ fn compare_target(
 
 /// Compare one bench against its stored baseline entry (DESIGN sections 5
 /// and 6.6): replay interleave when the baseline executable is cached,
-/// otherwise the loaded cross-session fallback. A protocol version
-/// mismatch downgrades to the fallback with a warning (DESIGN 5.1).
-/// `worker_env` overrides apply to the candidate worker only, so the
-/// replayed baseline keeps the parent's environment; they have no
-/// effect in the loaded fallback, where the candidate side is the
-/// parent's own fresh run.
+/// otherwise the loaded cross-session fallback.
+///
+/// The baseline worker's plan index is resolved by canonical id against
+/// the baseline run's recorded plan, never borrowed from the candidate:
+/// a plan change between builds must re-pair by id, not mispair by
+/// position. Both workers then identify the served bench in the `hello`
+/// handshake (DESIGN section 5.1), so a desynced index is rejected loudly.
+/// A protocol mismatch — including a bench the recorded plan does not
+/// list, or a plan that disagrees with the cached executable — downgrades
+/// to the loaded fallback with a warning (DESIGN 5.1), never to an
+/// unverified pairing. `worker_env` overrides apply to the candidate
+/// worker only, so the replayed baseline keeps the parent's environment;
+/// they have no effect in the loaded fallback, where the candidate side
+/// is the parent's own fresh run.
 fn compare_bench(
     target: &CompareTarget,
     meta: &BenchMeta,
@@ -582,21 +609,35 @@ fn compare_bench(
     let Some(base_exe) = &target.exe else {
         return Ok(loaded());
     };
-    let cand = engine::Worker::spawn(&target.cand_exe, meta.index, worker_env)?;
-    let base = engine::Worker::spawn(base_exe, meta.index, &[])?;
-    let comparison = match engine::compare_live(cand, base, cfg) {
-        Ok(mut comparison) => {
-            comparison.a = target.cand_fp.to_hex();
-            comparison.b = target.fp.to_hex();
-            comparison
-        },
+    let Some(base_index) = target.base_index(&meta.id) else {
+        eprintln!(
+            "warning: baseline run does not list `{}` in its plan; falling back to a \
+             cross-session comparison",
+            meta.id
+        );
+        return Ok(loaded());
+    };
+    // Both workers identify the served bench in the hello handshake
+    // (DESIGN section 5.1). A protocol mismatch — a desynced plan, a
+    // baseline built by an older protocol — falls back to the labeled
+    // loaded comparison with a warning instead of failing the run;
+    // wrong bodies can never reach the pairing loop.
+    let live = || -> Result<ComparisonOutcome, Error> {
+        let cand = engine::Worker::spawn(&target.cand_exe, meta.index, &meta.id, worker_env)?;
+        let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[])?;
+        let mut comparison = engine::compare_live(cand, base, cfg)?;
+        comparison.a = target.cand_fp.to_hex();
+        comparison.b = target.fp.to_hex();
+        Ok(comparison)
+    };
+    Ok(match live() {
+        Ok(comparison) => comparison,
         Err(Error::Protocol(msg)) => {
             eprintln!("warning: {msg}; falling back to a cross-session comparison");
             loaded()
         },
         Err(err) => return Err(err),
-    };
-    Ok(comparison)
+    })
 }
 
 /// Comparison table rows (DESIGN section 5): both-sided rows with their
@@ -635,7 +676,9 @@ fn rerun_matches(cli: &cli::Cli, id: &str) -> bool {
 
 /// End-of-run bookkeeping (DESIGN sections 6.3-6.5): `meta.json`, the
 /// cached executable copy for replay interleave, and opportunistic bin
-/// gc. Warnings only: cache problems never fail a run.
+/// gc. Warnings only: cache problems never fail a run. `bench_ids`
+/// records the full plan, independent of the run's filter, so the run
+/// summary describes the binary's whole bench list.
 fn persist_run(
     history: &history::History,
     fp: history::Fingerprint,
