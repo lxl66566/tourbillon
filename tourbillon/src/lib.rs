@@ -1527,7 +1527,9 @@ fn settle(
 /// processes of this binary, so the placement of the two bodies is a
 /// fresh address-space draw instead of the parent's. A duplicated
 /// pair spawns one worker per copy of each arm, so the redraw cycles
-/// the same copy sweep as the first draw (DESIGN section 5.3). The
+/// the same copy sweep as the first draw (DESIGN section 5.3); an
+/// unduplicated pair passes no copy key, so the workers serve the
+/// plain dyn-dispatched body — the same shape the first draw ran. The
 /// workers share one random-length layout pad (`pad_len`), like any
 /// other draw.
 fn redraw_pair(
@@ -1539,7 +1541,12 @@ fn redraw_pair(
 ) -> Result<AbOutcome, Error> {
     let exe = std::env::current_exe()?;
     let spawn = |meta: &BenchMeta, copy: usize| -> Result<engine::Worker, Error> {
-        engine::Worker::spawn(&exe, meta.index, &meta.id, &[], pad_len, Some(copy))
+        // `copies < 2` runs the pair unduplicated, matching the first
+        // draw's plain-body shape; a copy key would route the worker
+        // through a `body_copy` instantiation the first draw never
+        // measured, a shape change unrelated to layout.
+        let arm_copy = (copies >= 2).then_some(copy);
+        engine::Worker::spawn(&exe, meta.index, &meta.id, &[], pad_len, arm_copy)
     };
     let cand = (0..copies)
         .map(|k| spawn(candidate, k))

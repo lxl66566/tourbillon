@@ -8,7 +8,12 @@
 //! base, never the intra-image address relationship of the two arms. A
 //! duplicated pair samples that component by compiling each arm into
 //! [`MAX_LAYOUT_COPIES`] physically distinct code copies and measuring
-//! pair `i` at copy `i % copies` of both arms.
+//! pair `i` at copy `i % copies` of both arms. Each copy carries a
+//! K-scaled inline padding block (never executed), so the copies' code
+//! sizes differ per index and the address relationship between the two
+//! arms' measured copies varies across the sweep; copies of a uniform
+//! size would sit at one fixed stride and keep the two arms' relative
+//! geometry constant at every copy, sampling absolute placement only.
 //!
 //! The copies are monomorphizations of [`body_copy`]/[`body_copy_mut`]
 //! over a const copy index: LLVM inlines the concrete arm closure into
@@ -98,6 +103,12 @@ macro_rules! copy_dispatch {
 }
 pub(crate) use copy_dispatch;
 
+/// Byte length of copy `K`'s inline padding (a const fn, so the array
+/// length may scale with the const generic index).
+/// Byte length of one inline padding block; `pad_len` is the module
+/// constant the padding below repeats per copy index.
+const PAD_BLOCK: usize = 16;
+
 /// Copy-specific cold callee keeping the copies' code distinct (see the
 /// [module docs](self)); never runs.
 #[cold]
@@ -106,9 +117,77 @@ fn copy_marker<const K: usize>() -> ! {
     panic!("layout copy {K} marker must never run")
 }
 
+/// One inline 16-byte padding block of a copy's never-taken branch
+/// (see `copy_padding`).
+macro_rules! padding_block {
+    () => {{
+        let mut block = [0u8; PAD_BLOCK];
+        black_box(&mut block);
+    }};
+}
+
+/// Per-copy alignment padding (module docs): expands to `k` inline
+/// 16-byte blocks, so the copy's never-taken branch — and with it the
+/// copy's code size — grows with the copy index. Matching the const
+/// generic index folds to one arm per monomorphization, exactly like
+/// `copy_dispatch`; indexes at or above the maximum pad nothing.
+macro_rules! copy_padding {
+    ($k:expr) => {
+        match $k {
+            0 => {},
+            1 => {
+                padding_block!();
+            },
+            2 => {
+                padding_block!();
+                padding_block!();
+            },
+            3 => {
+                padding_block!();
+                padding_block!();
+                padding_block!();
+            },
+            4 => {
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+            },
+            5 => {
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+            },
+            6 => {
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+            },
+            7 => {
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+                padding_block!();
+            },
+            _ => {},
+        }
+    };
+}
+
 /// One physically distinct copy of a read-only arm body: the concrete
 /// closure inlines into this monomorphization, and the never-taken
 /// marker branch keeps the copy's code (and so its address) unique.
+/// The per-copy padding in the same branch grows the copy's code size
+/// with its index, varying the address distance to the other arm's
+/// copy of the same index (see the [module docs](self)).
 #[inline(never)]
 pub(crate) fn body_copy<const K: usize, I, F>(f: &F, x: &I)
 where
@@ -117,13 +196,14 @@ where
 {
     f(black_box(x));
     if black_box(false) {
+        copy_padding!(K);
         copy_marker::<K>();
     }
 }
 
 /// One physically distinct copy of an in-place-mutating arm body (the
 /// `ab_pair_mut` form): the input arrives by value, like the plain arm
-/// body.
+/// body. Carries the same per-copy padding as [`body_copy`].
 #[inline(never)]
 pub(crate) fn body_copy_mut<const K: usize, I, F>(f: &F, x: I)
 where
@@ -132,6 +212,7 @@ where
 {
     f(black_box(x));
     if black_box(false) {
+        copy_padding!(K);
         copy_marker::<K>();
     }
 }
@@ -213,6 +294,38 @@ mod tests {
         // The worker process of a plain (unduplicated) draw runs with the
         // key unset in its own environment.
         assert_eq!(arm_copy_from_env(), None);
+    }
+
+    #[test]
+    fn copy_bodies_vary_the_relative_geometry_across_copies() {
+        // The sweep must sample the two arms' relative geometry, their
+        // address distance included: without the per-copy padding the
+        // copies sit at one fixed stride and the distance stays
+        // constant, so every measured pair would share one link-time
+        // relationship and the sweep would move absolute addresses
+        // only. Two distinct closures stand in for the two arms; the
+        // deltas are the address distances between their copy
+        // monomorphizations, computed from function pointers.
+        fn copy_addr<const K: usize, F: Fn(&u64) + 'static>(_: &F) -> usize {
+            body_copy::<K, u64, F> as *const () as usize
+        }
+        let candidate = |x: &u64| {
+            black_box(x.wrapping_add(1));
+        };
+        let baseline = |x: &u64| {
+            black_box(x.wrapping_sub(1));
+        };
+        let mut deltas = [0usize; MAX_LAYOUT_COPIES];
+        for (k, slot) in deltas.iter_mut().enumerate() {
+            *slot = copy_dispatch!(k, |K| {
+                copy_addr::<K, _>(&baseline).wrapping_sub(copy_addr::<K, _>(&candidate))
+            });
+        }
+        let distinct = deltas.iter().collect::<std::collections::HashSet<_>>();
+        assert!(
+            distinct.len() >= 2,
+            "every copy shares one relative geometry: {deltas:?}"
+        );
     }
 
     #[test]

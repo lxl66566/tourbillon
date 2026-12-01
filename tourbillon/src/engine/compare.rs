@@ -950,12 +950,14 @@ pub fn compare_live_copies(
         base_children.len(),
         "both arms carry one worker per copy"
     );
-    let min_timing = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
     let probe_side = |children: &mut Vec<Worker>, label: &str| -> Result<u64, Error> {
         let mut iters = u64::MAX;
         for (copy, child) in children.iter_mut().enumerate() {
             child.set_label(&format!("{label}/copy{copy}"));
-            iters = iters.min(child.probe(cfg.slice_ns, min_timing)?);
+            // The raw clock granularity: the worker's probe applies the
+            // timing clamp itself, so passing an already-clamped floor
+            // here would clamp twice on a fine clock.
+            iters = iters.min(child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?);
         }
         Ok(iters.max(1))
     };
@@ -1008,11 +1010,13 @@ pub fn compare_arms(a: BenchFn<'_>, b: BenchFn<'_>, cfg: &MeasureConfig) -> AbOu
 /// lengths), and pair `i` measures copy `i % copies` of both arms, so
 /// the draw sweeps the placement fixed at link time while the loop
 /// stays interleaved and drift-cancelled. The arms probe their first
-/// copy independently (the warm-up covers the copy scale); an early
-/// change verdict waits until every copy holds at least two pairs, and
-/// stands unless a copy's CI excludes the pooled diff behind a
-/// tolerance-level percent disagreement. Label fields are left empty;
-/// the dispatch layer fills them.
+/// copy independently and then prime every copy once — the worker path
+/// probes every copy for the same reason — so copies 1..K-1 start
+/// steady instead of warming up inside the first sampling batch; an
+/// early change verdict waits until every copy holds at least two
+/// pairs, and stands unless a copy's CI excludes the pooled diff
+/// behind a tolerance-level percent disagreement. Label fields are
+/// left empty; the dispatch layer fills them.
 #[must_use]
 pub fn compare_arms_copies(
     mut cand: Vec<BenchFn<'_>>,
@@ -1036,6 +1040,17 @@ pub fn compare_arms_copies(
         cfg.slice_ns,
         min_timing,
     );
+    // Prime every copy once, like the worker path probes every copy:
+    // copies 1..K-1 otherwise start cold inside the first sampling
+    // batch, and their first pairs carry code-page and branch-state
+    // warm-up instead of steady-state time. One execution per copy
+    // settles that outside the measured pairs.
+    for body in &mut cand {
+        time_n(1, &mut **body);
+    }
+    for body in &mut base {
+        time_n(1, &mut **body);
+    }
     // Kernel-time window: the interleaved sampling, after the arm probes
     // (warm-up, DESIGN section 4.5).
     let usage_before = rusage::Snapshot::take();
@@ -1080,7 +1095,6 @@ fn pair_outcome(
         .iter()
         .chain(&stats.base_ns)
         .fold(0u64, |acc, ns| acc.saturating_add(*ns));
-    let (cand_mean, cand_ci) = cand_estimate(&stats.cand_ns, cand_iters, cfg.confidence);
     let (verdict, placement) = settle_copies(stats.verdict, &stats.copy_evidence, stats.diff_mean);
     let duplicated = copies >= 2;
     AbOutcome {
@@ -1089,8 +1103,8 @@ fn pair_outcome(
         baseline: String::new(),
         cand_iters,
         base_iters,
-        cand_mean,
-        cand_ci,
+        cand_mean: stats.cand_mean,
+        cand_ci: stats.cand_ci,
         diff_mean: stats.diff_mean,
         pct: percent(stats.diff_mean, stats.base_mean),
         ci: stats.ci,
@@ -1108,24 +1122,6 @@ fn pair_outcome(
             rusage::kernel_share(before, rusage::Snapshot::take(), sampled_wall_ns)
         }),
     }
-}
-
-/// Candidate per-iteration mean and t-interval over the raw pair
-/// samples, normalized by the candidate's iteration count.
-fn cand_estimate(cand_ns: &[u64], cand_iters: u64, confidence: f64) -> (f64, (f64, f64)) {
-    let mut cand_acc = stats::Welford::new();
-    cand_acc.extend(
-        &cand_ns
-            .iter()
-            .map(|&ns| ns as f64 / cand_iters.max(1) as f64)
-            .collect::<Vec<f64>>(),
-    );
-    let mean = cand_acc.mean();
-    let ci = match stats::t_interval(mean, cand_acc.variance(), cand_acc.count(), confidence) {
-        Ok(ci) => ci,
-        Err(_) => (mean, mean),
-    };
-    (mean, ci)
 }
 
 /// Cross-session fallback comparison (DESIGN section 5, loaded mode):
@@ -1217,8 +1213,14 @@ pub(super) struct PairStats {
     /// Mean per-iteration diff (candidate minus baseline), ns.
     pub diff_mean: f64,
     pub ci: (f64, f64),
-    /// Baseline per-iteration mean over the pairs, ns.
+    /// Baseline per-iteration mean over the kept pairs (the same kept
+    /// set that trims `diff_mean`), ns.
     pub base_mean: f64,
+    /// Candidate per-iteration mean over the kept pairs, ns.
+    pub cand_mean: f64,
+    /// t-interval on `cand_mean`, `(lo, hi)`; the point pair when fewer
+    /// than two kept pairs give an interval.
+    pub cand_ci: (f64, f64),
     pub pairs: usize,
     pub cand_ns: Vec<u64>,
     pub base_ns: Vec<u64>,
@@ -1266,7 +1268,6 @@ fn pair_loop(
     let mut d: Vec<f64> = Vec::new();
     let mut a_ns: Vec<u64> = Vec::new();
     let mut b_ns: Vec<u64> = Vec::new();
-    let mut cand_acc = stats::Welford::new();
     let mut base_acc = stats::Welford::new();
     // Per-copy accumulators of a duplicated draw (DESIGN section 5.3):
     // the diff and baseline means of each copy feed the per-copy evidence
@@ -1306,7 +1307,6 @@ fn pair_loop(
             d.push(diff);
             a_ns.push(pair.cand_ns);
             b_ns.push(pair.base_ns);
-            cand_acc.push(pair.cand_ns as f64 / div_cand);
             base_acc.push(pair.base_ns as f64 / div_base);
             if let Some((diff_acc, base_acc)) = copy_diff
                 .get_mut(pair.copy)
@@ -1342,6 +1342,27 @@ fn pair_loop(
         }
     };
     let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, iqr_floor_ns);
+    // Trimmed per-arm means over the kept set (DESIGN 5.3): the kept
+    // pairs that trim the diff also trim the candidate and baseline
+    // means, so an outlying pair leaves all three together instead of
+    // widening the candidate interval and skewing the percent
+    // denominator while the diff was already trimmed.
+    let kept = kept_by_diff_trim(&d, iqr_floor_ns);
+    let mut cand_kept = stats::Welford::new();
+    let mut base_kept = stats::Welford::new();
+    for &i in &kept {
+        cand_kept.push(a_ns[i] as f64 / div_cand);
+        base_kept.push(b_ns[i] as f64 / div_base);
+    }
+    let cand_mean = cand_kept.mean();
+    let cand_ci =
+        match stats::t_interval(cand_mean, cand_kept.variance(), cand_kept.count(), cfg.confidence)
+        {
+            Ok(ci) => ci,
+            // Fewer than two kept pairs: the interval is undefined, the
+            // point pair stands.
+            Err(_) => (cand_mean, cand_mean),
+        };
     let copy_evidence = copy_diff
         .iter()
         .zip(&copy_base)
@@ -1364,7 +1385,9 @@ fn pair_loop(
         inconclusive_reason: cap_hit.then_some(InconclusiveReason::Cap),
         diff_mean,
         ci,
-        base_mean: base_acc.mean(),
+        base_mean: base_kept.mean(),
+        cand_mean,
+        cand_ci,
         pairs: d.len(),
         cand_ns: a_ns,
         base_ns: b_ns,
@@ -1389,22 +1412,33 @@ fn assess(
     (verdict_from_ci(ci, threshold), ci, abs_base)
 }
 
-/// Point estimate and t-CI for the paired diffs. Up to `TRIM_MIN_PAIRS`
-/// raw diffs feed the interval; above that the diffs are symmetrically
-/// Tukey-trimmed, and both the reported mean and the CI use the trimmed
-/// set. `iqr_floor_ns` is the measured timer tick scaled to
+/// Indices of the pairs kept by the symmetric Tukey trim on the paired
+/// diffs (DESIGN section 5.3), sorted by their diff value: the kept
+/// pairs select the candidate and baseline means too, so the whole
+/// reported trio (cand mean, base mean, diff) rests on one kept set.
+/// Up to `TRIM_MIN_PAIRS` raw diffs feed the interval; above that the
+/// fences trim. `iqr_floor_ns` is the measured timer tick scaled to
 /// per-iteration units, so sub-resolution noise on near-constant diffs
 /// cannot collapse the fences.
+fn kept_by_diff_trim(d: &[f64], iqr_floor_ns: f64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..d.len()).collect();
+    order.sort_by(|&a, &b| d[a].total_cmp(&d[b]));
+    if d.len() > TRIM_MIN_PAIRS {
+        let sorted: Vec<f64> = order.iter().map(|&i| d[i]).collect();
+        let (lo, hi) = stats::tukey_trim(&sorted, iqr_floor_ns);
+        order.drain(hi..);
+        order.drain(..lo);
+    }
+    order
+}
+
+/// Point estimate and t-CI for the paired diffs over the kept set of
+/// [`kept_by_diff_trim`].
 fn diff_estimate(d: &[f64], confidence: f64, iqr_floor_ns: f64) -> (f64, (f64, f64)) {
-    let mut sorted = d.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let (lo, hi) = if sorted.len() > TRIM_MIN_PAIRS {
-        stats::tukey_trim(&sorted, iqr_floor_ns)
-    } else {
-        (0, sorted.len())
-    };
+    let kept = kept_by_diff_trim(d, iqr_floor_ns);
+    let kept_values: Vec<f64> = kept.iter().map(|&i| d[i]).collect();
     let mut acc = stats::Welford::new();
-    acc.extend(&sorted[lo..hi]);
+    acc.extend(&kept_values);
     let mean = acc.mean();
     let ci = match stats::t_interval(mean, acc.variance(), acc.count(), confidence) {
         Ok(ci) => ci,
@@ -2233,6 +2267,39 @@ mod tests {
         let mut src = MockSource::cycling(vec![(1000, 1000); 4], 5);
         let out = pair_loop(&mut src, 1, 1, 5, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.copy_evidence.len(), 4, "copy 4 stays unmeasured");
+    }
+
+    #[test]
+    fn kept_trim_selects_the_whole_reported_trio() {
+        // Twenty pairs with one outlying pair (candidate 60x, baseline
+        // 2x): the trim on the paired diffs selects the kept set, and
+        // the candidate and baseline means rest on the same kept pairs,
+        // so the outlier leaves the trio together instead of widening
+        // the candidate interval and skewing the percent denominator
+        // while the diff was already trimmed. A zero noise band keeps
+        // the CI straddling, so the loop runs to the source end and the
+        // final estimates tell the kept set apart.
+        let jitter = [100i64, -100, 0, 0];
+        let mut pairs: Vec<(u64, u64)> = (0..20)
+            .map(|i| (1000u64.saturating_add_signed(jitter[i % 4]), 1000))
+            .collect();
+        pairs[7] = (60_000, 2000);
+        let mut src = MockSource::new(pairs);
+        let zero_band = MeasureConfig {
+            noise_threshold: 0.0,
+            ..cfg(u64::MAX)
+        };
+        let out = pair_loop(&mut src, 1, 1, 1, &zero_band).unwrap();
+        assert_eq!(out.pairs, 20);
+        // The kept set excludes the outlier pair on every side.
+        assert_close(out.cand_mean, 1000.0, 1e-12);
+        assert_close(out.base_mean, 1000.0, 1e-12);
+        assert!(out.diff_mean.abs() < 1e-9, "diff_mean {}", out.diff_mean);
+        assert!(out.cand_ci.1 - out.cand_ci.0 > 0.0, "kept pairs jitter");
+        // At or below the trim threshold every pair is kept, so short
+        // runs report raw means.
+        let kept = kept_by_diff_trim(&[1.0, 2.0, 3.0], 0.0);
+        assert_eq!(kept, vec![0, 1, 2]);
     }
 
     #[test]
