@@ -40,9 +40,19 @@ pub const WORKER_ARG: &str = "__tourbillon-worker";
 /// pairing.
 const PROTOCOL_VERSION: u64 = 3;
 
+/// Prefix of the harness's internal worker environment keys: the layout
+/// copy selector (`layout::ARM_COPY_KEY`), the layout pad
+/// ([`LAYOUT_PAD_KEY`]), and the RPC framing token ([`RPC_TOKEN_KEY`]).
+/// `--worker-env` rejects it — these keys steer the harness's own
+/// machinery (a user override of the copy key would silently shift a
+/// solo arm to a different code copy, of the pad a drawn stack
+/// placement), so they are reserved, and only the spawn sites set them.
+pub const INTERNAL_ENV_PREFIX: &str = "__TOURBILLON_";
+
 /// Internal environment key carrying the per-spawn RPC framing token
-/// (see [`Frame`]). Like the layout-pad key, it is never routed through
-/// the public [`WorkerEnv`] API.
+/// (see [`Frame`]). Like the layout-pad key, it is reserved by
+/// [`INTERNAL_ENV_PREFIX`] and never routed through the public
+/// [`WorkerEnv`] API.
 const RPC_TOKEN_KEY: &str = "__TOURBILLON_RPC_TOKEN";
 
 /// Hex digits of a framing token.
@@ -142,8 +152,8 @@ pub struct WorkerEnv {
 
 /// Internal environment key carrying the random layout pad on spawned
 /// workers. Never routed through the public [`WorkerEnv`] API: the pad
-/// is applied by the spawn sites after the user overrides, and the
-/// `__TOURBILLON_` prefix cannot collide with a sane `--worker-env` key.
+/// is applied by the spawn sites after the user overrides, and the key
+/// is reserved by [`INTERNAL_ENV_PREFIX`].
 const LAYOUT_PAD_KEY: &str = "__TOURBILLON_LAYOUT_PAD";
 
 /// Maximum layout pad length in bytes: one page, the placement-relevant
@@ -193,9 +203,26 @@ impl LayoutPadRng {
     }
 }
 
-/// Parent-side reply timeout. Exceeding it means the child crashed or
-/// hung; aborting beats waiting (DESIGN section 3).
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum per-reply timeout for a spawned worker: a floor that keeps
+/// a misconfigured run from timing out in seconds on a normal machine
+/// while [`worker_read_timeout`] scales above it with the knobs.
+const READ_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
+
+/// Per-reply timeout for a spawned worker, derived from the
+/// measurement config: a single sample can legitimately exceed a fixed
+/// 30 s when `--slice` or `--max-time` is raised, and a run that
+/// parses those knobs must not kill its own workers mid-sample.
+/// `max(30 s, 8 x slice, max_time / 4)` — one probe sequence (up to six
+/// slice-scale rounds) or one quarter of a sample's worst-case budget
+/// all fit inside it.
+#[must_use]
+pub fn worker_read_timeout(cfg: &MeasureConfig) -> Duration {
+    let scaled_ns = cfg
+        .slice_ns
+        .saturating_mul(8)
+        .max(cfg.max_time_ns / 4);
+    READ_TIMEOUT_FLOOR.max(Duration::from_nanos(scaled_ns))
+}
 
 /// RPC message discriminants (DESIGN section 5.1). Plain strings on the
 /// wire; the enum keeps command dispatch exhaustive at compile time.
@@ -251,6 +278,9 @@ pub struct Worker {
     replies: mpsc::Receiver<Line>,
     label: String,
     token: String,
+    /// Per-reply timeout, set at spawn from the measurement config
+    /// (see [`worker_read_timeout`]).
+    read_timeout: Duration,
     /// Whether the handshake completed: after it, unframed lines are
     /// stray worker output only (see [`recv`]).
     handshaked: bool,
@@ -268,6 +298,7 @@ impl Worker {
     /// `arm_copy` selects the layout copy of a duplicated A/B pair arm the
     /// child serves (DESIGN section 5.3) — `None` serves the plain body,
     /// and the two workers of an unduplicated draw pass the same `None`.
+    /// `read_timeout` bounds each reply wait (see [`worker_read_timeout`]).
     pub fn spawn(
         exe: &Path,
         bench_index: usize,
@@ -275,6 +306,7 @@ impl Worker {
         env: &[WorkerEnv],
         pad_len: Option<u16>,
         arm_copy: Option<usize>,
+        read_timeout: Duration,
     ) -> Result<Worker, Error> {
         let mut command = worker_command(exe, bench_index, env, pad_len, arm_copy);
         let frame = Frame::new();
@@ -290,6 +322,7 @@ impl Worker {
             replies,
             label: exe.display().to_string(),
             token: frame.token().to_owned(),
+            read_timeout,
             handshaked: false,
         };
         // Watchdog: a dedicated reader thread turns blocking pipe reads
@@ -347,10 +380,13 @@ impl Worker {
 
     fn recv(&mut self) -> Result<Value, Error> {
         loop {
-            let line = match self.replies.recv_timeout(READ_TIMEOUT) {
+            let line = match self.replies.recv_timeout(self.read_timeout) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(self.fail(format!("no reply within {} s", READ_TIMEOUT.as_secs())));
+                    return Err(self.fail(format!(
+                        "no reply within {:?}",
+                        self.read_timeout
+                    )));
                 },
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(
@@ -443,8 +479,32 @@ impl Worker {
     }
 }
 
+/// Grace window a dropped worker gets to exit on its own after `done`
+/// before it is killed: an orderly serve-loop exit closes its streams
+/// and releases its process state, so SIGKILL is reserved for
+/// stragglers, never the normal path.
+const DROP_GRACE: Duration = Duration::from_millis(100);
+
 impl Drop for Worker {
     fn drop(&mut self) {
+        // Normal path: the worker finished its serve loop (or crashed)
+        // and exits on its own within the grace window; kill only what
+        // the window cannot confirm. The detached reader thread parks
+        // until the stdout pipe closes — a grandchild that inherited
+        // the worker's stdout keeps it open — and outlives this Drop
+        // until the parent process exits. That is harmless: the
+        // replies channel is gone, so nothing reads the thread's
+        // output, and the leak is bounded by the process lifetime.
+        let deadline = Instant::now() + DROP_GRACE;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                },
+                Ok(None) => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1136,9 +1196,10 @@ fn pair_outcome(
 /// count, the comparable volume. The sides may have been measured with
 /// different iteration counts; `iters` in the outcome reports the
 /// candidate's. Fewer than two samples on either side degenerate the
-/// interval to the point difference, and an interval overlapping the
-/// noise band has no verdict: there is no further sampling to sharpen
-/// it, so both report `Inconclusive`.
+/// interval to the point difference, which carries no spread evidence
+/// and therefore no verdict; an interval overlapping the noise band has
+/// no verdict either: there is no further sampling to sharpen it, so
+/// both report `Inconclusive`.
 #[must_use]
 pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> ComparisonOutcome {
     let per_iter = |set: &SampleSet| {
@@ -1159,7 +1220,16 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
     };
     let base_mean = base.mean();
     let threshold = cfg.noise_threshold * base_mean.abs();
-    let verdict = verdict_from_ci(ci, threshold).unwrap_or(Verdict::Inconclusive);
+    // A degenerate point interval (a single sample on a side, or zero
+    // variance) reads as a definite verdict under the CI rule, but the
+    // point difference carries no spread evidence. One sample per side
+    // stays inconclusive; more samples with a genuinely constant clock
+    // are evidence and verdict by sign.
+    let verdict = if cand.count() < 2 || base.count() < 2 {
+        Verdict::Inconclusive
+    } else {
+        verdict_from_ci(ci, threshold).unwrap_or(Verdict::Inconclusive)
+    };
     ComparisonOutcome {
         a: String::new(),
         b: String::new(),
@@ -1550,9 +1620,17 @@ const CONFIRM_BUDGET_DIVISOR: u64 = 4;
 
 /// Fixed spawn-cost floor added to the first draw's wall time in the
 /// confirmation budget: the redraw pays two process spawns (exec,
-/// dynamic linking, plan construction, handshake) on top of the
-/// repeated measurement.
+/// dynamic linking, plan construction, handshake) per copy on top of
+/// the repeated measurement.
 const SPAWN_FLOOR_NS: u64 = 30_000_000;
+
+/// Probe-cost floor per copy in slice multiples: a redraw re-probes
+/// every worker, and one probe costs up to the priming round plus five
+/// doubling rounds, each at `slice_ns` scale — two arms per copy. With
+/// this floor in the budget, a raised `--slice` can no longer make the
+/// projected draw cost (probes scale with it) outgrow the actual draw
+/// while the budget still projects it as free.
+const PROBE_FLOOR_SLICES: u64 = 6;
 
 /// Magnitude tolerance of the confirmation: the two draws agree when
 /// `|pct1 - pct2| <= CONFIRM_MAGNITUDE_TOL * max(|pct1|, |pct2|)`
@@ -1582,9 +1660,11 @@ const CONFIRM_MAGNITUDE_TOL: f64 = 0.5;
 /// The returned record tells what happened ([`Confirmation`]); the caller
 /// derives the settled verdict from it. `None` means no confirmation was
 /// attempted. Each redraw costs about the first draw plus two process
-/// spawns per copy — a duplicated pair redraws through one worker pair
-/// per copy — so the whole sequence runs only while `draws` times that
-/// projected cost stays within `max_time_ns / CONFIRM_BUDGET_DIVISOR`:
+/// spawns per copy and one probe sequence per copy of both arms — a
+/// duplicated pair redraws through one worker pair per copy, and every
+/// worker re-probes before sampling — so the whole sequence runs only
+/// while `draws` times that projected cost stays within
+/// `max_time_ns / CONFIRM_BUDGET_DIVISOR`:
 /// light bodies always confirm, and an expensive draw keeps its
 /// single-draw verdict instead of multiplying a long measurement. The
 /// rule is all-or-nothing: the requested draw count runs in full or the
@@ -1602,8 +1682,17 @@ pub fn confirm_verdict(
     if !matches!(first, Verdict::Improved | Verdict::Regressed) || draws == 0 {
         return None;
     }
-    let spawn_floor_ns = SPAWN_FLOOR_NS.saturating_mul(copies.max(1) as u64);
-    let per_draw_ns = first_cost_ns.saturating_add(spawn_floor_ns);
+    let copies = copies.max(1) as u64;
+    let spawn_floor_ns = SPAWN_FLOOR_NS.saturating_mul(copies);
+    // Every redraw probes every copy of both arms before sampling.
+    let probe_floor_ns = cfg
+        .slice_ns
+        .saturating_mul(PROBE_FLOOR_SLICES)
+        .saturating_mul(2)
+        .saturating_mul(copies);
+    let per_draw_ns = first_cost_ns
+        .saturating_add(spawn_floor_ns)
+        .saturating_add(probe_floor_ns);
     if per_draw_ns.saturating_mul(draws as u64) > cfg.max_time_ns / CONFIRM_BUDGET_DIVISOR {
         return Some(Confirmation::Skipped);
     }
@@ -1770,6 +1859,13 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(kind(&replies[0]), "hello");
         assert_eq!(replies[0]["bench_id"], "prog");
+    }
+
+    #[test]
+    fn internal_env_keys_share_the_reserved_prefix() {
+        for key in [RPC_TOKEN_KEY, LAYOUT_PAD_KEY, ARM_COPY_KEY] {
+            assert!(key.starts_with(INTERNAL_ENV_PREFIX), "{key}");
+        }
     }
 
     #[test]
@@ -2509,6 +2605,30 @@ mod tests {
     }
 
     #[test]
+    fn worker_read_timeout_scales_with_the_knobs() {
+        // Default-scale knobs sit under the 30 s floor; a raised
+        // --slice stretches one probe sequence's worth of waiting, and a
+        // raised --max-time its quarter, so one legal sample can never
+        // be killed by the reply timeout.
+        let base = MeasureConfig {
+            slice_ns: 5_000_000,
+            max_time_ns: 10_000_000_000,
+            ..cfg(0)
+        };
+        assert_eq!(worker_read_timeout(&base), Duration::from_secs(30));
+        let big_slice = MeasureConfig {
+            slice_ns: 30_000_000_000,
+            ..base
+        };
+        assert_eq!(worker_read_timeout(&big_slice), Duration::from_secs(240));
+        let slow = MeasureConfig {
+            max_time_ns: 400_000_000_000,
+            ..base
+        };
+        assert_eq!(worker_read_timeout(&slow), Duration::from_secs(100));
+    }
+
+    #[test]
     fn confirm_verdict_spawn_floor_scales_with_copies() {
         // A duplicated redraw spawns one worker pair per copy, so the
         // budget gate adds the spawn floor per copy: the same first-draw
@@ -2529,7 +2649,54 @@ mod tests {
             29_999_999,
             1,
             1,
-            &cfg(240_000_000),
+            &cfg(260_000_000),
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.0,
+                    ci: (0.0, 2.0),
+                })
+            },
+        );
+        assert!(
+            matches!(attempted, Some(Confirmation::Confirmed { .. })),
+            "{attempted:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_verdict_budget_counts_the_redraw_probes() {
+        // Every redraw probes each copy of both arms before sampling,
+        // and one probe costs up to six slice-scale rounds: with a big
+        // slice, the probe floor alone can exceed the budget even
+        // though the first draw itself was cheap. The projected cost
+        // must count it, or a raised --slice would buy redraws whose
+        // probes do not fit.
+        let big_slice = MeasureConfig {
+            slice_ns: 100_000_000,
+            ..cfg(240_000_000)
+        };
+        let skipped = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            1,
+            1,
+            &big_slice,
+            || panic!("no confirmation draw"),
+        );
+        assert_eq!(skipped, Some(Confirmation::Skipped));
+        let small = MeasureConfig {
+            slice_ns: 1_000,
+            ..cfg(240_000_000)
+        };
+        let attempted = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            1,
+            1,
+            &small,
             || {
                 Ok(ConfirmDraw {
                     verdict: Verdict::Regressed,
@@ -2675,7 +2842,7 @@ mod tests {
             29_999_999,
             1,
             1,
-            &cfg(240_000_000),
+            &cfg(300_000_000),
             || {
                 Ok(ConfirmDraw {
                     verdict: Verdict::Unchanged,
@@ -2889,7 +3056,7 @@ mod tests {
             29_999_999,
             1,
             3,
-            &cfg(240_000_000),
+            &cfg(260_000_000),
             || panic!("no confirmation draw"),
         );
         assert_eq!(skipped, Some(Confirmation::Skipped));
@@ -3015,6 +3182,35 @@ mod tests {
         };
         let out = compare_loaded(&few, &b, &cfg(u64::MAX));
         assert_eq!(out.pairs, 4);
+    }
+
+    #[test]
+    fn loaded_single_sample_sides_stay_inconclusive() {
+        // One sample on either side degenerates the interval to the
+        // point difference: a point outside the noise band would read
+        // as a definite verdict with no spread evidence behind it, so a
+        // small-sample loaded comparison stays inconclusive, in both
+        // directions.
+        let single = SampleSet {
+            iters: 1,
+            ns: vec![2000],
+        };
+        let many = SampleSet {
+            iters: 1,
+            ns: vec![1000; 4],
+        };
+        let out = compare_loaded(&single, &many, &cfg(u64::MAX));
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        let out = compare_loaded(&many, &single, &cfg(u64::MAX));
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        // Two or more samples with a constant clock carry spread
+        // evidence; zero-variance intervals verdict by sign.
+        let steady = SampleSet {
+            iters: 1,
+            ns: vec![2000; 2],
+        };
+        let out = compare_loaded(&steady, &many, &cfg(u64::MAX));
+        assert_eq!(out.verdict, Verdict::Regressed);
     }
 
     #[test]

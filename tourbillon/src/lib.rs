@@ -1461,6 +1461,7 @@ fn compare_bench(
         // One pad length per draw, shared by both workers so the pair
         // stays fair.
         let pad_len = Some(layout_pad.next_pad_len());
+        let read_timeout = engine::worker_read_timeout(cfg);
         let cand = engine::Worker::spawn(
             &target.cand_exe,
             meta.index,
@@ -1468,8 +1469,17 @@ fn compare_bench(
             worker_env,
             pad_len,
             None,
+            read_timeout,
         )?;
-        let base = engine::Worker::spawn(base_exe, base_index, &meta.id, &[], pad_len, None)?;
+        let base = engine::Worker::spawn(
+            base_exe,
+            base_index,
+            &meta.id,
+            &[],
+            pad_len,
+            None,
+            read_timeout,
+        )?;
         let started = Instant::now();
         let mut comparison = engine::compare_live(cand, base, cfg)?;
         comparison.a = target.cand_fp.to_hex();
@@ -1565,13 +1575,14 @@ fn redraw_pair(
     pad_len: Option<u16>,
 ) -> Result<AbOutcome, Error> {
     let exe = std::env::current_exe()?;
+    let read_timeout = engine::worker_read_timeout(cfg);
     let spawn = |meta: &BenchMeta, copy: usize| -> Result<engine::Worker, Error> {
         // `copies < 2` runs the pair unduplicated, matching the first
         // draw's plain-body shape; a copy key would route the worker
         // through a `body_copy` instantiation the first draw never
         // measured, a shape change unrelated to layout.
         let arm_copy = (copies >= 2).then_some(copy);
-        engine::Worker::spawn(&exe, meta.index, &meta.id, &[], pad_len, arm_copy)
+        engine::Worker::spawn(&exe, meta.index, &meta.id, &[], pad_len, arm_copy, read_timeout)
     };
     let cand = (0..copies)
         .map(|k| spawn(candidate, k))

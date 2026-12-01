@@ -36,23 +36,29 @@ pub const MAX_LAYOUT_COPIES: usize = 8;
 /// Internal environment key selecting the layout copy a spawned worker
 /// serves (DESIGN section 5.3): the redraw spawn sites set it to one
 /// copy index, so a worker process serves that copy of a duplicated arm.
-/// The `__TOURBILLON_` prefix cannot collide with a sane
-/// `--worker-env` key. Unset (or malformed): the plain, unduplicated
-/// body.
+/// The `__TOURBILLON_` prefix is reserved for the harness and rejected
+/// by `--worker-env`. Unset, malformed, or out of range: the plain,
+/// unduplicated body.
 pub(crate) const ARM_COPY_KEY: &str = "__TOURBILLON_ARM_COPY";
 
 /// Copy index requested through [`ARM_COPY_KEY`]: `None` when the key
-/// is unset or malformed (the plain body), `Some(k)` for copy `k`.
+/// is unset, malformed, or out of range (the plain body), `Some(k)` for
+/// copy `k`.
 pub(crate) fn arm_copy_from_env() -> Option<usize> {
     arm_copy_from(std::env::var(ARM_COPY_KEY).ok())
 }
 
-/// Parse one copy request; `None` (malformed or unset) names the plain
-/// body, any parsed index names that copy. An index above the pair's
-/// copy count would panic in the dispatch; spawn sites derive it from
-/// the same count, so the panic marks a harness bug, never user input.
+/// Parse one copy request; `None` (unset, malformed, or out of range)
+/// names the plain body, any index below [`MAX_LAYOUT_COPIES`] names
+/// that copy. Valid indexes are derived from the copy count at the
+/// spawn sites, so an out-of-range value is external input (a user
+/// exporting the internal key): it degrades to the plain body instead
+/// of panicking in the dispatch.
 fn arm_copy_from(raw: Option<String>) -> Option<usize> {
-    raw.and_then(|raw| raw.parse().ok())
+    raw.and_then(|raw| {
+        let k: usize = raw.parse().ok()?;
+        (k < MAX_LAYOUT_COPIES).then_some(k)
+    })
 }
 
 /// Expand `$body` under each const copy index `0..MAX_LAYOUT_COPIES`,
@@ -291,6 +297,10 @@ mod tests {
         assert_eq!(arm_copy_from(Some("x".to_owned())), None);
         assert_eq!(arm_copy_from(Some(String::new())), None);
         assert_eq!(arm_copy_from(Some("-1".to_owned())), None);
+        // Out-of-range indexes (a user exporting the internal key)
+        // degrade the same way instead of panicking in the dispatch.
+        assert_eq!(arm_copy_from(Some("8".to_owned())), None);
+        assert_eq!(arm_copy_from(Some("9".to_owned())), None);
         // The worker process of a plain (unduplicated) draw runs with the
         // key unset in its own environment.
         assert_eq!(arm_copy_from_env(), None);

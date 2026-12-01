@@ -309,6 +309,12 @@ fn parse_worker_env(raw: &str) -> Result<crate::engine::WorkerEnv, Error> {
             "--worker-env key must not be empty, got `{raw}`"
         )));
     }
+    if key.starts_with(crate::engine::INTERNAL_ENV_PREFIX) {
+        return Err(Error::Usage(format!(
+            "--worker-env keys may not use the reserved internal prefix              `{}`; these keys steer the harness (layout copy, pad, RPC              token), not the bench environment, got `{key}`",
+            crate::engine::INTERNAL_ENV_PREFIX
+        )));
+    }
     Ok(crate::engine::WorkerEnv {
         key: key.to_owned(),
         value: if value.is_empty() { None } else { Some(value.to_owned()) },
@@ -456,6 +462,10 @@ mod tests {
         assert!(msg.contains("KEY=VALUE"), "{msg}");
         let msg = usage_error(&["--worker-env", "=1"]);
         assert!(msg.contains("key must not be empty"), "{msg}");
+        let msg = usage_error(&["--worker-env", "__TOURBILLON_ARM_COPY=3"]);
+        assert!(msg.contains("reserved internal prefix"), "{msg}");
+        let msg = usage_error(&["--worker-env", "__TOURBILLON_X=1"]);
+        assert!(msg.contains("reserved internal prefix"), "{msg}");
     }
 
     #[test]
