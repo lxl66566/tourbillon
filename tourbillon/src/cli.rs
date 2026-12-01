@@ -39,7 +39,7 @@ Benchmark harness options:
                             at: samples the link-time placement; pairs
                             require copy agreement for a change verdict
                             (default: 4, 0 disables, max 8)
-  --confirm-draws <n>      Confirmation draws settling a change verdict
+  --confirm-draws <n>       Confirmation draws settling a change verdict
                             (default: 1, 0 disables, max 16)
   --max-time <dur>          Hard wall-time cap per bench (default: 10s)
 

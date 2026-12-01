@@ -379,7 +379,7 @@ impl History {
 
 /// Main-repository root when `workspace` is a linked git worktree: its
 /// `.git` is a file containing `gitdir: <main>/.git/worktrees/<name>`;
-// stripping the `/.git/worktrees/<name>` tail recovers the main root.
+/// stripping the `/.git/worktrees/<name>` tail recovers the main root.
 /// Plain directories, real `.git` directories, and malformed pointers
 /// yield `None`; the caller falls back to the workspace path and the
 /// open never fails.

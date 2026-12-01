@@ -131,7 +131,7 @@ fn main() {
 
 第一个闭包是 candidate，第二个是 baseline；报告会输出独立的 A/B 表格，带交替执行的比率和 verdict，pair 回归时同样以退出码 1 阻断 `cargo bench`。与 setup 形式同理，按输入是否可变来选：只读负载用 `ab_pair`，原地修改输入的负载用 `ab_pair_mut`。
 
-`improved`/`regressed` verdict（pair 或 `--compare` 产生的均可）会在新进程里再测一次来确认：两段代码在地址空间中的位置在进程存活期间固定不变，交替执行能抵消机器漂移，却抵消不了这个位置效应。只有第二次测量同时复现方向和幅度时才保留原 verdict；否则降级为 `inconclusive (unconfirmed)`，与采样时间上限导致的 `inconclusive (cap)` 在表格和 JSON 中都有区分：提高预算对上限有效，对未复现的测量无效。确认失败（进程启动、协议、worker 崩溃）时保留单次测量的 verdict，并输出一条 stderr 警告。这次确认的代价是多一次测量加两次进程创建；第一次测量耗时加上固定的启动开销超过 `--max-time` 的四分之一时跳过。两次测量的数值都会记录在 JSON 报告的 `confirmation` 字段里。`--confirm-draws K`（默认 1，`0` 关闭，最大 16）把一次确认抽成 K 次：单次存活概率为 `p` 的假 verdict 在 K 次下的存活率是 `p^K`，严格的门禁可以为此多付费；预算规则随次数同步放大，超过一次时 JSON 记录会列出每一次测量。新生成的比对 worker 还会携带一段随机长度的环境变量填充，同一轮测量的两个 worker 长度相同，保证公平：环境大小会移动初始栈及其下方所有数据，从而采样到按整页移动的 ASLR 触及不到的页内布局分量。
+`improved`/`regressed` verdict（pair 或 `--compare` 产生的均可）会在新进程里再测一次来确认：两段代码在地址空间中的位置在进程存活期间固定不变，交替执行能抵消机器漂移，却抵消不了这个位置效应。只有第二次测量同时复现方向和幅度时才保留原 verdict；否则降级为 `inconclusive (unconfirmed)`，与采样时间上限导致的 `inconclusive (cap)` 在表格和 JSON 中都有区分：提高预算对上限有效，对未复现的测量无效。确认失败（进程启动、协议、worker 崩溃）时保留单次测量的 verdict，并输出一条 stderr 警告。这次确认的代价是多一次测量，外加每个 layout 副本两次进程创建；第一次测量耗时加上固定的启动开销超过 `--max-time` 的四分之一时跳过。两次测量的数值都会记录在 JSON 报告的 `confirmation` 字段里。`--confirm-draws K`（默认 1，`0` 关闭，最大 16）把一次确认抽成 K 次：单次存活概率为 `p` 的假 verdict 在 K 次下的存活率是 `p^K`，严格的门禁可以为此多付费；预算规则随次数同步放大，超过一次时 JSON 记录会列出每一次测量。新生成的比对 worker 还会携带一段随机长度的环境变量填充，同一轮测量的两个 worker 长度相同，保证公平：环境大小会移动初始栈及其下方所有数据，从而采样到按整页移动的 ASLR 触及不到的页内布局分量。
 
 新进程只能重抽按整页移动的镜像基址，重抽不了两段代码在镜像内部的相对地址，所以链接期固定下来的布局分量（循环对齐、指令缓存组、分支预测器冲突）会在每一轮测量中原样复现。进程内 A/B pair 默认把每条臂复制到 K 个地址来采样这个分量（`--layout-copies`，默认 4，`0` 关闭，单个 pair 可用 `.layout_copies(K)` 覆盖）：每条臂的代码被编译成 K 份物理上不同的副本，第 `i` 对测量两条臂的第 `i % K` 份，change verdict 要求所有测到的副本方向一致、幅度在确认容差之内，否则降级为 `inconclusive (placement)`。扫描共享同一轮的 `--max-time` 上限，轻量 pair 几乎零成本；JSON 报告携带 `layout_copies`、各副本的 `copy_pcts` 及 `copy_pct_spread`，幅度超过容差时表格会显示副本区间。在示例套件上这消除了一次假回归：`sum_styles` 的两条语义相同的臂在单一固定地址对上读出 `+90%`，而开启复制后每次都读出约 `+0.1%` 的 `unchanged`。
 
@@ -240,7 +240,6 @@ cargo bench -- --compare latest --json report.json --quiet
 
 - 每次运行开始时会测量时钟的真实粒度（约 1 ms 开销），并记入 JSON 运行文档的 `timer_resolution_ns` 字段。测量结果用于探测阶段的计时下限、离群值裁剪的下限和 `too_fast` 判定；在时钟较粗的机器（虚拟机常见）上会自动抬高默认 `--slice`，让单个样本跨越上千个时钟刻度。用户显式传入的 `--slice` 始终原样生效。
 - 在 Linux 上，每次运行开始会读取 sysfs，当 CPU 频率管理会干扰计时报出警告：非 `performance` 的 cpufreq governor、生效中的频率范围、或开启的 turbo。警告输出到 stderr，并随 `meta.json` 和 JSON 运行文档的 `environment_warnings` 字段持久化。缺失的 sysfs 路径（虚拟机、非 Intel 机器）静默跳过；其他平台为空操作。
-
 - 在 Unix 上，每个测试前后各做一次 `getrusage` 调用（共两次），测量采样墙上时间中内核态所占的比例。达到或超过 5% 时，表格行会标注 `kernel N%`，精确比例写入 JSON 文档的 `kernel_share_pct` 字段并随结果缓存：被缺页和系统调用占据的墙上时间测的不是函数体本身。非 Unix 平台不提供该比例。
 - 每个结果的 JSON estimate 除了均值与 CI，还携带样本极值：原始 `min_ns`/`max_ns`（最小值是受污染最少的单个墙上时钟读数）与 Tukey 围栏内的 `fenced_lo_ns`/`fenced_hi_ns`（pytest-benchmark 的 `ld15iqr`/`hd15iqr`：离群值围栏内最低/最高的样本）。表格只保留 time/CI，极值仅在 JSON 中输出。
 

@@ -216,7 +216,6 @@ fn inconclusive_reason_value(reason: InconclusiveReason) -> &'static str {
     }
 }
 
-/// Layout-confirmation record (DESIGN section 5.3).
 /// One draw entry of the confirmation record: `{verdict, pct, ci}`.
 /// Emitted only for multi-draw confirmations (`--confirm-draws` > 1),
 /// so single-draw records keep their exact old shape.

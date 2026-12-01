@@ -620,6 +620,30 @@ mod tests {
     }
 
     #[test]
+    fn float_fields_round_trip_bit_exactly() {
+        // serde_json's default float parser is correctly rounded only up
+        // to an ULP for some values; the `float_roundtrip` feature pins the
+        // history reader to exact bits, so a persisted share or estimate
+        // survives a write-then-load cycle unchanged. The dyadic values
+        // of the other fixtures would pass without the feature.
+        let mut stored = fixture_result(false);
+        stored.outcome.clone_share = Some(0.998_866_637_236_851_9);
+        stored.outcome.kernel_share = Some(0.033_333_333_333_333_33);
+        stored.outcome.estimate.mean = 12.345_678_901_234_567;
+        stored.outcome.estimate.ci = (12.045_678_901_234_5, 12.645_678_901_234_5);
+        let parsed = result_from_json(&result_to_json(&stored)).expect("parse");
+        assert_eq!(parsed, stored);
+        assert_eq!(
+            parsed.outcome.clone_share.map(f64::to_bits),
+            stored.outcome.clone_share.map(f64::to_bits)
+        );
+        assert_eq!(
+            parsed.outcome.estimate.mean.to_bits(),
+            stored.outcome.estimate.mean.to_bits()
+        );
+    }
+
+    #[test]
     fn result_round_trip() {
         for with_comparison in [false, true] {
             let stored = fixture_result(with_comparison);

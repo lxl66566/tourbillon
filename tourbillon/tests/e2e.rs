@@ -509,6 +509,10 @@ fn run_tests() -> i32 {
         ),
         ("ab_pairs_list_and_filter", ab_pairs_list_and_filter),
         (
+            "confirm_draws_knob_runs_and_lists_every_requested_draw",
+            confirm_draws_knob_runs_and_lists_every_requested_draw,
+        ),
+        (
             "clone_share_measures_annotates_and_persists",
             clone_share_measures_annotates_and_persists,
         ),
@@ -1159,6 +1163,36 @@ fn layout_copies_pairs_run_and_report() {
         assert!(record.get("copy_pcts").is_none(), "{record}");
     }
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+}
+
+/// The `--confirm-draws` knob through the full CLI-to-JSON path: K
+/// requested draws all run, the record lists each one, and `second_*`
+/// describe the last; `0` disables the confirmation entirely.
+fn confirm_draws_knob_runs_and_lists_every_requested_draw() {
+    let ws = TempWorkspace::new("confirm-draws");
+    let out = ws.run(&["ab/asym", "--confirm-draws", "2", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(asym["verdict"], "improved", "{asym}");
+    let confirmation = &asym["confirmation"];
+    assert_eq!(confirmation["status"], "confirmed", "{confirmation}");
+    let draws = confirmation["draws"].as_array().expect("draws list");
+    assert_eq!(draws.len(), 2, "every requested draw ran: {confirmation}");
+    assert_eq!(confirmation["second_pct"], draws[1]["pct"]);
+    assert_eq!(confirmation["second_ci"], draws[1]["ci"]);
+
+    // `0` disables: no confirmation attempted, the first-draw verdict
+    // stands on its own.
+    let out = ws.run(&["ab/asym", "--confirm-draws", "0", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(asym["verdict"], "improved");
+    assert!(
+        asym.get("confirmation").is_none(),
+        "no confirmation without draws: {asym}"
+    );
 }
 
 fn clone_share_measures_annotates_and_persists() {

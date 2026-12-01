@@ -359,7 +359,7 @@ lexopt, flat flags, `--help` hand-written. Surface (v1):
 - positional: substring filter (multiple = OR of ANDs? v1: single substring, matching cargo's filter semantics; `--skip <substr>` to exclude)
 - `--list` (tree listing with ids), `--json <path|->`, `--color auto|always|never`, `--quiet`
 - `--compare <fp-prefix|latest>`, `--no-resume`, `--rerun <substr>`, `--gc <keep-n>`
-- `--slice <dur>`, `--precision <pct>`, `--confidence <pct>`, `--noise-threshold <pct>`, `--layout-copies <n>` (analysis-only: 0 or the pair spec override disables), `--max-time <dur>`
+- `--slice <dur>`, `--precision <pct>`, `--confidence <pct>`, `--noise-threshold <pct>`, `--layout-copies <n>` (analysis-only: 0 or the pair spec override disables), `--confirm-draws <n>` (analysis-only: 0 disables), `--max-time <dur>`, `--worker-env <KEY=VALUE>` (repeatable; `KEY=` clears; candidate worker only)
 
 Invalid values (NaN, inf, non-positive) produce a friendly error — `Duration::from_secs_f64` panics are forbidden (criterion M1). Exit codes: 0 normal (including `unchanged` verdicts), 1 on any `regressed` verdict (CI-friendly, like tango), 2 usage/IO errors.
 
