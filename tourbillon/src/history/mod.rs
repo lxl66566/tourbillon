@@ -647,19 +647,75 @@ impl History {
                 return Some(MeasureLock { path });
             }
             // pid liveness: the lock names its holder; a dead pid means a
-            // crashed run, and the lock is reclaimed. Where `/proc` is
-            // unavailable the lock is treated as held.
+            // crashed run, and the lock is reclaimed. Where liveness
+            // cannot be determined the lock is treated as held.
             let held = std::fs::read_to_string(&path).ok();
             let stale = held
                 .as_deref()
                 .and_then(|pid| pid.trim().parse::<u32>().ok())
-                .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+                .is_some_and(|pid| !pid_is_alive(pid));
             if !stale {
                 return None;
             }
             let _ = std::fs::remove_file(&path);
         }
         None
+    }
+}
+
+/// Best-effort process liveness probe for stale-lock reclaim. Returns
+/// `false` only when the OS confirms no process holds `pid`; any
+/// ambiguity (permission error, unsupported platform) returns `true` so
+/// a live lock is never reclaimed.
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 probes process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+
+        unsafe extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+
+        // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION`
+        // only queries process state; any returned handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is valid and `exit_code` is a writable `u32`.
+        let queried = unsafe { GetExitCodeProcess(handle, &raw mut exit_code) } != 0;
+        // SAFETY: `handle` was returned by `OpenProcess` and is not used after this call.
+        unsafe {
+            CloseHandle(handle);
+        }
+        !queried || exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
     }
 }
 

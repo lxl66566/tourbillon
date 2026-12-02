@@ -285,9 +285,11 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     .collect::<Vec<u64>>()
             },
             |data: &Vec<u64>| {
+                static IS_WORKER: LazyLock<bool> =
+                    LazyLock::new(|| std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG));
                 let popcount =
                     |data: &Vec<u64>| black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
-                if std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG) {
+                if *IS_WORKER {
                     popcount(data);
                 } else {
                     black_box(popcount(data).wrapping_add(popcount(data)));

@@ -274,7 +274,7 @@ Every measured benchmark is persisted immediately. At startup, for each planned 
 
 ### 6.5 Retention
 
-Results JSON: kept forever (KB-scale per benchmark). Executable copies: keep the newest N (default 8, set with the `--gc <n>` flag), pruned opportunistically at run end; `--gc` prunes cached executables only, never results. Deletion goes through a tombstone rename so a concurrent run never sees a half-deleted copy. One run measures at a time per workspace: a `measure.lock` (create-new lock file holding the pid, stale-pid reclaim on Linux) is held across the measurement section, and a run that finds it held proceeds with a contention warning — the lock is advisory, never a blocker. Subcommand ergonomics later.
+Results JSON: kept forever (KB-scale per benchmark). Executable copies: keep the newest N (default 8, set with the `--gc <n>` flag), pruned opportunistically at run end; `--gc` prunes cached executables only, never results. Deletion goes through a tombstone rename so a concurrent run never sees a half-deleted copy. One run measures at a time per workspace: a `measure.lock` (create-new lock file holding the pid, stale-pid reclaim on Unix and Windows) is held across the measurement section, and a run that finds it held proceeds with a contention warning — the lock is advisory, never a blocker. Subcommand ergonomics later.
 
 ### 6.6 Comparison semantics
 

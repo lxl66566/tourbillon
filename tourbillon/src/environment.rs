@@ -10,6 +10,7 @@
 /// `/sys/devices/system/cpu/cpu<N>/cpufreq`. `None` fields are absent
 /// sysfs files: some kernels and VMs expose no cpufreq at all, and an
 /// unreadable hint warns nothing.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuFreq {
     /// CPU index (`cpu<N>`).
@@ -27,6 +28,7 @@ pub struct CpuFreq {
 /// one policy are grouped into a single warning naming them, so a
 /// uniform machine emits a handful of lines, and a policy change on a
 /// subset stays visible as its own line.
+#[cfg(any(target_os = "linux", test))]
 pub fn judge(cpus: &[CpuFreq], turbo_enabled: Option<bool>) -> Vec<String> {
     // One distinct (governor, min, max) policy with the CPUs sharing it,
     // in first-seen order.
@@ -81,6 +83,7 @@ pub fn collect() -> Vec<String> {
 }
 
 /// Compact CPU id list: `0-3,7`, `0,2`, `5`.
+#[cfg(any(target_os = "linux", test))]
 fn cpu_list(ids: &[usize]) -> String {
     use std::fmt::Write as _;
     let mut ids = ids.to_vec();
