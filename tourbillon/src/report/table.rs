@@ -11,10 +11,14 @@
 //! two-space gap (`  `). Group headings span the row without empty pipe
 //! cells. Every box-drawing glyph comes from the single U+2500 light
 //! group so monospaced fonts align consistently. Columns size to their
-//! content; under width pressure droppable columns (`Drop`) are removed
-//! rightmost first, and only then does column 0 truncate with `…`,
-//! clamped to the remaining budget so the rendered width never exceeds
-//! the terminal.
+//! content; under width pressure the table sheds width in value order:
+//! droppable columns (`Drop`) are removed whole, rightmost first (wire
+//! droppable columns so value decreases rightward), then droppable spans
+//! (`Span::droppable`: annotations a footnote already explains) shorten,
+//! and only then does the id column truncate with `…`, clamped to the
+//! remaining budget so the rendered width never exceeds the terminal —
+//! the id is the only row-identifying data, so every other loss comes
+//! first.
 
 use super::format::visible_width;
 
@@ -59,8 +63,8 @@ impl Style {
 const RESET: &str = "\x1b[0m";
 
 /// Width-pressure policy. When the content-sized table exceeds the
-/// terminal, `Drop` columns are removed whole (rightmost first) before
-/// the id column truncates; `Keep` columns never drop.
+/// terminal, `Drop` columns are removed whole, rightmost first, while
+/// even the full id column cannot fit; `Keep` columns never drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Squeeze {
     Keep,
@@ -93,27 +97,37 @@ impl Column {
 pub(super) struct Span {
     text: String,
     style: Option<Style>,
+    /// Dropped from the cell under width pressure, after droppable
+    /// columns are gone: annotation text a footnote already explains,
+    /// cheaper to lose than any column of data.
+    droppable: bool,
 }
 
 impl Span {
-    pub(super) fn plain(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            style: None,
-        }
-    }
-
-    pub(super) fn styled(text: impl Into<String>, style: Style) -> Self {
-        Self {
-            text: text.into(),
-            style: Some(style),
-        }
-    }
-
-    pub(super) fn opt(text: impl Into<String>, style: Option<Style>) -> Self {
+    fn new(text: impl Into<String>, style: Option<Style>) -> Self {
         Self {
             text: text.into(),
             style,
+            droppable: false,
+        }
+    }
+
+    pub(super) fn plain(text: impl Into<String>) -> Self {
+        Self::new(text, None)
+    }
+
+    pub(super) fn styled(text: impl Into<String>, style: Style) -> Self {
+        Self::new(text, Some(style))
+    }
+
+    pub(super) fn opt(text: impl Into<String>, style: Option<Style>) -> Self {
+        Self::new(text, style)
+    }
+
+    pub(super) fn droppable(text: impl Into<String>, style: Option<Style>) -> Self {
+        Self {
+            droppable: true,
+            ..Self::new(text, style)
         }
     }
 }
@@ -164,6 +178,14 @@ impl Cell {
         self.spans.iter().all(|s| s.text.is_empty())
     }
 
+    /// Remove droppable spans from the cell, reporting whether any were
+    /// removed.
+    fn drop_droppable(&mut self) -> bool {
+        let before = self.spans.len();
+        self.spans.retain(|span| !span.droppable);
+        before != self.spans.len()
+    }
+
     /// Truncate spans in order to at most `max_w` display columns,
     /// appending `…` on a cut without splitting wide CJK glyphs.
     /// Candidate prefixes are measured with [`visible_width`] so a
@@ -199,6 +221,7 @@ impl Cell {
                 out.push(Span {
                     text,
                     style: span.style,
+                    droppable: span.droppable,
                 });
             }
         }
@@ -235,6 +258,7 @@ impl Cell {
     }
 }
 
+#[derive(Clone)]
 enum Row {
     Data(Vec<Cell>),
     Group(String),
@@ -270,46 +294,47 @@ impl Table {
         self.rows.push(Row::Data(cells));
     }
 
-    /// Render sized to content. Under width pressure, `Squeeze::Drop`
-    /// columns are removed whole, rightmost first, while even the full id
-    /// column cannot fit; only then does column 0 truncate with `…`,
-    /// clamped to the remaining budget even below 8 columns so a
-    /// rendered table never exceeds the terminal width. At extreme
-    /// narrowness the id column collapses entirely before a fixed stat
-    /// column ever truncates mid-number.
+    /// Render sized to content. Under width pressure the table sheds
+    /// width in value order: `Squeeze::Drop` columns are removed whole,
+    /// rightmost first, while even the full id column cannot fit; then
+    /// droppable spans shorten (a cell annotation a footnote already
+    /// explains); only then does column 0 truncate with `…`, clamped to
+    /// the remaining budget even below 8 columns so a rendered table
+    /// never exceeds the terminal width. At extreme narrowness the id
+    /// column collapses entirely before a fixed stat column ever
+    /// truncates mid-number.
     pub(super) fn render(&self, term_width: usize, color: bool) -> String {
-        let mut widths: Vec<usize> = self
-            .columns
-            .iter()
-            .map(|c| visible_width(&c.header))
-            .collect();
-        for row in &self.rows {
-            if let Row::Data(cells) = row {
-                for (i, cell) in cells.iter().enumerate() {
-                    widths[i] = widths[i].max(cell.visible_width());
+        let mut rows = self.rows.clone();
+        let mut live: Vec<usize> = (0..self.columns.len()).collect();
+        let mut widths = size(&self.columns, &rows, &live);
+        while sep_overhead(&self.columns, &live) + widths.iter().sum::<usize>() > term_width
+            && let Some(pos) = (0..live.len())
+                .rev()
+                .find(|&j| self.columns[live[j]].squeeze == Squeeze::Drop)
+        {
+            live.remove(pos);
+            widths = size(&self.columns, &rows, &live);
+        }
+        // Still over budget after every droppable column is gone: drop
+        // droppable spans (verdict annotations) before the id truncates.
+        if sep_overhead(&self.columns, &live) + widths.iter().sum::<usize>() > term_width {
+            let mut shortened = false;
+            for row in &mut rows {
+                if let Row::Data(cells) = row {
+                    for cell in cells.iter_mut() {
+                        shortened |= cell.drop_droppable();
+                    }
                 }
             }
+            if shortened {
+                widths = size(&self.columns, &rows, &live);
+            }
         }
+        let overhead = sep_overhead(&self.columns, &live);
+        let fixed: usize = widths[1..].iter().sum();
+        widths[0] = widths[0].min(term_width.saturating_sub(overhead + fixed));
 
-        let sep_w = |i: usize| match self.columns[i].sep {
-            Sep::Rule => 3,
-            Sep::Gap => 2,
-        };
-        let mut end = self.columns.len();
-        while end > 1
-            && self.columns[end - 1].squeeze == Squeeze::Drop
-            && (1..end).map(sep_w).sum::<usize>() + widths[1..end].iter().sum::<usize>() + widths[0]
-                > term_width
-        {
-            end -= 1;
-        }
-        let overhead: usize = (1..end).map(sep_w).sum();
-        let fixed: usize = widths[1..end].iter().sum();
-        let avail = term_width.saturating_sub(overhead + fixed);
-        widths[0] = widths[0].min(avail);
-        widths.truncate(end);
-
-        let columns = &self.columns[..end];
+        let columns: Vec<&Column> = live.iter().map(|&i| &self.columns[i]).collect();
         let header_cells: Vec<Cell> = columns
             .iter()
             .enumerate()
@@ -320,11 +345,11 @@ impl Table {
             .collect();
 
         let mut out = String::new();
-        out.push_str(&render_row(columns, &widths, &header_cells, color));
+        out.push_str(&render_row(&columns, &widths, &header_cells, color));
         out.push('\n');
-        out.push_str(&render_rule(columns, &widths, color));
+        out.push_str(&render_rule(&columns, &widths, color));
 
-        for row in &self.rows {
+        for row in &rows {
             out.push('\n');
             match row {
                 Row::Group(title) => {
@@ -336,9 +361,9 @@ impl Table {
                     out.push_str(&heading.render(term_width, color, true));
                 },
                 Row::Data(cells) => {
-                    let mut cells = cells[..end].to_vec();
+                    let mut cells: Vec<Cell> = live.iter().map(|&i| cells[i].clone()).collect();
                     cells[0] = cells[0].truncate(widths[0]);
-                    out.push_str(&render_row(columns, &widths, &cells, color));
+                    out.push_str(&render_row(&columns, &widths, &cells, color));
                 },
             }
         }
@@ -347,9 +372,36 @@ impl Table {
     }
 }
 
+/// Content width per live column: the wider of the header and every
+/// data cell.
+fn size(columns: &[Column], rows: &[Row], live: &[usize]) -> Vec<usize> {
+    let mut widths = live
+        .iter()
+        .map(|&i| visible_width(&columns[i].header))
+        .collect::<Vec<_>>();
+    for row in rows {
+        if let Row::Data(cells) = row {
+            for (width, &i) in widths.iter_mut().zip(live) {
+                *width = (*width).max(cells[i].visible_width());
+            }
+        }
+    }
+    widths
+}
+
+/// Leading-separator width of every live column after the first.
+fn sep_overhead(columns: &[Column], live: &[usize]) -> usize {
+    (1..live.len())
+        .map(|j| match columns[live[j]].sep {
+            Sep::Rule => 3,
+            Sep::Gap => 2,
+        })
+        .sum()
+}
+
 /// Render the header rule (`─┼─` at `Sep::Rule`, `──` at `Sep::Gap`),
 /// dimmed when color is enabled.
-fn render_rule(columns: &[Column], widths: &[usize], color: bool) -> String {
+fn render_rule(columns: &[&Column], widths: &[usize], color: bool) -> String {
     let mut raw = String::new();
     for (i, (col, &w)) in columns.iter().zip(widths).enumerate() {
         if i > 0 {
@@ -366,7 +418,7 @@ fn render_rule(columns: &[Column], widths: &[usize], color: bool) -> String {
 }
 
 /// Render one row of cells with column dividers and no trailing spaces.
-fn render_row(columns: &[Column], widths: &[usize], cells: &[Cell], color: bool) -> String {
+fn render_row(columns: &[&Column], widths: &[usize], cells: &[Cell], color: bool) -> String {
     let last = columns.len() - 1;
     let bar = paint("│", Some(Style::Dim), color);
     let mut out = String::new();
@@ -535,6 +587,51 @@ sorting
         );
         assert!(!out.contains("imprecise"), "note column kept:\n{out}");
         assert!(out.contains("insertion"), "name truncated:\n{out}");
+    }
+
+    #[test]
+    fn middle_droppable_columns_drop_under_pressure() {
+        // A droppable column that is not a suffix drops like any other.
+        let mut t = Table::new(vec![
+            Column::new("name", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time", Align::Right, Sep::Rule, Squeeze::Keep),
+            Column::new("mid", Align::Left, Sep::Rule, Squeeze::Drop),
+            Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
+        ]);
+        t.push(vec![
+            Cell::new("insertion", Align::Left),
+            Cell::new("890.1 ns", Align::Right),
+            Cell::new("spare", Align::Left),
+            Cell::new("improved", Align::Left),
+        ]);
+        let out = t.render(32, false);
+        assert!(!out.contains("spare"), "middle droppable kept:\n{out}");
+        assert!(out.contains("insertion"), "name truncated:\n{out}");
+        assert!(out.contains("improved"), "kept column dropped:\n{out}");
+    }
+
+    #[test]
+    fn droppable_spans_shorten_before_the_id_truncates() {
+        let mut t = Table::new(vec![
+            Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("verdict", Align::Left, Sep::Rule, Squeeze::Keep),
+        ]);
+        t.push(vec![
+            Cell::new("insertion", Align::Left),
+            Cell::spans(
+                vec![Span::plain("inconclusive"), Span::droppable(" (cap)", None)],
+                Align::Left,
+            ),
+        ]);
+        // The annotation drops before the id truncates: it is footnote
+        // material, the id is the only row-identifying data.
+        let out = t.render(24, false);
+        assert!(out.contains("insertion"), "id truncated:\n{out}");
+        assert!(out.contains("inconclusive"), "verdict lost:\n{out}");
+        assert!(!out.contains("(cap)"), "annotation kept:\n{out}");
+        // A terminal with room keeps the annotation.
+        let out = t.render(40, false);
+        assert!(out.contains("inconclusive (cap)"), "{out}");
     }
 
     #[test]

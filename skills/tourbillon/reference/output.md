@@ -49,13 +49,13 @@ Green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color neve
 
 ### Narrow terminals
 
-The table shrinks by priority: the `note` column drops first, then `samples` (and likewise per-bench ids never truncate before those columns are gone); only then do long ids truncate with `…`, clamped to whatever width budget remains so the table never exceeds the terminal. On a standard 80 column compare table with notes, the note column drops instead of the id column collapsing.
+The table sheds width in value order: the `note` column drops first, then `samples`, then `throughput`, then the CI column. Next the footnoted annotations shorten — verdict parentheticals (`inconclusive (cap)` becomes `inconclusive`, `regressed (confirm failed)` becomes `regressed`) and the A/B copy range in the delta cell — because the dim footnote lines under the table explain each one. Only then do long ids truncate with `…`, clamped to whatever width budget remains so the table never exceeds the terminal: ids are the only row-identifying data, so they never truncate while anything else can go first.
 
 ## Verdicts
 
 - `improved` / `regressed`: CI outside the noise band in that direction.
 - `unchanged`: CI inside the noise band.
-- `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation, or a duplicated pair's per-copy effects disagreed beyond the tolerance with statistically confirmed intervals. The stop reason separates the three in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)` vs `inconclusive (placement)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed` | `placement`): a larger budget helps the cap, never a layout reason.
+- `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation, or a duplicated pair's per-copy effects disagreed beyond the tolerance with statistically confirmed intervals. The stop reason separates the three in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)` vs `inconclusive (placement)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed` | `placement`): a larger budget helps the cap, never a layout reason. On a narrow terminal the parenthetical drops (see Narrow terminals) and the footnote under the table carries the reason.
 
 The confirmation machinery behind `unconfirmed` and `placement` is covered in [fine-control.md](fine-control.md).
 

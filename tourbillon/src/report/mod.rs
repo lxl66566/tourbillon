@@ -170,35 +170,42 @@ fn note_present(outcome: &BenchOutcome) -> bool {
             .is_some_and(|share| share >= KERNEL_SHARE_NOTE_THRESHOLD)
 }
 
-/// Verdict text and style for the verdict cell (DESIGN section 5.3):
-/// `inconclusive` carries its stop reason — the cap and a failed layout
-/// confirmation call for different actions — and a change verdict whose
-/// confirmation draw failed is marked, since it was never reproduced. A
-/// confirmed change verdict stays clean.
-fn verdict_label(
+/// Verdict cell for the compare and pair tables (DESIGN section 5.3):
+/// the verdict word plus separate annotation spans — the `inconclusive`
+/// stop reason (the cap and a failed layout confirmation call for
+/// different actions) and a failed-confirmation marker. The
+/// parentheticals are droppable spans, shortened away under terminal
+/// width pressure, because the footnote under the table explains each
+/// annotation; a confirmed change verdict stays clean. Returns the
+/// style too — the delta cell colors its percent with it.
+fn verdict_cell(
     verdict: Verdict,
     inconclusive_reason: Option<InconclusiveReason>,
     confirmation: Option<&Confirmation>,
-) -> (String, Option<Style>) {
-    let (text, style) = match verdict {
-        Verdict::Improved => ("improved".to_owned(), Some(Style::Green)),
-        Verdict::Regressed => ("regressed".to_owned(), Some(Style::Red)),
-        Verdict::Unchanged => ("unchanged".to_owned(), Some(Style::Dim)),
-        Verdict::Inconclusive => (
-            match inconclusive_reason {
-                Some(InconclusiveReason::Cap) => "inconclusive (cap)".to_owned(),
-                Some(InconclusiveReason::Unconfirmed) => "inconclusive (unconfirmed)".to_owned(),
-                Some(InconclusiveReason::Placement) => "inconclusive (placement)".to_owned(),
-                None => "inconclusive".to_owned(),
-            },
-            Some(Style::Yellow),
-        ),
+) -> (Cell, Option<Style>) {
+    let (base, style) = match verdict {
+        Verdict::Improved => ("improved", Some(Style::Green)),
+        Verdict::Regressed => ("regressed", Some(Style::Red)),
+        Verdict::Unchanged => ("unchanged", Some(Style::Dim)),
+        Verdict::Inconclusive => ("inconclusive", Some(Style::Yellow)),
     };
-    let text = match confirmation {
-        Some(Confirmation::Failed { .. }) => format!("{text} (confirm failed)"),
-        _ => text,
-    };
-    (text, style)
+    let mut spans = vec![Span::opt(base, style)];
+    if verdict == Verdict::Inconclusive
+        && let Some(reason) = inconclusive_reason
+    {
+        spans.push(Span::droppable(
+            format!(" ({})", match reason {
+                InconclusiveReason::Cap => "cap",
+                InconclusiveReason::Unconfirmed => "unconfirmed",
+                InconclusiveReason::Placement => "placement",
+            }),
+            style,
+        ));
+    }
+    if matches!(confirmation, Some(Confirmation::Failed { .. })) {
+        spans.push(Span::droppable(" (confirm failed)".to_owned(), style));
+    }
+    (Cell::spans(spans, Align::Left), style)
 }
 
 /// Percent-form CI bracket of a paired diff relative to the baseline
@@ -299,14 +306,14 @@ fn solo_table(rows: &[BenchRow]) -> Table {
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
-        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
     if has_throughput {
         cols.push(Column::new(
             "throughput",
             Align::Right,
             Sep::Rule,
-            Squeeze::Keep,
+            Squeeze::Drop,
         ));
     }
     cols.push(Column::new(
@@ -586,17 +593,19 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
         }
     }
 
+    // Drop order under width pressure is rightmost-first: note →
+    // samples → throughput → CI, so the id column truncates last.
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
-        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
     if has_throughput {
         cols.push(Column::new(
             "throughput",
             Align::Right,
             Sep::Rule,
-            Squeeze::Keep,
+            Squeeze::Drop,
         ));
     }
     cols.extend([
@@ -644,7 +653,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     outcome,
                     comparison,
                 } => {
-                    let (verdict_text, verdict_style) = verdict_label(
+                    let (verdict, verdict_style) = verdict_cell(
                         comparison.verdict,
                         comparison.inconclusive_reason,
                         comparison.confirmation.as_ref(),
@@ -673,7 +682,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     }
                     row_cells.extend([
                         delta_cell,
-                        label_cell(&verdict_text, verdict_style),
+                        verdict,
                         Cell::new(comparison.pairs.to_string(), Align::Right),
                     ]);
                     if has_notes {
@@ -814,14 +823,14 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
-        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Keep),
+        Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
     if has_throughput {
         cols.push(Column::new(
             "throughput",
             Align::Right,
             Sep::Rule,
-            Squeeze::Keep,
+            Squeeze::Drop,
         ));
     }
     cols.extend([
@@ -851,7 +860,7 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
         };
         let count = end - idx;
         for (i, (meta, outcome)) in sorted[idx..end].iter().enumerate() {
-            let (verdict_text, verdict_style) = verdict_label(
+            let (verdict, verdict_style) = verdict_cell(
                 outcome.verdict,
                 outcome.inconclusive_reason,
                 outcome.confirmation.as_ref(),
@@ -888,7 +897,7 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
                         ),
                     ];
                     if let Some(note) = copy_note {
-                        spans.push(Span::styled(note, Style::Dim));
+                        spans.push(Span::droppable(note, Some(Style::Dim)));
                     }
                     spans
                 },
@@ -916,7 +925,7 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
             }
             row_cells.extend([
                 delta_cell,
-                label_cell(&verdict_text, verdict_style),
+                verdict,
                 Cell::new(outcome.pairs.to_string(), Align::Right),
             ]);
             table.push(row_cells);
@@ -1122,7 +1131,7 @@ sort
     }
 
     #[test]
-    fn narrow_width_drops_note_then_samples_before_truncating_ids() {
+    fn narrow_width_drops_note_samples_then_ci_before_truncating_ids() {
         let rows = [
             solo_row(
                 meta("sort/quick/n=1000", &["sort"]),
@@ -1152,12 +1161,10 @@ sort
         let out = solo_table(&rows).render(50, false);
         assert!(!out.contains("samples"), "samples kept:\n{out}");
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
-        // 40 columns: only keep-columns remain, ids truncate last.
+        // 40 columns: the CI column drops next, ids still intact.
         let out = solo_table(&rows).render(40, false);
-        assert!(
-            out.contains("├─ insertio…"),
-            "id column not truncated:\n{out}"
-        );
+        assert!(!out.contains("95% CI"), "CI column kept:\n{out}");
+        assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         assert!(out.contains("benchmark"), "id header truncated:\n{out}");
         for line in out.lines() {
             assert!(
@@ -1166,12 +1173,13 @@ sort
                 visible_width(line)
             );
         }
-        // 30 columns: the leftover id budget is 2 columns and the id
-        // column clamps to it — the rendered table never exceeds the
+        // 30 columns: no droppable column is left, ids truncate last,
+        // clamped to the budget — the rendered table never exceeds the
         // terminal even below the old 8-column id floor.
         let out = solo_table(&rows).render(30, false);
+        assert!(out.contains('…'), "id column not truncated:\n{out}");
         assert!(
-            !out.contains("insertion"),
+            !out.contains("insertion/n=1000"),
             "id column not clamped to the budget:\n{out}"
         );
         for line in out.lines() {
