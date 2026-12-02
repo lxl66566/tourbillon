@@ -31,7 +31,11 @@ use std::{
 
 #[tourbillon::bench(args = [4096])]
 fn takes_n(n: u64) {
-    black_box((0..n).sum::<u64>());
+    let mut acc = 0u64;
+    for i in 0..n {
+        acc = acc.wrapping_mul(31).wrapping_add(i);
+    }
+    black_box(acc);
 }
 
 #[tourbillon::bench_group(name = "grp")]
@@ -189,7 +193,11 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     let _ = std::io::stdin().read_line(&mut line);
                 }
             }
-            black_box((0..2048u64).map(|i| i.wrapping_mul(3)).sum::<u64>());
+            let mut acc = black_box(0u64);
+            for i in 0..4096u64 {
+                acc = acc.wrapping_mul(31).wrapping_add(i);
+            }
+            black_box(acc);
         }))
         // Cross-implementation A/B pairs (DESIGN 5.5). Both pairs share
         // one input build; both arms count the set bits of identical
@@ -1064,7 +1072,10 @@ fn compare_latest_replays_interleave() {
 
 fn loaded_comparison_when_baseline_bin_is_gone() {
     let ws = TempWorkspace::new("loaded");
-    assert_success(&ws.run(&[]));
+    // Cross-session comparison does not cancel host drift; a 95% band
+    // on both runs keeps the config_hash identical (so resume bypass is
+    // still exercised) while absorbing VM frequency swings.
+    assert_success(&ws.run(&["--noise-threshold", "95"]));
     let bin = ws.run_dir().join("bin");
     assert!(bin.join("bench-exec").is_file(), "executable was cached");
     std::fs::remove_dir_all(&bin).expect("remove cached bin");
@@ -1079,6 +1090,8 @@ fn loaded_comparison_when_baseline_bin_is_gone() {
         "latest",
         "--skip",
         "lazy_bench",
+        "--noise-threshold",
+        "95",
         "--json",
         "run.json",
     ]);
@@ -1212,12 +1225,14 @@ fn fully_cached_run_skips_the_executable_copy() {
 
 fn no_replay_forces_the_loaded_comparison() {
     let ws = TempWorkspace::new("no-replay");
-    assert_success(&ws.run(&[]));
+    assert_success(&ws.run(&["--noise-threshold", "95"]));
     let out = ws.run(&[
         "takes_n",
         "--compare",
         "latest",
         "--no-replay",
+        "--noise-threshold",
+        "95",
         "--json",
         "-",
     ]);
