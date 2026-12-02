@@ -1016,7 +1016,10 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 None
             },
         });
-    let history = match history::open(Some(workspace_root())) {
+    // Discovered once per run: the same root opens the history store and
+    // annotates the run's git facts, so any discovery warning prints once.
+    let ws_root = workspace_root();
+    let history = match history::open(Some(ws_root.clone())) {
         Ok(history) => Some(history),
         Err(err) => {
             eprintln!("warning: history unavailable: {err}");
@@ -1082,7 +1085,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 timer_resolution_ns: cfg.timer_resolution_ns,
                 effective_slice_ns: cfg.slice_ns,
                 environment_warnings: env_warnings.clone(),
-                git: git_annotation(),
+                git: git_annotation(&ws_root),
             };
             persist_run_start(history, fp, exe.as_deref(), &meta);
             (history, fp, meta)

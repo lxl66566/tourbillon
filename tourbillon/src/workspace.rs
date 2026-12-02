@@ -3,16 +3,13 @@
 
 use crate::history;
 
-/// Best-effort git checkout annotation of the workspace root (DESIGN
-/// section 6.3): the branch and commit of `.git/HEAD` and the ref it
-/// names, through the `gitdir:` pointer of a linked worktree.
-/// Informational only, never part of any key.
-pub(crate) fn git_annotation() -> Option<history::GitFacts> {
-    git_annotation_at(&workspace_root())
-}
-
-/// [`git_annotation`] against an explicit root; test seam.
-fn git_annotation_at(root: &std::path::Path) -> Option<history::GitFacts> {
+/// Best-effort git checkout annotation of the workspace root `root`
+/// (DESIGN section 6.3): the branch and commit of `.git/HEAD` and the
+/// ref it names, through the `gitdir:` pointer of a linked worktree.
+/// Informational only, never part of any key. The caller passes the
+/// same root it opened the history with, so the root is discovered
+/// (and any warning printed) once per run.
+pub(crate) fn git_annotation(root: &std::path::Path) -> Option<history::GitFacts> {
     let dotgit = root.join(".git");
     let gitdir = if dotgit.is_dir() {
         dotgit
@@ -60,14 +57,29 @@ fn read_git_ref(gitdir: &std::path::Path, reference: &str) -> Option<String> {
     None
 }
 
-/// Workspace root: the nearest ancestor directory of the cwd whose
-/// `Cargo.toml` declares a `[workspace]` table; the cwd itself when none
-/// does. Used to scope the machine-local history cache.
+/// Workspace root, scoping the machine-local history cache: the
+/// nearest ancestor of the cwd whose `Cargo.toml` declares a
+/// `[workspace]` table; when no ancestor does, the nearest ancestor
+/// with any `Cargo.toml` (the crate root — cargo's implicit-workspace
+/// semantics, stable from any launch directory and one store per
+/// project, so single-crate projects need no `[workspace]` stanza);
+/// the start directory itself, with a warning, when no manifest exists
+/// at all — a bare invocation has no stable scoping directory closer
+/// than where the user launched it.
 pub(crate) fn workspace_root() -> std::path::PathBuf {
-    let mut dir = std::env::current_dir().unwrap_or_else(|err| {
+    let dir = std::env::current_dir().unwrap_or_else(|err| {
         eprintln!("warning: cannot resolve the cwd, using `.`: {err}");
         std::path::PathBuf::from(".")
     });
+    workspace_root_at(dir)
+}
+
+/// [`workspace_root`] walking from an explicit start directory; test
+/// seam.
+fn workspace_root_at(start: std::path::PathBuf) -> std::path::PathBuf {
+    let mut dir = start.clone();
+    // First manifest found while walking up is the nearest one.
+    let mut crate_root: Option<std::path::PathBuf> = None;
     loop {
         if let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml"))
             && manifest
@@ -76,13 +88,18 @@ pub(crate) fn workspace_root() -> std::path::PathBuf {
         {
             return dir;
         }
+        if dir.join("Cargo.toml").is_file() {
+            crate_root.get_or_insert_with(|| dir.clone());
+        }
         if !dir.pop() {
-            eprintln!(
-                "warning: no `[workspace]` ancestor found; the cwd (`{}`) scopes the history \
-                 cache — launch from a stable directory or cached results drift to a new key",
-                dir.display()
-            );
-            return dir;
+            return crate_root.unwrap_or_else(|| {
+                eprintln!(
+                    "warning: no Cargo.toml ancestor found; the cwd (`{}`) scopes the history \
+                     cache — launch from a stable directory or cached results drift to a new key",
+                    start.display()
+                );
+                start
+            });
         }
     }
 }
@@ -104,13 +121,13 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567\n",
         )
         .expect("ref");
-        let facts = git_annotation_at(&root).expect("plain checkout annotated");
+        let facts = git_annotation(&root).expect("plain checkout annotated");
         assert_eq!(facts.branch.as_deref(), Some("feature"));
         assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
         // A packed ref resolves when the loose file is gone.
         std::fs::remove_file(git.join("refs/heads/feature")).expect("remove loose ref");
         assert_eq!(
-            git_annotation_at(&root).map(|facts| facts.branch),
+            git_annotation(&root).map(|facts| facts.branch),
             None,
             "a packed-only ref has no branch name to resolve without the common dir"
         );
@@ -119,7 +136,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567 refs/heads/feature\n",
         )
         .expect("packed refs");
-        let facts = git_annotation_at(&root).expect("packed ref annotated");
+        let facts = git_annotation(&root).expect("packed ref annotated");
         assert_eq!(facts.branch.as_deref(), Some("feature"));
         assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
         // A detached HEAD carries the commit id and no branch.
@@ -128,7 +145,7 @@ mod tests {
             "fedcba0987654321fedcba0987654321fedcba09\n",
         )
         .expect("detached HEAD");
-        let facts = git_annotation_at(&root).expect("detached HEAD annotated");
+        let facts = git_annotation(&root).expect("detached HEAD annotated");
         assert_eq!(facts.branch, None);
         assert_eq!(facts.commit, "fedcba0987654321fedcba0987654321fedcba09");
         // A linked worktree: `.git` is a `gitdir:` pointer, and the loose
@@ -151,13 +168,45 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567\n",
         )
         .expect("main ref");
-        let facts = git_annotation_at(&worktree).expect("linked worktree annotated");
+        let facts = git_annotation(&worktree).expect("linked worktree annotated");
         assert_eq!(facts.branch.as_deref(), Some("feature"));
         assert_eq!(facts.commit, "0123456789abcdef0123456789abcdef01234567");
         // No checkout at all: no annotation, never an error.
         let bare = root.join("bare");
         std::fs::create_dir_all(&bare).expect("bare dir");
-        assert_eq!(git_annotation_at(&bare), None);
+        assert_eq!(git_annotation(&bare), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_root_picks_workspace_then_crate_root_then_start() {
+        let root = std::env::temp_dir().join(format!("tourbillon-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A workspace member: the `[workspace]` root wins over nearer
+        // member manifests.
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("member/sub")).expect("create member");
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\n").expect("workspace manifest");
+        std::fs::write(ws.join("member/Cargo.toml"), "[package]\n").expect("member manifest");
+        assert_eq!(workspace_root_at(ws.join("member/sub")), ws);
+        assert_eq!(workspace_root_at(ws.join("member")), ws);
+        // A single crate: no `[workspace]` anywhere, the crate root (the
+        // nearest manifest, not an outer one) scopes the cache.
+        let crate_dir = root.join("crate");
+        std::fs::create_dir_all(crate_dir.join("sub")).expect("create crate");
+        std::fs::write(crate_dir.join("Cargo.toml"), "[package]\n").expect("crate manifest");
+        assert_eq!(workspace_root_at(crate_dir.join("sub")), crate_dir);
+        std::fs::create_dir_all(crate_dir.join("nested")).expect("create nested crate");
+        std::fs::write(crate_dir.join("nested/Cargo.toml"), "[package]\n")
+            .expect("nested manifest");
+        assert_eq!(
+            workspace_root_at(crate_dir.join("nested")),
+            crate_dir.join("nested")
+        );
+        // No manifest anywhere up the tree: the start directory itself.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(bare.join("sub")).expect("create bare");
+        assert_eq!(workspace_root_at(bare.join("sub")), bare.join("sub"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

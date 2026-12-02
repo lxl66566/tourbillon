@@ -251,7 +251,7 @@ Hash choice rationale: false-hit prevention is structural (identical bytes ⇒ i
 
 ### 6.3 Storage layout
 
-Machine-local user cache (Windows `%LOCALAPPDATA%`, elsewhere `XDG_CACHE_HOME` or `~/.cache`), never `target/` (wiped by `cargo clean`) and never repo-local:
+Machine-local user cache (Windows `%LOCALAPPDATA%`, elsewhere `XDG_CACHE_HOME` or `~/.cache`), never `target/` (wiped by `cargo clean`) and never repo-local. The workspace root is the nearest ancestor of the cwd whose `Cargo.toml` declares a `[workspace]` table; when no ancestor does, the nearest ancestor with any `Cargo.toml` (the crate root — implicit-workspace semantics, so single-crate projects scope their own store without a `[workspace]` stanza); the cwd itself, with a warning, when no manifest exists at all. Discovered once per run; the same root scopes the store and annotates the run's git facts. Storage layout:
 
 ```
 <cache>/tourbillon/workspaces/<ws-key>/    ws-key = xxh3-128(workspace root abs path)[:16]
