@@ -158,7 +158,12 @@ const MIN_CHANGE_PAIRS_PER_COPY: usize = 2;
 /// empty; the caller fills the identity labels (fingerprint or binary
 /// identity). The wall clock for the cap accumulates both sides' sample
 /// durations (probe rounds are warm-up and do not count), mirroring the
-/// solo seam, so synthetic pair values drive the cap in tests.
+/// solo seam, so synthetic pair values drive the cap in tests. The
+/// stopping loop lives here in the parent — a worker child only serves
+/// `probe` and `run` commands at the parent's request — so a raised
+/// `min_samples` floor reaches the comparison through this config, never
+/// through worker argv: there is no measurement logic in the worker to
+/// keep it in sync with.
 pub fn compare_live(
     mut a_child: Worker,
     mut b_child: Worker,
@@ -263,6 +268,44 @@ pub fn compare_live_copies(
     ))
 }
 
+/// Iterations per sample both arms must probe to before a pair counts
+/// as cheap-and-micro: the probe sizes one sample to the slice target,
+/// so `iters >= MICRO_ITERS_PER_SAMPLE` means one execution of the arm
+/// costs at most an `MICRO_ITERS_PER_SAMPLE`-th of the slice scale. A
+/// full draw of both arms then runs far under the slice scale, and the
+/// pair's wall cost is dominated by fixed ceremony (spawn floors,
+/// re-probe rounds, the confirmation redraw) rather than by the
+/// measurement itself.
+const MICRO_ITERS_PER_SAMPLE: u64 = 8;
+
+/// Whether a pair's probe results classify it cheap-and-micro: both arms
+/// probe to at least `MICRO_ITERS_PER_SAMPLE` iterations per sample, so
+/// one workload draw of both arms costs far under the slice scale.
+/// Cheap-and-micro pairs trigger the cost-adaptive pair defaults
+/// (unduplicated layout, no confirmation redraw); slice-scale draws (one
+/// iteration per sample) always keep today's rigor. Explicit knobs
+/// (pair spec or CLI) are never adjusted by this classification — the
+/// caller owns that resolution.
+#[must_use]
+pub fn pair_is_micro(cand_iters: u64, base_iters: u64) -> bool {
+    cand_iters >= MICRO_ITERS_PER_SAMPLE && base_iters >= MICRO_ITERS_PER_SAMPLE
+}
+
+/// Probe one arm body of an in-process pair and return the iteration
+/// count its samples run at: the same probe as the solo flow, sizing one
+/// sample to the slice target, with the probe rounds as the warm-up. The
+/// dispatch layer probes each arm once, feeds the results into
+/// [`compare_arms_probed`], and classifies the pair's cost from them
+/// (see [`pair_is_micro`]) — the estimate reuses a probe the pair loop
+/// needs anyway, so it is free.
+pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
+    probe::probe(
+        &mut |iters| time_n(iters, f),
+        cfg.slice_ns,
+        clock::probe_min_timing_ns(cfg.timer_resolution_ns),
+    )
+}
+
 /// Interleaved paired measurement of two in-process callables (DESIGN
 /// section 5.5): the cross-implementation A/B primitive. Both arms probe
 /// their own bodies independently, so asymmetric arms run at their own
@@ -305,22 +348,35 @@ pub fn compare_arms_copies(
     if let Err(err) = super::validate_cfg(cfg) {
         panic!("{err}");
     }
+    let cand_iters = probe_arm(&mut *cand[0], cfg);
+    let base_iters = probe_arm(&mut *base[0], cfg);
+    compare_arms_probed(cand, base, cand_iters, base_iters, cfg)
+}
+
+/// [`compare_arms_copies`] over pre-probed arms: `cand_iters` and
+/// `base_iters` are the probe results of the two arms' first copies
+/// (see [`probe_arm`]), so a caller that probed to classify the pair's
+/// cost reuses the same warm-up for the measurement instead of probing
+/// twice. Priming, the pair loop, and the outcome match
+/// [`compare_arms_copies`].
+#[must_use]
+pub fn compare_arms_probed(
+    mut cand: Vec<BenchFn<'_>>,
+    mut base: Vec<BenchFn<'_>>,
+    cand_iters: u64,
+    base_iters: u64,
+    cfg: &MeasureConfig,
+) -> AbOutcome {
+    // Programmer error, as in `compare_arms_copies`: the result type
+    // cannot carry the error, and silence would read as a verdict.
+    if let Err(err) = super::validate_cfg(cfg) {
+        panic!("{err}");
+    }
     let copies = cand.len().min(base.len());
     debug_assert_eq!(
         cand.len(),
         base.len(),
         "both arms carry the same copy count"
-    );
-    let min_timing = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
-    let cand_iters = probe::probe(
-        &mut |iters| time_n(iters, &mut *cand[0]),
-        cfg.slice_ns,
-        min_timing,
-    );
-    let base_iters = probe::probe(
-        &mut |iters| time_n(iters, &mut *base[0]),
-        cfg.slice_ns,
-        min_timing,
     );
     // Prime every copy once, like the worker path probes every copy:
     // copies 1..K-1 otherwise start cold inside the first sampling
@@ -540,7 +596,10 @@ pub(super) struct PairStats {
 ///    holds at least `MIN_CHANGE_PAIRS_PER_COPY` pairs. An ambiguous CI (overlapping a band edge)
 ///    stops nothing; the loop samples on until the CI settles or the cap fires. The trimmed
 ///    estimate behind the check is recomputed on a doubling pair-count schedule (4, 8, 16, ...
-///    pairs), keeping the total analysis cost linear in the pair count.
+///    pairs), keeping the total analysis cost linear in the pair count. `cfg.min_samples` floors
+///    both verdict stops: a draw landing in one mode of a multimodal body settles a misleadingly
+///    tight CI on that mode alone, so the caller's floor keeps the loop sampling toward the other
+///    modes. The cap is not floored.
 /// 2. Hard cap on accumulated wall time: stop with `Inconclusive`, never silently pretending
 ///    confidence. The budget counts both sides' sample times plus the parent-side overhead the
 ///    sample values do not carry (worker RPC round-trips, the checks' own analysis), and the pair
@@ -624,11 +683,15 @@ fn pair_loop(
             overhead_ns = overhead_ns.saturating_add(call.elapsed().as_nanos() as u64);
             match verdict {
                 Some(v @ (Verdict::Improved | Verdict::Regressed))
-                    if d.len() / copies.max(1) >= MIN_CHANGE_PAIRS_PER_COPY =>
+                    if d.len() / copies.max(1) >= MIN_CHANGE_PAIRS_PER_COPY
+                        && d.len() >= cfg.min_samples =>
                 {
                     break 'stop v;
                 },
-                Some(Verdict::Unchanged) if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base => {
+                Some(Verdict::Unchanged)
+                    if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base
+                        && d.len() >= cfg.min_samples =>
+                {
                     break 'stop Verdict::Unchanged;
                 },
                 _ => {},
@@ -786,6 +849,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns,
             noise_threshold: 0.01,
+            min_samples: 0,
             timer_resolution_ns: 0,
         }
     }
@@ -795,6 +859,32 @@ mod tests {
             (actual - expected).abs() <= rel * expected.abs(),
             "actual {actual}, expected {expected}"
         );
+    }
+
+    /// Busy-spin for `micros` of wall time per call: a body with a real,
+    /// scheduler-visible cost, unlike the synthetic pair streams.
+    fn spin(micros: u64) -> impl FnMut() {
+        move || {
+            let deadline = Instant::now() + Duration::from_micros(micros);
+            while Instant::now() < deadline {}
+            std::hint::black_box(0u64);
+        }
+    }
+
+    /// Config for the real-spin pair tests: a 1 ms slice fits several
+    /// 60/150 µs calls per sample, the 25% noise band tolerates spin
+    /// jitter, and the 500 ms cap bounds a loaded machine's stretched
+    /// samples.
+    fn spin_cfg() -> MeasureConfig {
+        MeasureConfig {
+            slice_ns: 1_000_000,
+            precision: 0.02,
+            confidence: 0.95,
+            max_time_ns: 500_000_000,
+            noise_threshold: 0.25,
+            min_samples: 0,
+            timer_resolution_ns: 0,
+        }
     }
 
     /// Precomputed (candidate, baseline) pair stream. `copies` cycles the
@@ -857,6 +947,59 @@ mod tests {
         fn finish(&mut self) -> Result<(), Error> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn pair_is_micro_requires_both_arms_far_under_the_slice_scale() {
+        // The probe sizes one sample to the slice target, so iterations
+        // per sample are the slice-relative cost: both arms need at
+        // least eight per sample (a full draw at most a quarter of the
+        // slice scale); a slice-scale draw (one iteration per sample)
+        // never classifies micro, and one expensive arm is enough to
+        // keep the pair at today's rigor.
+        assert!(pair_is_micro(8, 100_000));
+        assert!(!pair_is_micro(7, 100_000));
+        assert!(
+            !pair_is_micro(1, 100_000),
+            "a slice-scale arm keeps the rigor"
+        );
+        assert!(
+            !pair_is_micro(100_000, 1),
+            "a slice-scale arm keeps the rigor"
+        );
+        assert!(!pair_is_micro(1, 1));
+    }
+
+    #[test]
+    fn min_samples_floor_holds_both_verdict_stops() {
+        // The decisive diff of `early_accept_on_obvious_difference`
+        // stops after one batch by default; a floor of 9 holds the
+        // change-verdict stop (and the precision stop) until the
+        // doubling check at 16 covers it, so a draw landing in one mode
+        // of a multimodal body cannot settle on that mode's CI alone.
+        let mut src = MockSource::new(vec![(800, 1000); 1000]);
+        let floored = MeasureConfig {
+            min_samples: 9,
+            ..cfg(u64::MAX)
+        };
+        let out = pair_loop(&mut src, 1, 1, 1, &floored).unwrap();
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.pairs, 16, "the change-verdict stop waits for the floor");
+
+        // The precision stop is held too.
+        let jitter = [(1001, 1000), (999, 1000), (1002, 1000), (998, 1000)];
+        let pairs: Vec<(u64, u64)> = (0..100).map(|i| jitter[i % 4]).collect();
+        let mut src = MockSource::new(pairs);
+        let out = pair_loop(&mut src, 1, 1, 1, &floored).unwrap();
+        assert_eq!(out.verdict, Verdict::Unchanged);
+        assert_eq!(out.pairs, 16, "the precision stop waits for the floor");
+
+        // Source exhaustion is not floored: the stream ends before the
+        // floor and the verdict falls back to the last CI.
+        let mut src = MockSource::new(vec![(800, 1000); 8]);
+        let out = pair_loop(&mut src, 1, 1, 1, &floored).unwrap();
+        assert_eq!(out.pairs, 8);
+        assert_eq!(out.verdict, Verdict::Improved);
     }
 
     #[test]
@@ -940,6 +1083,7 @@ mod tests {
         let mut src = MockSource::new(pairs);
         let noisy = MeasureConfig {
             noise_threshold: 0.05,
+            min_samples: 0,
             ..cfg(u64::MAX)
         };
         let out = pair_loop(&mut src, 1, 1, 1, &noisy).unwrap();
@@ -963,6 +1107,7 @@ mod tests {
         let mut src = MockSource::new(pairs);
         let narrow_band = MeasureConfig {
             noise_threshold: 0.0005,
+            min_samples: 0,
             ..cfg(u64::MAX)
         };
         let out = pair_loop(&mut src, 1, 1, 1, &narrow_band).unwrap();
@@ -1010,6 +1155,7 @@ mod tests {
         let mut src = MockSource::new(pairs);
         let tick_cfg = MeasureConfig {
             noise_threshold: 0.0,
+            min_samples: 0,
             timer_resolution_ns: 20,
             ..cfg(u64::MAX)
         };
@@ -1043,61 +1189,122 @@ mod tests {
     }
 
     #[test]
-    fn compare_arms_probes_and_verdicts_real_bodies() {
-        // Two genuinely different implementations timed for real in this
-        // process: the candidate spins ~60 µs per call, the baseline
-        // ~150 µs. Each arm probes independently, so the iteration
-        // counts differ, and the verdict sign follows the
-        // candidate/baseline convention; swapping the arms flips it.
-        let spin = |micros: u64| {
+    fn compare_arms_probes_and_samples_real_bodies() {
+        // Two genuinely different implementations timed for real in
+        // this process: the candidate spins ~60 µs per call, the
+        // baseline ~150 µs. Verdicts and magnitudes derived from real
+        // spin times are load-sensitive: under a loaded CPU the
+        // scheduler preempts mid-sample and collapses the measured
+        // ratio toward parity, so this test asserts only invariants a
+        // loaded machine cannot break, and the verdict arithmetic is
+        // covered deterministically by the MockSource and synthetic
+        // pair_outcome tests. What only real bodies can cover stays
+        // here: the probe sizing batches from wall clock, the
+        // interleaved collection, and the outcome's bookkeeping.
+        let cand_calls = std::cell::Cell::new(0u64);
+        let base_calls = std::cell::Cell::new(0u64);
+        let mut cand = {
+            let calls = &cand_calls;
+            let mut body = spin(60);
             move || {
-                let deadline = Instant::now() + Duration::from_micros(micros);
-                while Instant::now() < deadline {}
-                std::hint::black_box(0u64);
+                calls.set(calls.get() + 1);
+                body();
             }
         };
-        let arms_cfg = MeasureConfig {
-            slice_ns: 1_000_000,
-            precision: 0.02,
-            confidence: 0.95,
-            max_time_ns: 500_000_000,
-            noise_threshold: 0.25,
-            timer_resolution_ns: 0,
+        let mut base = {
+            let calls = &base_calls;
+            let mut body = spin(150);
+            move || {
+                calls.set(calls.get() + 1);
+                body();
+            }
         };
-        let mut cand = spin(60);
-        let mut base = spin(150);
-        let out = compare_arms(&mut cand, &mut base, &arms_cfg);
-        assert_eq!(out.verdict, Verdict::Improved);
+        let out = compare_arms(&mut cand, &mut base, &spin_cfg());
         assert!(
-            out.pairs >= 4,
-            "a 2.5x difference settles in at least one batch: {}",
+            out.pairs >= BATCH_PAIRS,
+            "the loop collects at least one batch: {}",
             out.pairs
-        );
-        assert!(out.cand_iters > 1, "probe collapsed: {}", out.cand_iters);
-        assert!(out.base_iters > 1, "probe collapsed: {}", out.base_iters);
-        assert!(
-            out.cand_iters > out.base_iters,
-            "the slower arm must probe to fewer iterations: {}",
-            out.base_iters
-        );
-        // diff = candidate - baseline, so the implied baseline mean is
-        // cand_mean - diff; the candidate must be the faster arm.
-        assert!(
-            out.cand_mean < out.cand_mean - out.diff_mean,
-            "candidate {} vs implied baseline {}",
-            out.cand_mean,
-            out.cand_mean - out.diff_mean
         );
         assert_eq!(out.cand_samples.len(), out.pairs);
         assert_eq!(out.base_samples.len(), out.pairs);
-        assert!(out.pct < -50.0, "pct {}", out.pct);
+        assert!(out.cand_samples.iter().all(|&ns| ns > 0));
+        assert!(out.base_samples.iter().all(|&ns| ns > 0));
+        // The kept trio rests on one kept set: the outcome carries
+        // only the candidate mean and the diff, so the implied baseline
+        // mean `cand_mean - diff_mean` feeds the percent, and the two
+        // must agree with the reported `pct`.
+        let implied_base = out.cand_mean - out.diff_mean;
+        assert!(implied_base > 0.0, "implied baseline {implied_base}");
+        assert_close(out.pct, out.diff_mean / implied_base * 100.0, 1e-9);
+        assert_eq!(out.layout_copies, None, "a plain pair runs unduplicated");
+        assert_eq!(out.copy_pcts, None);
+        assert_eq!(out.copy_pairs, None);
         assert_eq!(out.id, "", "labels are filled by the dispatch layer");
-        // Swapping the arms flips the sign and the verdict.
-        let mut cand = spin(150);
-        let mut base = spin(60);
-        let swapped = compare_arms(&mut cand, &mut base, &arms_cfg);
-        assert_eq!(swapped.verdict, Verdict::Regressed);
-        assert!(swapped.pct > 50.0, "pct {}", swapped.pct);
+        assert_eq!(out.candidate, "");
+        assert_eq!(out.baseline, "");
+        // Every reported pair timed `cand_iters` executions of the
+        // candidate body, so the body's call count accounts for all
+        // pairs plus the fixed warm-up: one arm prime, the probe's
+        // discarded priming call, and at least one probe search round.
+        let cand_measured = out.pairs as u64 * out.cand_iters;
+        assert!(
+            cand_calls.get() >= cand_measured + 3,
+            "candidate body ran {} calls for {} pairs x {} iters",
+            cand_calls.get(),
+            out.pairs,
+            out.cand_iters
+        );
+        let base_measured = out.pairs as u64 * out.base_iters;
+        assert!(
+            base_calls.get() >= base_measured + 3,
+            "baseline body ran {} calls for {} pairs x {} iters",
+            base_calls.get(),
+            out.pairs,
+            out.base_iters
+        );
+    }
+
+    #[test]
+    #[ignore = "spawns four spinner threads per core; run via `cargo test --lib -- --ignored \
+                real_body`"]
+    fn real_body_pair_tests_hold_under_cpu_spinners() {
+        // Gated demonstration of the historical failure mode: scheduler
+        // preemption under a full set of CPU spinners lands mid-sample
+        // and collapses the measured ratio toward parity, so verdict
+        // assertions on real spin bodies used to flip to
+        // Unchanged/Inconclusive on loaded machines while quiet
+        // machines passed. The real-body tests now assert only
+        // load-independent invariants; this run re-executes both under
+        // four spinner threads per core to pin that they hold. The
+        // barrier holds the tests until every spinner is running, so
+        // the load is applied before the first sample.
+        use std::{
+            sync::{
+                Arc, Barrier,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread::available_parallelism,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let cores = available_parallelism().map_or(4, std::num::NonZero::get);
+        let ready = Arc::new(Barrier::new(cores * 4 + 1));
+        let spinners: Vec<_> = (0..cores * 4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                let ready = Arc::clone(&ready);
+                std::thread::spawn(move || {
+                    ready.wait();
+                    while !stop.load(Ordering::Relaxed) {}
+                })
+            })
+            .collect();
+        ready.wait();
+        compare_arms_probes_and_samples_real_bodies();
+        compare_arms_copies_reports_per_copy_bookkeeping();
+        stop.store(true, Ordering::Relaxed);
+        for spinner in spinners {
+            spinner.join().expect("spinner thread joins");
+        }
     }
 
     #[test]
@@ -1227,6 +1434,7 @@ mod tests {
         let mut src = MockSource::new(pairs);
         let zero_band = MeasureConfig {
             noise_threshold: 0.0,
+            min_samples: 0,
             ..cfg(u64::MAX)
         };
         let out = pair_loop(&mut src, 1, 1, 1, &zero_band).unwrap();
@@ -1356,38 +1564,167 @@ mod tests {
     }
 
     #[test]
-    fn compare_arms_copies_reports_per_copy_agreement() {
-        // Four copies of two genuinely different arms: every copy reads
-        // the same ~60% improvement, so the change verdict stands and
-        // the outcome carries the copy sweep.
-        let spin = |micros: u64| {
-            move || {
-                let deadline = Instant::now() + Duration::from_micros(micros);
-                while Instant::now() < deadline {}
-                std::hint::black_box(0u64);
-            }
-        };
-        let arms_cfg = MeasureConfig {
-            slice_ns: 1_000_000,
-            precision: 0.02,
-            confidence: 0.95,
-            // Generous cap absorbs CI scheduler bursts while quiet runs
-            // still stop as soon as every copy has two pairs.
-            max_time_ns: 500_000_000,
-            noise_threshold: 0.25,
-            timer_resolution_ns: 0,
-        };
+    fn pair_outcome_settles_agreement_and_assembles_copy_fields() {
+        // Deterministic verdict coverage for the duplicated pair path:
+        // the real-body tests assert only load-independent bookkeeping
+        // (see `compare_arms_copies_reports_per_copy_bookkeeping`), so
+        // the copy-agreement rule and the AbOutcome assembly rest on
+        // synthetic pair statistics here. Four agreeing copies keep
+        // the change verdict; a copy whose sign-flipped percent is
+        // confirmed by its own CI downgrades the pooled verdict to
+        // inconclusive (placement) while the copy fields still report
+        // the evidence.
+        let agreeing = vec![
+            CopyEvidence {
+                pct: -50.0,
+                pairs: 2,
+                ci: Some((-55.0, -45.0)),
+            },
+            CopyEvidence {
+                pct: -48.0,
+                pairs: 2,
+                ci: Some((-52.0, -44.0)),
+            },
+            CopyEvidence {
+                pct: -51.0,
+                pairs: 2,
+                ci: Some((-56.0, -46.0)),
+            },
+            CopyEvidence {
+                pct: -49.0,
+                pairs: 2,
+                ci: Some((-53.0, -45.0)),
+            },
+        ];
+        let out = pair_outcome(
+            PairStats {
+                verdict: Verdict::Improved,
+                inconclusive_reason: None,
+                diff_mean: -500.0,
+                ci: (-560.0, -440.0),
+                base_mean: 1000.0,
+                cand_mean: 500.0,
+                cand_ci: (460.0, 540.0),
+                pairs: 8,
+                cand_ns: vec![5_000; 8],
+                base_ns: vec![10_000; 8],
+                copy_evidence: agreeing,
+            },
+            4,
+            10,
+            20,
+            &cfg(u64::MAX),
+            None,
+        );
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.layout_copies, Some(4));
+        assert_eq!(out.copy_pcts, Some(vec![-50.0, -48.0, -51.0, -49.0]));
+        assert_eq!(out.copy_pairs, Some(vec![2, 2, 2, 2]));
+        assert_eq!(out.cand_iters, 10);
+        assert_eq!(out.base_iters, 20);
+        assert_close(out.diff_mean, -500.0, 1e-12);
+        assert_close(out.pct, -50.0, 1e-12);
+        assert_eq!(out.pairs, 8);
+        assert_eq!(out.cand_samples, vec![5_000; 8]);
+        assert_eq!(out.base_samples, vec![10_000; 8]);
+        assert_eq!(out.inconclusive_reason, None);
+        assert_eq!(out.confirmation, None);
+        assert!(out.id.is_empty() && out.candidate.is_empty() && out.baseline.is_empty());
+        assert_eq!(out.kernel_share, None, "no rusage window was passed");
+
+        // Copy 2's percent sign flips and its tight two-pair CI
+        // excludes the pooled diff, so the pooled change verdict
+        // downgrades and names the placement.
+        let disagreeing = vec![
+            CopyEvidence {
+                pct: -20.0,
+                pairs: 2,
+                ci: Some((-25.0, -15.0)),
+            },
+            CopyEvidence {
+                pct: -20.0,
+                pairs: 2,
+                ci: Some((-25.0, -15.0)),
+            },
+            CopyEvidence {
+                pct: 5.0,
+                pairs: 2,
+                ci: Some((4.5, 5.5)),
+            },
+            CopyEvidence {
+                pct: -20.0,
+                pairs: 2,
+                ci: Some((-25.0, -15.0)),
+            },
+        ];
+        let out = pair_outcome(
+            PairStats {
+                verdict: Verdict::Improved,
+                inconclusive_reason: None,
+                diff_mean: -137.5,
+                ci: (-200.0, -75.0),
+                base_mean: 1000.0,
+                cand_mean: 862.5,
+                cand_ci: (800.0, 925.0),
+                pairs: 8,
+                cand_ns: vec![900; 8],
+                base_ns: vec![1000; 8],
+                copy_evidence: disagreeing,
+            },
+            4,
+            1,
+            1,
+            &cfg(u64::MAX),
+            None,
+        );
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Placement));
+        assert_eq!(out.copy_pcts, Some(vec![-20.0, -20.0, 5.0, -20.0]));
+
+        // An unduplicated draw reports no copy fields.
+        let out = pair_outcome(
+            PairStats {
+                verdict: Verdict::Unchanged,
+                inconclusive_reason: None,
+                diff_mean: 0.0,
+                ci: (-10.0, 10.0),
+                base_mean: 1000.0,
+                cand_mean: 1000.0,
+                cand_ci: (990.0, 1010.0),
+                pairs: 4,
+                cand_ns: vec![1000; 4],
+                base_ns: vec![1000; 4],
+                copy_evidence: Vec::new(),
+            },
+            1,
+            1,
+            1,
+            &cfg(u64::MAX),
+            None,
+        );
+        assert_eq!(out.verdict, Verdict::Unchanged);
+        assert_eq!(out.layout_copies, None);
+        assert_eq!(out.copy_pcts, None);
+        assert_eq!(out.copy_pairs, None);
+    }
+
+    #[test]
+    fn compare_arms_copies_reports_per_copy_bookkeeping() {
+        // Four layout copies of two genuinely different arms, timed
+        // for real in this process. Per-copy sign agreement is a
+        // property of the measured ratio, which a loaded machine
+        // collapses toward parity, so this test asserts the
+        // load-independent plumbing: every collected pair is
+        // accounted to a measured copy, and an unduplicated run
+        // reports no copy fields. The agreement rule and the verdict
+        // it settles rest on the synthetic pair_outcome test and the
+        // MockSource copy tests.
+        let arms_cfg = spin_cfg();
         let mut cand_bodies: Vec<Box<dyn FnMut()>> = (0..4)
-            .map(|_| {
-                let spin = spin(60);
-                Box::new(spin) as Box<dyn FnMut()>
-            })
+            .map(|_| Box::new(spin(60)) as Box<dyn FnMut()>)
             .collect();
         let mut base_bodies: Vec<Box<dyn FnMut()>> = (0..4)
-            .map(|_| {
-                let spin = spin(150);
-                Box::new(spin) as Box<dyn FnMut()>
-            })
+            .map(|_| Box::new(spin(150)) as Box<dyn FnMut()>)
             .collect();
         let cand = cand_bodies
             .iter_mut()
@@ -1398,26 +1735,36 @@ mod tests {
             .map(|b| &mut **b as BenchFn)
             .collect::<Vec<_>>();
         let out = compare_arms_copies(cand, base, &arms_cfg);
-        assert_eq!(out.verdict, Verdict::Improved);
         assert_eq!(out.layout_copies, Some(4));
-        let pcts = out.copy_pcts.expect("duplicated draw carries copy pcts");
-        assert_eq!(pcts.len(), 4);
-        assert!(pcts.iter().all(|&pct| pct < -30.0), "{pcts:?}");
         let copy_pairs = out
             .copy_pairs
-            .expect("duplicated draw carries copy pair counts");
-        assert_eq!(copy_pairs.len(), 4, "{copy_pairs:?}");
-        assert!(
-            copy_pairs.iter().all(|&n| n >= 2),
-            "the change verdict waits for at least two pairs per copy: {copy_pairs:?}"
+            .expect("a duplicated draw carries per-copy pair counts");
+        assert_eq!(
+            copy_pairs.len(),
+            4,
+            "one batch already covers every copy: {copy_pairs:?}"
         );
+        assert_eq!(
+            copy_pairs.iter().sum::<usize>(),
+            out.pairs,
+            "every collected pair is accounted to a copy"
+        );
+        let copy_pcts = out
+            .copy_pcts
+            .expect("a duplicated draw carries per-copy pcts");
+        assert_eq!(copy_pcts.len(), copy_pairs.len());
+        assert_eq!(out.cand_samples.len(), out.pairs);
+        assert_eq!(out.base_samples.len(), out.pairs);
+        let implied_base = out.cand_mean - out.diff_mean;
+        assert!(implied_base > 0.0, "implied baseline {implied_base}");
+        assert_close(out.pct, out.diff_mean / implied_base * 100.0, 1e-9);
         // An unduplicated draw keeps today's shape: no copy fields.
         let mut cand = spin(60);
         let mut base = spin(150);
         let plain = compare_arms(&mut cand, &mut base, &arms_cfg);
         assert_eq!(plain.layout_copies, None);
         assert_eq!(plain.copy_pcts, None);
-        assert_eq!(plain.verdict, Verdict::Improved);
+        assert_eq!(plain.copy_pairs, None);
     }
 
     #[test]

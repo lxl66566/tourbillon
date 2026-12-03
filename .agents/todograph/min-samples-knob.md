@@ -1,12 +1,14 @@
 ---
 id: min-samples-knob
 description: "per-bench/pair opt-in sample floor (plus a global --min-samples): bimodal slow-mode draws stop at 4-8 samples with a misleadingly tight CI"
-status: open
+status: done
 priority: 1
 type: task
 tags: [cli, statistics, rigor]
+assignee: lane-ab
 created_at: 2026-12-02T19:48:32.931416965Z
-updated_at: 2026-12-02T19:53:51.468150044Z
+updated_at: 2026-12-03T05:40:37.259506995Z
+done_at: 2026-12-03T05:40:37.259506995Z
 ---
 Field feedback (AbsoluteX, 2026-12-03) calls this the biggest practical gap, with reproducible evidence: bimodal benches report tourbillon 3548-3724 us (std_mpsc_unbounded/100000) and 930/966/3960 us across three runs (youpipe_mpmc/100000) where criterion sits at 1190-1268 and 1097-1196 us. Cause is not the timer: when a whole draw lands in the slow mode, that mode is itself stable, so 4-8 samples meet the +-1-2% precision target and the loop stops before the fast mode is ever sampled. --precision cannot fix it (the slow mode genuinely is tight); a sample-count floor can.
 

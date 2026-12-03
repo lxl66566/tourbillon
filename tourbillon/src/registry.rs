@@ -38,6 +38,9 @@ pub struct RegistryEntry {
     /// and the resolved group thunk applies to every contained bench
     /// without its own.
     throughput_cache: OnceLock<Throughput>,
+    /// Per-bench sample floor (the `min_samples` attribute option): see
+    /// `BenchSpec::min_samples` for the semantics.
+    pub min_samples: Option<usize>,
     /// Erased entry point; one call performs one execution of the bench
     /// body.
     ///
@@ -171,6 +174,7 @@ fn compose() -> Vec<RegistryEntry> {
                 tags,
                 throughput,
                 throughput_cache: OnceLock::new(),
+                min_samples: bench.raw.min_samples,
                 f: bench.raw.f,
                 index: bench.index,
             }

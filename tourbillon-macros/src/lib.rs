@@ -36,6 +36,13 @@ use syn::{
 /// - `types = [T, ...]`: generic monomorphization, one entry per type, id suffix `/T`; the generic
 ///   fn takes no runtime parameters, so values it needs are created inside its body (e.g.
 ///   `T::default()`)
+/// - `min_samples = <n>`: floor on collected samples before the sequential precision rule may stop
+///   the sampling loop. A multimodal body (bimodal channels, allocator warm-up) otherwise stops on
+///   whichever mode the first draws land in, reporting a misleadingly tight CI; the floor keeps the
+///   loop sampling toward the other modes at the cost of wall time on every well-behaved run, so it
+///   is the author's opt-in. Combines with the CLI `--min-samples` floor by maximum and rides the
+///   binary fingerprint: changing it re-measures, without config-hash churn. The cap is not floored
+///   — the loop still exits `imprecise` when the budget runs out under the floor
 ///
 /// A throughput expression may reference the parameter of an `args` bench (`bytes = 4 * n`) or
 /// the type parameter of a `types` bench (`bytes = size_of::<T>() as u64`): it is evaluated per
@@ -132,6 +139,7 @@ struct BenchOptions {
     args: Option<Vec<Expr>>,
     types: Option<Vec<Type>>,
     throughput: Option<ThroughputOption>,
+    min_samples: Option<usize>,
 }
 
 /// Parsed `#[bench_group]` options.
@@ -151,6 +159,7 @@ impl BenchOptions {
             args: None,
             types: None,
             throughput: None,
+            min_samples: None,
         };
         for meta in metas {
             let Meta::NameValue(nv) = &meta else {
@@ -217,11 +226,20 @@ impl BenchOptions {
                     }
                     options.throughput = Some(parse_throughput(&meta, nv)?);
                 },
+                "min_samples" => {
+                    if options.min_samples.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            meta,
+                            "`min_samples` is specified more than once",
+                        ));
+                    }
+                    options.min_samples = Some(expect_int_lit(&nv.value, "min_samples")?);
+                },
                 _ => {
                     return Err(syn::Error::new_spanned(
                         meta,
-                        "unknown bench option; expected `name`, `tags`, `args`, `types`, or a \
-                         throughput option",
+                        "unknown bench option; expected `name`, `tags`, `args`, `types`, \
+                         `min_samples`, or a throughput option",
                     ));
                 },
             }
@@ -305,6 +323,26 @@ fn expect_str_lit(expr: &Expr, option: &str) -> syn::Result<LitStr> {
         Err(syn::Error::new_spanned(
             expr,
             format!("`{option}` expects a string literal"),
+        ))
+    }
+}
+
+/// Extract a non-negative integer literal from an option value.
+fn expect_int_lit(expr: &Expr, option: &str) -> syn::Result<usize> {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Int(lit), ..
+    }) = expr
+    {
+        lit.base10_parse().map_err(|err| {
+            syn::Error::new_spanned(
+                lit,
+                format!("`{option}` expects a non-negative integer literal: {err}"),
+            )
+        })
+    } else {
+        Err(syn::Error::new_spanned(
+            expr,
+            format!("`{option}` expects a non-negative integer literal"),
         ))
     }
 }
@@ -700,12 +738,18 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         } else {
             quote!(::core::option::Option::None)
         };
+        let min_samples = if let Some(n) = options.min_samples {
+            quote!(::core::option::Option::Some(#n))
+        } else {
+            quote!(::core::option::Option::None)
+        };
         registers.push(quote! {
             ::tourbillon::__tourbillon_register_bench! {
                 module_path: ::core::module_path!(),
                 name: #id,
                 tags: #tags,
                 throughput: #throughput,
+                min_samples: #min_samples,
                 f: #name,
             }
         });
@@ -944,6 +988,58 @@ mod tests {
         .expect("raw ident group modules expand");
         assert!(tokens.contains("\"r#match\""), "{tokens}");
         assert!(tokens.contains("\"match\""), "{tokens}");
+    }
+
+    #[test]
+    fn min_samples_option_parses_and_rejects_bad_values() {
+        // The floor reaches the registry entry as a plain usize option;
+        // malformed values fail expansion with a located message.
+        let tokens = expand_bench_str(
+            quote!(min_samples = 16),
+            quote!(
+                fn f() {}
+            ),
+        )
+        .expect("min_samples expands");
+        assert!(
+            tokens.contains("min_samples") && tokens.contains("16usize"),
+            "{tokens}"
+        );
+        let plain = expand_bench_str(
+            quote!(),
+            quote!(
+                fn f() {}
+            ),
+        )
+        .expect("no options expand");
+        assert!(
+            plain.contains("min_samples") && !plain.contains(":: core :: option :: Option :: Some"),
+            "{plain}"
+        );
+        let err = expand_bench_str(
+            quote!(min_samples = 16, min_samples = 32),
+            quote!(
+                fn f() {}
+            ),
+        )
+        .expect_err("a repeated min_samples must fail expansion");
+        assert!(err.contains("more than once"), "{err}");
+        let err = expand_bench_str(
+            quote!(min_samples = -1),
+            quote!(
+                fn f() {}
+            ),
+        )
+        .expect_err("a negative floor must fail expansion");
+        assert!(err.contains("non-negative integer"), "{err}");
+        let err = expand_bench_str(
+            quote!(min_samples = "x"),
+            quote!(
+                fn f() {}
+            ),
+        )
+        .expect_err("a non-integer floor must fail expansion");
+        assert!(err.contains("non-negative integer"), "{err}");
     }
 
     #[test]

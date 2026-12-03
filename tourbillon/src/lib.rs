@@ -49,7 +49,8 @@
 //! For cases the attribute cannot express, register programmatically with
 //! [`bench_fn`] / [`bench_with_setup`] and start via [`main_with`]. To
 //! A/B two different implementations of one workload — interleaved in
-//! the same process, on one shared input — register an [`ab_pair`].
+//! the same process, on one shared input — register an [`ab_pair`],
+//! or an [`ab_pair_state`] when the arms carry mutable state.
 //!
 //! # Bench function contract
 //!
@@ -146,6 +147,10 @@ pub struct BenchSpec {
     /// returned body performs exactly one clone (and drop) of it. `None`
     /// for every other entry, by-ref shared input included.
     clone_probe: Option<StartBody>,
+    /// Per-bench sample floor: keeps the sampling loop running past a
+    /// misleadingly tight CI on a multimodal body (see
+    /// [`BenchSpec::min_samples`]).
+    min_samples: Option<usize>,
 }
 
 impl BenchSpec {
@@ -157,6 +162,7 @@ impl BenchSpec {
             throughput: None,
             runner,
             clone_probe: None,
+            min_samples: None,
         }
     }
 
@@ -164,6 +170,25 @@ impl BenchSpec {
     #[must_use]
     pub fn throughput(mut self, throughput: Throughput) -> Self {
         self.throughput = Some(throughput);
+        self
+    }
+
+    /// Set this bench's floor on collected samples before the sequential
+    /// precision rule may stop the sampling loop. A workload whose draws
+    /// can land in distinct modes (bimodal channels, allocator warm-up)
+    /// otherwise stops on whichever mode the first draws hit — that mode
+    /// is itself stable, so 4-8 samples meet the precision target and
+    /// the loop ends with a misleadingly tight CI before the other modes
+    /// are ever sampled. The floor keeps the loop sampling toward them;
+    /// it costs wall time on every well-behaved run, so it is the
+    /// author's opt-in, not a default. Combines with the CLI
+    /// `--min-samples` floor by maximum, and rides the binary
+    /// fingerprint: changing it rebuilds and re-fingerprints the binary,
+    /// so no `config_hash` churn. The cap is not floored — the loop
+    /// still exits `imprecise` when the budget runs out under the floor.
+    #[must_use]
+    pub fn min_samples(mut self, samples: usize) -> Self {
+        self.min_samples = Some(samples);
         self
     }
 }
@@ -238,6 +263,7 @@ where
             Box::new(move || routine(std::hint::black_box(input.get()))) as Body
         }),
         clone_probe: Some(clone_probe_start(probe_input)),
+        min_samples: None,
     }
 }
 
@@ -262,8 +288,9 @@ impl RegistryBuilder {
     }
 
     /// Register one A/B pair (DESIGN section 5.5). The pair expands into
-    /// the two solo arm benches (`<id>/candidate`, `<id>/baseline`) plus
-    /// the interleaved pair measurement reported under `id`.
+    /// the two solo arm benches (`<id>/candidate`, `<id>/baseline`, or
+    /// the pair's custom arm names) plus the interleaved pair
+    /// measurement reported under `id`.
     #[must_use]
     pub fn ab_pair(mut self, spec: AbPairSpec) -> Self {
         self.pairs.push(spec);
@@ -323,7 +350,8 @@ impl<I: Clone> SharedInput<I> {
 /// public so callers can set `group` like on [`BenchSpec`].
 pub struct AbPairSpec {
     /// Canonical pair id; the arms report as `<id>/candidate` and
-    /// `<id>/baseline`.
+    /// `<id>/baseline`, or `<id>/<name>` under
+    /// [`AbPairSpec::with_arm_names`].
     pub id: String,
     /// Group path of the pair and both arms.
     pub group: Vec<String>,
@@ -343,6 +371,15 @@ pub struct AbPairSpec {
     /// `None` follows the CLI default (`--layout-copies`), `Some(0)`
     /// disables duplication, `Some(k)` duplicates at `k` addresses.
     layout_copies: Option<usize>,
+    /// Explicit floor on collected pairs: keeps the pair loop sampling
+    /// past a misleadingly tight CI on a multimodal body (see
+    /// [`AbPairSpec::min_pairs`]).
+    min_pairs: Option<usize>,
+    /// Explicit confirmation-draw count of this pair (see
+    /// [`AbPairSpec::confirm_draws`]).
+    confirm_draws: Option<usize>,
+    /// Custom arm id suffixes (see [`AbPairSpec::with_arm_names`]).
+    arm_names: Option<(String, String)>,
 }
 
 impl AbPairSpec {
@@ -373,6 +410,72 @@ impl AbPairSpec {
             layout::MAX_LAYOUT_COPIES
         );
         self.layout_copies = Some(copies);
+        self
+    }
+
+    /// Set this pair's floor on collected pairs before the sequential
+    /// stopping rules may stop the pair loop. A pair whose draws can
+    /// land in distinct modes of a multimodal body otherwise settles a
+    /// verdict on whichever mode the first pairs hit — that mode is
+    /// stable, so 4-8 pairs meet the CI rules and the loop ends without
+    /// the other mode ever sampled. The floor keeps the loop pairing
+    /// toward the other modes; it scales the pair's cost linearly and
+    /// buys evidence, never a guaranteed mode hit, so it is the
+    /// author's opt-in. Combines with the CLI `--min-samples` floor by
+    /// maximum and rides the binary fingerprint. The cap is not
+    /// floored — the loop still exits `inconclusive (cap)` when the
+    /// budget runs out under the floor.
+    #[must_use]
+    pub fn min_pairs(mut self, pairs: usize) -> Self {
+        self.min_pairs = Some(pairs);
+        self
+    }
+
+    /// Set the number of confirmation draws settling this pair's change
+    /// verdict (`0` disables): overrides the `--confirm-draws` flag and
+    /// the cost-adaptive default (which skips the redraw on a
+    /// cheap-and-micro pair). A skipped adaptive confirmation is
+    /// annotated as such in the outcome; an explicit `0` here is the
+    /// caller's own choice and stays unannotated.
+    ///
+    /// # Panics
+    ///
+    /// When `draws` exceeds the CLI knob's cap (16): each draw costs
+    /// about the first measurement plus two process spawns.
+    #[must_use]
+    pub fn confirm_draws(mut self, draws: usize) -> Self {
+        assert!(
+            draws <= cli::MAX_CONFIRM_DRAWS,
+            "confirm_draws must be at most {}, got {draws}",
+            cli::MAX_CONFIRM_DRAWS
+        );
+        self.confirm_draws = Some(draws);
+        self
+    }
+
+    /// Name the two arms in their ids: they report as
+    /// `<id>/<candidate>` and `<id>/<baseline>` instead of the default
+    /// `candidate`/`baseline` suffixes, so a zstdx-style pair reads
+    /// `<id>/zstdx` and `<id>/libzstd`. Naming only: the first routine
+    /// stays the candidate, and a `regressed` verdict still means it is
+    /// slower.
+    ///
+    /// # Panics
+    ///
+    /// When either name is empty or the two names are equal: empty
+    /// names craft degenerate ids, equal ones collide the two arm
+    /// benches, whose results files would overwrite each other.
+    #[must_use]
+    pub fn with_arm_names(mut self, candidate: &str, baseline: &str) -> Self {
+        assert!(
+            !candidate.is_empty() && !baseline.is_empty(),
+            "arm names must not be empty, got `{candidate}` and `{baseline}`"
+        );
+        assert_ne!(
+            candidate, baseline,
+            "the two arm names must differ, both are `{candidate}`"
+        );
+        self.arm_names = Some((candidate.to_owned(), baseline.to_owned()));
         self
     }
 }
@@ -503,6 +606,55 @@ where
     })
 }
 
+/// Start thunk of one stateful arm ([`ab_pair_state`]): builds a fresh
+/// body per start by calling the factory with a clone of the shared
+/// input handle — the plain factory result when no layout copy is
+/// requested, else the requested copy monomorphization, so a
+/// confirmation redraw's worker serves one fixed copy of a duplicated
+/// stateful arm.
+fn arm_start_state<I, F, B>(input: Arc<SharedInput<Arc<I>>>, f: Arc<F>) -> StartBody
+where
+    I: 'static,
+    F: Fn(Arc<I>) -> B + 'static,
+    B: FnMut() + 'static,
+{
+    Box::new(move || match layout::arm_copy_from_env() {
+        None => Box::new(f(input.get())) as Body,
+        Some(k) => copy_dispatch!(k, |K| layout::state_copy_body::<K, B>(f(input.get()))),
+    })
+}
+
+/// Start thunk of the interleaved measurement of a stateful pair
+/// ([`ab_pair_state`]): one fresh factory build per arm per copy, so
+/// every measured body starts from fresh state while all draws share
+/// the lazily built input.
+fn pair_start_state<I, FC, BC, FB, BB>(
+    input: Arc<SharedInput<Arc<I>>>,
+    cand: Arc<FC>,
+    base: Arc<FB>,
+) -> StartPair
+where
+    I: 'static,
+    FC: Fn(Arc<I>) -> BC + 'static,
+    BC: FnMut() + 'static,
+    FB: Fn(Arc<I>) -> BB + 'static,
+    BB: FnMut() + 'static,
+{
+    Box::new(move |copies| {
+        input.get_ref();
+        if copies < 2 {
+            (vec![Box::new(cand(input.get())) as Body], vec![
+                Box::new(base(input.get())) as Body,
+            ])
+        } else {
+            (
+                layout::state_copy_bodies(&input, &cand, copies),
+                layout::state_copy_bodies(&input, &base, copies),
+            )
+        }
+    })
+}
+
 /// Clone-probe start thunk for one shared input (DESIGN section 4.4):
 /// joins the built input at entry start, then performs exactly one
 /// clone (and drop) of it per call, mirroring the per-execution clone
@@ -536,7 +688,11 @@ where
 ///
 /// The routines must be `Fn` (no captured mutable state): the same
 /// instance serves the solo arm entries and the interleaved pair. For
-/// stateful bodies, register two ordinary benches instead.
+/// stateful bodies (a reused decoder and output buffer), use
+/// [`ab_pair_state`], whose per-draw factories build fresh state for
+/// every measurement; registering two ordinary benches instead would
+/// lose the interleaved pair's drift cancellation, which is the reason
+/// to use a pair at all.
 ///
 /// Pick the pair form by input mutability: bodies that modify the input
 /// in place need a fresh clone per execution and belong in
@@ -566,6 +722,9 @@ where
         baseline_probe: None,
         pair: pair_start(input, cand, base),
         layout_copies: None,
+        min_pairs: None,
+        confirm_draws: None,
+        arm_names: None,
     }
 }
 
@@ -602,6 +761,70 @@ where
         baseline_probe: Some(clone_probe_start(Arc::clone(&input))),
         pair: pair_start_mut(input, cand, base),
         layout_copies: None,
+        min_pairs: None,
+        confirm_draws: None,
+        arm_names: None,
+    }
+}
+
+/// Register an A/B pair whose arms carry mutable state (a reused
+/// decoder and output buffer, an accumulator): the body a `Fn` pair
+/// contract cannot express, since [`ab_pair`]'s closures serve every
+/// draw from one instance. Both arms are per-draw factories instead:
+/// every measurement draw — the solo arm start, every layout copy,
+/// every confirmation redraw, every worker replay — calls the factory
+/// once, and the returned body owns state built fresh for that draw
+/// and reused across that draw's iterations.
+///
+/// `setup` builds the shared input once, lazily, outside every timing
+/// loop, and each factory call receives an `Arc` handle to it —
+/// shared immutable access, cheap to hand to every draw — so both arms
+/// still provably consume identical input bytes without the input
+/// type needing `Clone`. A body that must modify the input clones it
+/// inside the timing loop, which is then part of the honest
+/// measurement like in [`ab_pair_mut`].
+///
+/// The factories must be `Fn` (called once per draw): rebuild any
+/// state inside them, and keep the mutable state in the returned body.
+/// That body is otherwise the factory's own — the harness black-boxes
+/// nothing inside it, so pass the input and results through
+/// `std::hint::black_box` at the body's boundary, like a plain
+/// [`bench_fn`] body.
+///
+/// The first factory is the candidate, the second the baseline, with
+/// [`ab_pair`]'s verdict convention; the arms report as `<id>/candidate`
+/// and `<id>/baseline` unless renamed via
+/// [`AbPairSpec::with_arm_names`]. For `Fn` bodies prefer [`ab_pair`]
+/// or [`ab_pair_mut`]: their per-execution input boundary is a
+/// compile-time read-only guarantee plus a `black_box`, stronger than
+/// the convention a stateful body upholds itself.
+pub fn ab_pair_state<I, BC, BB>(
+    id: &str,
+    setup: impl FnOnce() -> I + 'static,
+    candidate: impl Fn(Arc<I>) -> BC + 'static,
+    baseline: impl Fn(Arc<I>) -> BB + 'static,
+) -> AbPairSpec
+where
+    I: 'static,
+    BC: FnMut() + 'static,
+    BB: FnMut() + 'static,
+{
+    let input = SharedInput::new(move || Arc::new(setup()));
+    let cand = Arc::new(candidate);
+    let base = Arc::new(baseline);
+    AbPairSpec {
+        id: id.to_owned(),
+        group: Vec::new(),
+        throughput: None,
+        candidate: arm_start_state(Arc::clone(&input), Arc::clone(&cand)),
+        baseline: arm_start_state(Arc::clone(&input), Arc::clone(&base)),
+        candidate_probe: None,
+        baseline_probe: None,
+        pair: pair_start_state(input, cand, base),
+        layout_copies: None,
+        min_pairs: None,
+        confirm_draws: None,
+        arm_names: None,
     }
 }
 
@@ -628,6 +851,9 @@ struct PlannedBench {
     /// [`DeferredThroughput`]): plan construction and worker processes
     /// must not pay every entry's setup.
     throughput: Option<DeferredThroughput>,
+    /// Per-bench sample floor (see [`BenchSpec::min_samples`]) or, for
+    /// attribute benches, the `min_samples` option.
+    min_samples: Option<usize>,
     start: StartBody,
     clone_probe: Option<StartBody>,
 }
@@ -671,6 +897,10 @@ struct PlannedAbPair {
     /// Explicit layout-copy count of the pair (DESIGN section 5.3);
     /// `None` follows the CLI default.
     layout_copies: Option<usize>,
+    /// Explicit floor on collected pairs (see [`AbPairSpec::min_pairs`]).
+    min_pairs: Option<usize>,
+    /// Explicit confirmation-draw count (see [`AbPairSpec::confirm_draws`]).
+    confirm_draws: Option<usize>,
 }
 
 /// Dispatch the process: worker mode first (hidden argv marker), then the
@@ -818,6 +1048,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 throughput: None,
             },
             throughput: entry.throughput_thunk().map(DeferredThroughput::Thunk),
+            min_samples: entry.min_samples,
             start: Box::new(move || entry.runner()),
             clone_probe: None,
         })
@@ -833,6 +1064,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 throughput,
                 runner,
                 clone_probe,
+                min_samples,
             } = spec;
             benches.push(PlannedBench {
                 meta: BenchMeta {
@@ -843,6 +1075,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     throughput: None,
                 },
                 throughput: throughput.map(DeferredThroughput::Value),
+                min_samples,
                 start: runner,
                 clone_probe,
             });
@@ -857,6 +1090,10 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 // gap. Pair indexes are therefore allocated in a second
                 // pass, after every arm bench has its dense index; they
                 // serve only identity, never addressing.
+                let (cand_name, base_name) = spec
+                    .arm_names
+                    .clone()
+                    .unwrap_or_else(|| ("candidate".to_owned(), "baseline".to_owned()));
                 let arm = |suffix: &str| BenchMeta {
                     id: format!("{}/{}", spec.id, suffix),
                     group: spec.group.clone(),
@@ -864,18 +1101,20 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     index: __private::next_index(),
                     throughput: None,
                 };
-                let candidate = arm("candidate");
-                let baseline = arm("baseline");
+                let candidate = arm(&cand_name);
+                let baseline = arm(&base_name);
                 let arm_throughput = spec.throughput.map(DeferredThroughput::Value);
                 benches.push(PlannedBench {
                     meta: candidate.clone(),
                     throughput: arm_throughput.clone(),
+                    min_samples: None,
                     start: spec.candidate,
                     clone_probe: spec.candidate_probe,
                 });
                 benches.push(PlannedBench {
                     meta: baseline.clone(),
                     throughput: arm_throughput,
+                    min_samples: None,
                     start: spec.baseline,
                     clone_probe: spec.baseline_probe,
                 });
@@ -889,6 +1128,9 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     baseline_probe: _,
                     pair,
                     layout_copies,
+                    min_pairs,
+                    confirm_draws,
+                    arm_names: _,
                 } = spec;
                 PlannedAbPair {
                     meta: BenchMeta {
@@ -902,6 +1144,8 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     baseline,
                     start: pair,
                     layout_copies,
+                    min_pairs,
+                    confirm_draws,
                 }
             })
             .collect();
@@ -978,10 +1222,17 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     let plan_ids: Vec<String> = benches.iter().map(|bench| bench.meta.id.clone()).collect();
     let plan_id_set: std::collections::HashSet<&str> =
         plan_ids.iter().map(String::as_str).collect();
-    let selected_pairs: Vec<PlannedAbPair> = pairs
-        .into_iter()
-        .filter(|pair| selected_by(cli, &pair.meta.id))
-        .collect();
+    // `--no-ab` skips the pair measurements of the run: a convenience
+    // for runs that only want the solo arm numbers, which stay ordinary
+    // benches measured, cached, and reported as usual.
+    let selected_pairs: Vec<PlannedAbPair> = if cli.no_ab {
+        Vec::new()
+    } else {
+        pairs
+            .into_iter()
+            .filter(|pair| selected_by(cli, &pair.meta.id))
+            .collect()
+    };
     let selected: Vec<PlannedBench> = benches
         .into_iter()
         .filter(|bench| selected_by(cli, &bench.meta.id))
@@ -1895,6 +2146,7 @@ fn compare_bench(
         first_cost_ns,
         1,
         confirm_draws,
+        false,
         cfg,
         || live().map(|(drawn, _)| engine::ConfirmDraw::from(&drawn)),
     );
@@ -1912,6 +2164,22 @@ fn compare_bench(
 /// cap fires, a not-yet-started pair is skipped and named, because its
 /// fresh interleaved measurement is exactly the kind of work the budget
 /// bounds.
+///
+/// Rigor resolution per pair, in the established ownership order — the
+/// pair's explicit spec knob, an explicit CLI flag, then the
+/// cost-adaptive default:
+///
+/// - Layout copies: built at the requested count (spec, flag, or the CLI default of 4); when
+///   neither knob is set and both arms probe cheap-and-micro ([`engine::pair_is_micro`]), the draw
+///   runs unduplicated — the unused copies are simply never measured, so the copy-agreement rule
+///   cannot collapse a tiny real effect into `inconclusive (placement)`.
+/// - Confirmation draws: the spec count, the flag, else 1 — skipped on a cheap-and-micro pair,
+///   where the redraw's fixed ceremony (worker spawns, re-probes) would dominate the measurement.
+///   The skip is recorded in the outcome (`Confirmation::SkippedForCost`), never silent.
+///
+/// The cost estimate is free: both arms probe before the pair loop
+/// anyway, and the probe results feed the pair draw directly
+/// ([`engine::compare_arms_probed`]).
 fn run_ab_pairs(
     cli: &cli::Cli,
     pairs: Vec<PlannedAbPair>,
@@ -1926,30 +2194,54 @@ fn run_ab_pairs(
     for pair in pairs {
         *done += 1;
         let cap = suite.cap_fired();
+        let PlannedAbPair {
+            meta,
+            candidate,
+            baseline,
+            start,
+            layout_copies,
+            min_pairs,
+            confirm_draws,
+        } = pair;
         if cli.progress {
             if cap {
                 eprintln!(
                     "[{done}/{total}] pair {} (skipped: suite time budget)",
-                    pair.meta.id
+                    meta.id
                 );
             } else {
                 eprintln!(
                     "[{done}/{total}] pair {}{}",
-                    pair.meta.id,
+                    meta.id,
                     suite.eta_suffix(total + 1 - *done)
                 );
             }
         }
         if cap {
-            skipped.push(pair.meta.id);
+            skipped.push(meta.id);
             continue;
         }
         let item_started = Instant::now();
-        // Resolved copy count (DESIGN section 5.3): the pair's explicit
-        // setting, else the CLI default; 0 and 1 both run the pair
-        // unduplicated.
-        let copies = pair.layout_copies.unwrap_or(cli.layout_copies).max(1);
-        let (mut cand_bodies, mut base_bodies) = (pair.start)(copies);
+        // Effective pair floor: the CLI's global floor raised by the
+        // pair's own opt-in (which rides the binary fingerprint).
+        let mut pair_cfg = *cfg;
+        pair_cfg.min_samples = pair_cfg.min_samples.max(min_pairs.unwrap_or(0));
+        // Requested copy count and whether an explicit knob set it:
+        // the adaptive resolution never adjusts an explicit value.
+        let request = layout_copies
+            .or(cli.layout_copies)
+            .unwrap_or(cli::DEFAULT_LAYOUT_COPIES)
+            .max(1);
+        let explicit_copies = layout_copies.is_some() || cli.layout_copies.is_some();
+        let (mut cand_bodies, mut base_bodies) = start(request);
+        // Probe both arms once: the free cost estimate behind the
+        // classification, reused by the pair draw as its warm-up.
+        let cand_iters = engine::probe_arm(&mut *cand_bodies[0], &pair_cfg);
+        let base_iters = engine::probe_arm(&mut *base_bodies[0], &pair_cfg);
+        let micro = engine::pair_is_micro(cand_iters, base_iters);
+        let copies = if micro && !explicit_copies { 1 } else { request };
+        cand_bodies.truncate(copies);
+        base_bodies.truncate(copies);
         let cand: Vec<BenchFn> = cand_bodies
             .iter_mut()
             .map(|body| &mut **body as BenchFn)
@@ -1959,28 +2251,44 @@ fn run_ab_pairs(
             .map(|body| &mut **body as BenchFn)
             .collect();
         let started = Instant::now();
-        let mut outcome = engine::compare_arms_copies(cand, base, cfg);
+        let mut outcome =
+            engine::compare_arms_probed(cand, base, cand_iters, base_iters, &pair_cfg);
         let first_cost_ns = elapsed_ns_since(started);
+        let (draws, confirm_skipped_for_cost) =
+            confirm_draws_resolution(confirm_draws, cli.confirm_draws, micro);
         settle_outcome(
             &mut outcome,
-            &pair.meta.id,
+            &meta.id,
             first_cost_ns,
             copies,
-            cli.confirm_draws,
-            cfg,
+            draws,
+            confirm_skipped_for_cost,
+            &pair_cfg,
             || {
                 let pad_len = Some(layout_pad.next_pad_len());
-                redraw_pair(&pair.candidate, &pair.baseline, copies, cfg, pad_len)
+                redraw_pair(&candidate, &baseline, copies, &pair_cfg, pad_len)
                     .map(|drawn| engine::ConfirmDraw::from(&drawn))
             },
         );
-        outcome.id.clone_from(&pair.meta.id);
-        outcome.candidate.clone_from(&pair.candidate.id);
-        outcome.baseline.clone_from(&pair.baseline.id);
+        outcome.id.clone_from(&meta.id);
+        outcome.candidate.clone_from(&candidate.id);
+        outcome.baseline.clone_from(&baseline.id);
         suite.record_item(item_started.elapsed());
-        ab_rows.push((pair.meta, outcome));
+        ab_rows.push((meta, outcome));
     }
     ab_rows
+}
+
+/// Confirmation-draw resolution of one pair in the ownership order: the
+/// pair's explicit spec count, an explicit `--confirm-draws` flag, then
+/// the cost-adaptive default (1, skipped on a cheap-and-micro pair).
+/// Returns the draw count and whether the adaptive default — not the
+/// caller — skipped the confirmation, which the outcome must annotate.
+fn confirm_draws_resolution(pair: Option<usize>, cli: Option<usize>, micro: bool) -> (usize, bool) {
+    if let Some(draws) = pair.or(cli) {
+        return (draws, false);
+    }
+    if micro { (0, true) } else { (cli::DEFAULT_CONFIRM_DRAWS, false) }
 }
 
 /// One bench of the run (DESIGN sections 6.4-6.6): resume-or-measure,
@@ -1999,6 +2307,12 @@ fn measure_bench(
     compare: Option<&CompareTarget>,
     layout_pad: &mut engine::LayoutPadRng,
 ) -> Result<BenchRow, Error> {
+    // Effective sample floor of this bench: the CLI's global floor raised
+    // by the bench's own opt-in, which rides the binary fingerprint and
+    // never enters the config hash. The raised floor covers the row's
+    // comparison too — the comparison pair loop samples the same body,
+    // so a multimodal body needs the floor on both sides.
+    let cfg = bench_measure_config(cfg, bench.min_samples);
     // Selection is past, so the deferred throughput can resolve
     // safely: only measured or reported benches evaluate their
     // thunks (see [`DeferredThroughput`]).
@@ -2043,8 +2357,8 @@ fn measure_bench(
     } else {
         let mut body = (bench.start)();
         let started = SystemTime::now();
-        let mut outcome = engine::measure(&meta, &mut *body, cfg)?;
-        attach_clone_share(bench.clone_probe, &mut outcome, cfg);
+        let mut outcome = engine::measure(&meta, &mut *body, &cfg)?;
+        attach_clone_share(bench.clone_probe, &mut outcome, &cfg);
         if let Some((history, fp)) = history.zip(fp) {
             let result = history::StoredResult::new(
                 meta.id.clone(),
@@ -2095,10 +2409,10 @@ fn measure_bench(
             &meta,
             &outcome,
             stored,
-            cfg,
+            &cfg,
             &cli.worker_env,
             layout_pad,
-            cli.confirm_draws,
+            cli.confirm_draws.unwrap_or(cli::DEFAULT_CONFIRM_DRAWS),
         ) {
             // Baseline pairing is by fingerprint and bench id only, so a
             // baseline measured under different knobs (e.g. --max-time)
@@ -2166,14 +2480,19 @@ fn elapsed_ns_since(started: Instant) -> u64 {
 /// `Unconfirmed` reason into `outcome`. The first-draw verdict stands
 /// unless a redraw disagreed, which downgrades it to `inconclusive`. A
 /// failed redraw keeps the single-draw verdict under a warning: the
-/// failure is environmental. `draws` is the `--confirm-draws` count
-/// (0 disables).
+/// failure is environmental. `draws` is the resolved confirmation-draw
+/// count (0 disables); `confirm_skipped_for_cost` marks the
+/// cost-adaptive skip of a cheap-and-micro pair, whose lower-rigor
+/// verdict the outcome must name instead of recording a silent `None`
+/// (an explicit `--confirm-draws 0` is the caller's choice and stays
+/// unannotated).
 fn settle_outcome<O: Settleable>(
     outcome: &mut O,
     id: &str,
     first_cost_ns: u64,
     copies: usize,
     draws: usize,
+    confirm_skipped_for_cost: bool,
     cfg: &MeasureConfig,
     redraw: impl FnMut() -> Result<engine::ConfirmDraw, Error>,
 ) {
@@ -2187,6 +2506,10 @@ fn settle_outcome<O: Settleable>(
         cfg,
         redraw,
     ) else {
+        if confirm_skipped_for_cost && matches!(verdict, Verdict::Improved | Verdict::Regressed) {
+            let (_, confirmation_slot, _) = outcome.settle_slots();
+            *confirmation_slot = Some(Confirmation::SkippedForCost);
+        }
         return;
     };
     if let Confirmation::Failed { reason, .. } = &record {
@@ -2246,6 +2569,17 @@ fn redraw_pair(
         .map(|k| spawn(baseline, k))
         .collect::<Result<Vec<_>, _>>()?;
     engine::compare_live_copies(cand, base, cfg)
+}
+
+/// The bench's effective measure config: `cfg` with the sample floor
+/// raised to the bench's opt-in. The CLI floor is hashed into
+/// `config_hash` as part of `cfg`; the per-bench floor rides the binary
+/// fingerprint (a change rebuilds and re-fingerprints), so raising it
+/// here never changes the stored hash.
+fn bench_measure_config(cfg: &MeasureConfig, min_samples: Option<usize>) -> MeasureConfig {
+    let mut cfg = *cfg;
+    cfg.min_samples = cfg.min_samples.max(min_samples.unwrap_or(0));
+    cfg
 }
 
 /// Comparison table rows (DESIGN section 5): both-sided rows with their
@@ -2666,6 +3000,192 @@ mod tests {
     }
 
     #[test]
+    fn ab_pair_state_builds_fresh_state_per_draw_and_shares_the_input() {
+        static SETUPS: AtomicUsize = AtomicUsize::new(0);
+        static CAND_DRAWS: AtomicUsize = AtomicUsize::new(0);
+        static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let spec = ab_pair_state(
+            "pair-state",
+            || {
+                SETUPS.fetch_add(1, Ordering::Relaxed);
+                vec![1u64, 2, 3]
+            },
+            |input: Arc<Vec<u64>>| {
+                CAND_DRAWS.fetch_add(1, Ordering::Relaxed);
+                let mut acc = 0u64;
+                move || {
+                    assert_eq!(input.len(), 3);
+                    acc += 1; // mutable state, carried across the draw
+                    std::hint::black_box(acc);
+                    CAND_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            |input: Arc<Vec<u64>>| {
+                let mut seen = 0u64;
+                move || {
+                    seen += input.len() as u64;
+                    std::hint::black_box(seen);
+                }
+            },
+        );
+        assert_eq!(spec.id, "pair-state");
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 0, "setup is lazy");
+
+        // Each arm and the pair build bodies independently; every body
+        // is a fresh factory call sharing one lazily built input.
+        let mut cand_body = (spec.candidate)();
+        let mut base_body = (spec.baseline)();
+        let (mut pair_cand, mut pair_base) = (spec.pair)(1);
+        assert_eq!(pair_cand.len(), 1);
+        assert_eq!(pair_base.len(), 1);
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "setup ran once");
+        assert_eq!(
+            CAND_DRAWS.load(Ordering::Relaxed),
+            2,
+            "one factory call per built candidate body"
+        );
+
+        cand_body();
+        cand_body();
+        base_body();
+        pair_cand[0]();
+        pair_base[0]();
+        assert_eq!(CAND_CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(SETUPS.load(Ordering::Relaxed), 1, "bodies never rebuild");
+    }
+
+    #[test]
+    fn ab_pair_state_pair_copies_call_the_factory_per_copy() {
+        static DRAWS: AtomicUsize = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let spec = ab_pair_state(
+            "pair-state-copies",
+            || 0u64,
+            |_: Arc<u64>| {
+                DRAWS.fetch_add(1, Ordering::Relaxed);
+                move || {
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            |_: Arc<u64>| {
+                move || {
+                    std::hint::black_box(0u64);
+                }
+            },
+        );
+        let (cand_bodies, base_bodies) = (spec.pair)(3);
+        assert_eq!(cand_bodies.len(), 3, "one candidate body per copy");
+        assert_eq!(base_bodies.len(), 3);
+        assert_eq!(DRAWS.load(Ordering::Relaxed), 3, "fresh state per copy");
+        for mut body in cand_bodies {
+            body();
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            DRAWS.load(Ordering::Relaxed),
+            3,
+            "bodies run, never rebuild"
+        );
+    }
+
+    #[test]
+    fn ab_pair_state_input_needs_no_clone() {
+        // The shared handle is an Arc, so the input type itself never
+        // needs `Clone`: this only compiles because of it.
+        struct Handle(*const u8, usize);
+        let spec = ab_pair_state(
+            "state-non-clone",
+            || Handle(std::ptr::null(), 7),
+            |input: Arc<Handle>| {
+                move || {
+                    std::hint::black_box((input.0, input.1));
+                }
+            },
+            |input: Arc<Handle>| {
+                move || {
+                    std::hint::black_box((input.0, input.1));
+                }
+            },
+        );
+        let mut body = (spec.candidate)();
+        body();
+    }
+
+    #[test]
+    fn with_arm_names_builder_sets_and_validates_the_suffixes() {
+        let spec = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        );
+        assert_eq!(spec.arm_names, None, "default pairs keep the suffixes");
+        let spec = spec.with_arm_names("zstdx", "libzstd");
+        assert_eq!(
+            spec.arm_names,
+            Some(("zstdx".to_owned(), "libzstd".to_owned()))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "arm names must not be empty")]
+    fn with_arm_names_rejects_empty_names() {
+        let _ = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .with_arm_names("", "libzstd");
+    }
+
+    #[test]
+    #[should_panic(expected = "arm names must differ")]
+    fn with_arm_names_rejects_equal_names() {
+        let _ = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .with_arm_names("same", "same");
+    }
+
+    #[test]
+    fn custom_arm_names_reach_the_plan() {
+        let builder = RegistryBuilder::new().ab_pair(
+            ab_pair(
+                "zstd/decode",
+                || 0u64,
+                |n: &u64| {
+                    std::hint::black_box(n);
+                },
+                |n: &u64| {
+                    std::hint::black_box(n);
+                },
+            )
+            .with_arm_names("zstdx", "libzstd"),
+        );
+        let (benches, pairs) = plan(Some(builder));
+        let ids: Vec<&str> = benches.iter().map(|b| b.meta.id.as_str()).collect();
+        assert_eq!(ids, ["zstd/decode/zstdx", "zstd/decode/libzstd"]);
+        assert_eq!(pairs[0].candidate.id, "zstd/decode/zstdx");
+        assert_eq!(pairs[0].baseline.id, "zstd/decode/libzstd");
+    }
+
+    #[test]
     fn layout_copies_builder_sets_and_caps_the_count() {
         let spec = ab_pair(
             "pair",
@@ -2794,6 +3314,122 @@ mod tests {
             .bench(bench_fn("b", || {}));
         let (benches, _) = plan(Some(builder));
         assert_eq!(duplicate_id(&benches), None);
+    }
+
+    #[test]
+    fn min_samples_builder_sets_the_floor() {
+        let spec = bench_fn("prog", || {});
+        assert_eq!(spec.min_samples, None, "unset floors follow the CLI floor");
+        let spec = spec.min_samples(16);
+        assert_eq!(spec.min_samples, Some(16));
+    }
+
+    #[test]
+    fn ab_pair_rigor_builders_set_their_knobs() {
+        let spec = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        );
+        assert_eq!((spec.min_pairs, spec.confirm_draws), (None, None));
+        let spec = spec.min_pairs(9).confirm_draws(2);
+        assert_eq!(spec.min_pairs, Some(9));
+        assert_eq!(spec.confirm_draws, Some(2));
+        let disabled = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .confirm_draws(0);
+        assert_eq!(
+            disabled.confirm_draws,
+            Some(0),
+            "0 disables the confirmation"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "confirm_draws must be at most 16")]
+    fn ab_pair_confirm_draws_builder_rejects_counts_above_the_cap() {
+        let _ = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .confirm_draws(17);
+    }
+
+    #[test]
+    fn plan_carries_the_per_bench_and_pair_rigor_knobs() {
+        let builder = RegistryBuilder::new()
+            .bench(bench_fn("floored", || {}).min_samples(16))
+            .ab_pair(
+                ab_pair(
+                    "matrix/l3",
+                    || 0u64,
+                    |n: &u64| {
+                        std::hint::black_box(n);
+                    },
+                    |n: &u64| {
+                        std::hint::black_box(n);
+                    },
+                )
+                .min_pairs(9)
+                .confirm_draws(2),
+            );
+        let (benches, pairs) = plan(Some(builder));
+        assert_eq!(benches[0].min_samples, Some(16));
+        assert_eq!(
+            (pairs[0].min_pairs, pairs[0].confirm_draws),
+            (Some(9), Some(2))
+        );
+    }
+
+    #[test]
+    fn bench_measure_config_only_raises_the_cli_floor() {
+        // The effective floor is the maximum of the CLI's hashed floor
+        // and the per-bench opt-in; a lower opt-in never lowers it.
+        let cfg = MeasureConfig {
+            slice_ns: 1_000,
+            precision: 0.02,
+            confidence: 0.95,
+            max_time_ns: u64::MAX,
+            noise_threshold: 0.01,
+            min_samples: 4,
+            timer_resolution_ns: 0,
+        };
+        assert_eq!(bench_measure_config(&cfg, None).min_samples, 4);
+        assert_eq!(bench_measure_config(&cfg, Some(2)).min_samples, 4);
+        assert_eq!(bench_measure_config(&cfg, Some(9)).min_samples, 9);
+    }
+
+    #[test]
+    fn confirm_draws_resolution_follows_the_ownership_order() {
+        // Explicit knobs (pair spec, then CLI flag) always win and are
+        // never marked as an adaptive skip; only an unset pair on a
+        // cheap-and-micro classification resolves to the skipped
+        // default.
+        assert_eq!(confirm_draws_resolution(Some(0), Some(2), true), (0, false));
+        assert_eq!(confirm_draws_resolution(Some(3), None, true), (3, false));
+        assert_eq!(confirm_draws_resolution(None, Some(2), true), (2, false));
+        assert_eq!(confirm_draws_resolution(None, Some(0), true), (0, false));
+        assert_eq!(confirm_draws_resolution(None, None, true), (0, true));
+        assert_eq!(confirm_draws_resolution(None, None, false), (1, false));
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub fn config_hash(cfg: &MeasureConfig) -> ConfigHash {
     h.write(&cfg.precision.to_bits().to_le_bytes());
     h.write(&cfg.confidence.to_bits().to_le_bytes());
     h.write(&cfg.noise_threshold.to_bits().to_le_bytes());
+    h.write(&cfg.min_samples.to_le_bytes());
     ConfigHash(h.digest128())
 }
 
@@ -188,6 +189,7 @@ mod tests {
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
+            min_samples: 0,
             timer_resolution_ns: 25,
         };
         assert_eq!(config_hash(&base), config_hash(&base));
@@ -203,6 +205,7 @@ mod tests {
         assert_ne!(config_hash(&base), config_hash(&longer));
         let noisier = MeasureConfig {
             noise_threshold: 0.02,
+            min_samples: 0,
             ..base
         };
         assert_ne!(config_hash(&base), config_hash(&noisier));
@@ -224,11 +227,17 @@ mod tests {
             ..base
         };
         assert_eq!(config_hash(&base), config_hash(&resampled));
+        // The CLI sample floor is measurement-affecting like precision.
+        let floored = MeasureConfig {
+            min_samples: 8,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&floored));
         // The hex form is persisted in results files, so the digest of a
         // fixed config is pinned byte-for-byte.
         assert_eq!(
             config_hash(&base).to_hex(),
-            "7c583e7d5d3c94ea4cb5c0936cc6cd01"
+            "41144dac69e15c967ae544ddf62c5672"
         );
     }
 }

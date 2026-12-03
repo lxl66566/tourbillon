@@ -206,6 +206,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns,
             noise_threshold: 0.01,
+            min_samples: 0,
             timer_resolution_ns: 0,
         }
     }

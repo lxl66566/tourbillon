@@ -1,12 +1,14 @@
 ---
 id: pair-fnmut-arms
 description: ab_pair arms must be `Fn`, so stateful bodies need RefCell or two plain benches (losing drift cancellation); allow stateful arms
-status: open
+status: done
 priority: 2
 type: task
 tags: [api, ab]
+assignee: lane-ab
 created_at: 2026-12-02T19:48:39.521953186Z
-updated_at: 2026-12-02T19:48:39.521953186Z
+updated_at: 2026-12-03T05:40:37.260334633Z
+done_at: 2026-12-03T05:40:37.260334633Z
 ---
 Field feedback (AbsoluteX, 2026-12-03): the reporter's pair arms deliberately carry state (a reused decoder and output buffer, to match a dec-st bulk workload's semantics). The Fn contract forces RefCell; the documented alternative ("register two ordinary benches") loses the interleaved pair's drift cancellation, which is the reason to use a pair at all. The interface is genuinely awkward for this legitimate use case.
 

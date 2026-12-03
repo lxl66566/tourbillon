@@ -57,7 +57,7 @@ Results live in a machine-local cache, never in `target/` or the repo:
 - `meta.json` describes the run's binary, not the last invocation: `bench_ids` is the full plan, and a filtered run never rewrites it down to the selection (the selection stays recoverable from `argv`).
 - `ws-key` derives from the workspace root's absolute path; linked git worktrees share the main repo's history. Moving the workspace orphans the history.
 - `fingerprint` is a normalized self-hash of the bench binary (volatile PE/ELF/Mach-O fields masked so rebuilds hash identically when code is identical).
-- `config_hash` covers the measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`). Changing any of them re-measures; changing analysis-only options (color, JSON path, filters, `--layout-copies`, `--confirm-draws`, `--no-fail-on-regressed`) never does.
+- `config_hash` covers the measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--min-samples`, `--max-time`). Changing any of them re-measures; changing analysis-only options (color, JSON path, filters, `--layout-copies`, `--confirm-draws`, `--no-fail-on-regressed`) never does. Per-bench (`#[bench(min_samples = N)]` / `.min_samples(N)`) and per-pair (`.min_pairs(N)`) floors ride the binary fingerprint instead: they re-measure by rebuilding, without churning the stored `config_hash`.
 - `bench_key` hashes the canonical id for the filename, so user strings never touch the filesystem.
 
 Resume behavior: each bench is persisted the moment it completes. On startup, a bench whose stored file exists under the same fingerprint and config hash loads and renders as `cached` (the stored quality note survives: `cached, imprecise`). Interrupted runs therefore pick up where they stopped. A run that resumed at least one row ends with one stderr line after the reports — `N of M rows served from cache; --no-resume re-measures, --rerun <substr> picks rows` — so a fully-resumed run is distinguishable from a fresh one even under `--quiet` or `--json`; `meta.json` records the same count as `cached_rows` once the run completes. Force re-measurement with:
@@ -131,13 +131,15 @@ cargo bench -- --compare-bin ~/builds/colleague/bench   # A/B against their buil
 | `--precision <pct>`             | target CI half-width (default 2%)                                 |
 | `--confidence <pct>`            | CI level (default 95%)                                           |
 | `--noise-threshold <pct>`       | verdict noise band (default 1%)                                  |
-| `--layout-copies <n>`           | layout copies per A/B pair arm (default 4, `0` disables, max 8) |
-| `--confirm-draws <n>`           | confirmation draws per change verdict (default 1, `0` disables, max 16) |
+| `--min-samples <n>`             | floor on collected samples (solo) or pairs before the stopping rules may stop (default 0, no floor) |
+| `--layout-copies <n>`           | layout copies per A/B pair arm (default: adaptive, 4 unless the pair measures cheap-and-micro; `0` disables, max 8) |
+| `--confirm-draws <n>`           | confirmation draws per change verdict (default: adaptive, 1, skipped on a cheap-and-micro A/B pair; `0` disables, max 16) |
+| `--no-ab`                       | skip the A/B pair measurements; the arms still measure and report as solo benches |
 | `--max-time <dur>`              | wall-time cap per bench (default 10s)                            |
 | `--max-suite-time <dur>`        | wall-time budget for the whole run; skips the remainder once spent |
 | `-h`, `--help`                  | print help                                                       |
 
-Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. `--track-env` keys hash into a parallel env hash, kept out of `config_hash` on purpose: only runs that pass the flag carry one, so adopting env identity invalidates exactly the suites that opted in. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies`, `--confirm-draws`, and `--max-suite-time` are analysis-only knobs: they settle verdicts or bound wall time without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
+Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--min-samples`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. `--track-env` keys hash into a parallel env hash, kept out of `config_hash` on purpose: only runs that pass the flag carry one, so adopting env identity invalidates exactly the suites that opted in. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies`, `--confirm-draws`, `--no-ab`, and `--max-suite-time` are analysis-only knobs: they settle or skip verdicts, or bound wall time, without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
 
 ## Recipes
 

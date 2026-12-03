@@ -560,6 +560,7 @@ fn confirmation_to_json(confirmation: &Confirmation) -> serde_json::Value {
             "draws": draws_json(draws),
         }),
         Confirmation::Skipped => serde_json::json!({ "status": "skipped" }),
+        Confirmation::SkippedForCost => serde_json::json!({ "status": "skipped-for-cost" }),
     }
 }
 
@@ -611,6 +612,7 @@ fn parse_confirmation(value: &serde_json::Value) -> Option<Confirmation> {
             draws,
         }),
         "skipped" => Some(Confirmation::Skipped),
+        "skipped-for-cost" => Some(Confirmation::SkippedForCost),
         _ => None,
     }
 }

@@ -23,6 +23,11 @@ pub struct RawBench {
     /// monomorphize their declared expression per entry, so one thunk
     /// exists per entry.
     pub throughput: Option<fn() -> crate::types::Throughput>,
+    /// Per-bench sample floor (the `min_samples = <n>` attribute option):
+    /// keeps the sampling loop running past a misleadingly tight CI on a
+    /// multimodal body. Rides the binary fingerprint — see
+    /// `BenchSpec::min_samples` for the semantics.
+    pub min_samples: Option<usize>,
     /// Erased entry point; see `RegistryEntry::f` for the calling convention.
     pub f: fn(&mut dyn FnMut()),
 }
@@ -170,7 +175,8 @@ macro_rules! __tourbillon_register_bench {
         $module_path:expr,name:
         $name:expr,tags:
         $tags:expr,throughput:
-        $throughput:expr,f:
+        $throughput:expr,min_samples:
+        $min_samples:expr,f:
         $f:expr $(,)?
     ) => {
         const _: () = {
@@ -179,6 +185,7 @@ macro_rules! __tourbillon_register_bench {
                 name: $name,
                 tags: $tags,
                 throughput: $throughput,
+                min_samples: $min_samples,
                 f: $f,
             };
 

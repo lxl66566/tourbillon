@@ -280,6 +280,14 @@ pub enum Confirmation {
     /// The draws would cost more than the confirmation budget; the
     /// single-draw verdict stands.
     Skipped,
+    /// The cost-adaptive pair defaults skipped the confirmation: the
+    /// pair's probe classified it cheap-and-micro, so the redraw's fixed
+    /// ceremony (process spawns, re-probes) would dominate the
+    /// measurement. The single-draw change verdict stands at a lower
+    /// rigor level, which the report names. Distinct from an explicit
+    /// `--confirm-draws 0`: that is the caller's choice, this one is the
+    /// harness's.
+    SkippedForCost,
 }
 
 /// How a comparison was executed.
@@ -351,9 +359,9 @@ pub struct AbOutcome {
 }
 
 /// Measurement-affecting knobs plus the measured clock granularity.
-/// The knobs (slice, precision, confidence, max-time, noise threshold) are
-/// hashed into `config_hash` (DESIGN section 6.2); analysis-only knobs
-/// (color, verbosity, output paths) are excluded.
+/// The knobs (slice, precision, confidence, max-time, noise threshold,
+/// min-samples) are hashed into `config_hash` (DESIGN section 6.2);
+/// analysis-only knobs (color, verbosity, output paths) are excluded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasureConfig {
     /// Target slice duration for the iteration probe, in ns (default 5 ms).
@@ -366,6 +374,17 @@ pub struct MeasureConfig {
     pub max_time_ns: u64,
     /// Noise band for comparison verdicts, as a fraction (default 0.01).
     pub noise_threshold: f64,
+    /// Floor on collected samples (solo benches) or pairs (comparisons
+    /// and A/B pairs) before the sequential stopping rules may stop the
+    /// loop. A whole draw landing in one mode of a multimodal body meets
+    /// the precision target on that mode alone; the floor keeps the loop
+    /// sampling toward the other modes, at the cost of wall time on every
+    /// well-behaved target. The loop still exits at the cap when the
+    /// floor exceeds it. 0 disables the floor (default). Per-bench and
+    /// per-pair floors raised on top of this one ride the binary
+    /// fingerprint instead of this hash; this field carries the CLI's
+    /// global floor only.
+    pub min_samples: usize,
     /// Measured wall-clock granularity in ns (`engine::clock`, DESIGN
     /// section 4.1): machine state, not a knob — it feeds the probe
     /// clamp, the Tukey IQR floor, the `too_fast` detection, and (when

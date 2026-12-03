@@ -73,7 +73,9 @@ fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f
 /// cheap flag and budget tests run. The cap counts sampled wall time
 /// plus the analysis time of the checks themselves, so `--max-time`
 /// bounds the whole loop, not just the samples; probe rounds are
-/// warm-up and stay excluded.
+/// warm-up and stay excluded. `cfg.min_samples` floors the precision
+/// stop: the loop keeps sampling until the floor is covered, at the
+/// cost of wall time on every well-behaved body.
 fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome {
     let iters = probe::probe(
         &mut measure,
@@ -119,7 +121,18 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
             // cannot resolve the body's noise, so a tight relative CI
             // would claim certainty the measurement cannot support.
             // The loop keeps sampling until the cap reports it.
-            if kept >= 2 && est.mean != 0.0 && half > 0.0 && half < cfg.precision * est.mean.abs() {
+            // `min_samples` is the caller's rigor floor: a whole draw
+            // landing in one mode of a multimodal body meets the
+            // precision target on that mode alone, so the stop waits
+            // until the floor is covered. The degenerate rule and the
+            // cap are not floored — a sub-resolution body or an
+            // exhausted budget stops regardless.
+            if kept >= 2
+                && est.mean != 0.0
+                && half > 0.0
+                && half < cfg.precision * est.mean.abs()
+                && ns.len() >= cfg.min_samples
+            {
                 break Note::None;
             }
         }
@@ -193,6 +206,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns,
             noise_threshold: 0.01,
+            min_samples: 0,
             timer_resolution_ns: 0,
         }
     }
@@ -229,6 +243,38 @@ mod tests {
         let half = (est.ci.1 - est.ci.0) / 2.0;
         assert!(half < 0.02 * est.mean);
         assert!(est.ci.0 < 1001.5 && est.ci.1 > 1001.5);
+    }
+
+    #[test]
+    fn min_samples_floor_holds_the_precision_stop() {
+        // The tight-clock body meets the precision target after one
+        // batch; a floor of 9 holds the stop until the doubling check
+        // at 16 covers it, so a draw landing in one mode of a multimodal
+        // body cannot end the run on that mode's CI alone.
+        let jitter = [0.0f64, 1.0, 3.0, 2.0, 0.0, 1.0, 3.0, 2.0];
+        let mut call = 0;
+        let floored = MeasureConfig {
+            min_samples: 9,
+            ..cfg(1_000, 0.02, u64::MAX)
+        };
+        let outcome = run(
+            |iters| {
+                let j = jitter[call % jitter.len()];
+                call += 1;
+                (iters as f64 * 1000.0 + j) as u64
+            },
+            &floored,
+        );
+        assert_eq!(outcome.note, Note::None);
+        assert_eq!(outcome.samples.ns.len(), 16, "the stop waits for the floor");
+        // The degenerate rule and the cap are not floored: a constant
+        // body with a floor still reports at the sample cap.
+        let capped = MeasureConfig {
+            min_samples: 9,
+            ..cfg(1_500, 0.02, u64::MAX)
+        };
+        let outcome = run(|iters| iters * 1500, &capped);
+        assert_eq!(outcome.note, Note::Imprecise);
     }
 
     #[test]

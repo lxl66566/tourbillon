@@ -22,7 +22,9 @@
 //! the instantiations' code distinct, so identical-code folding cannot
 //! merge the copies back into one address (verified by disassembly on
 //! the example suite: K distinct `body_copy::<k>` symbols, each
-//! containing the inlined body).
+//! containing the inlined body). Stateful arms ([`body_copy_state`])
+//! monomorphize over the concrete factory-built closure the same way,
+//! with one fresh factory build per copy.
 
 use std::{hint::black_box, sync::Arc};
 
@@ -282,6 +284,48 @@ where
     for k in 0..copies {
         copy_dispatch!(k, |K| {
             bodies.push(mut_copy_body::<K, I, F>(Arc::clone(input), Arc::clone(f)));
+        });
+    }
+    bodies
+}
+
+/// One physically distinct copy of a stateful arm body
+/// (`crate::ab_pair_state`): the concrete `FnMut` closure inlines into
+/// this monomorphization exactly like the `Fn`-arm copies above, so
+/// each copy is a complete, separately addressed body — and the state
+/// is fresh per copy, one factory build each.
+#[inline(never)]
+pub(crate) fn body_copy_state<const K: usize, B: FnMut()>(f: &mut B) {
+    f();
+    if black_box(false) {
+        copy_padding!(K);
+        copy_marker::<K>();
+    }
+}
+
+/// One per-copy body of a stateful arm: wraps one factory-built body so
+/// copy `K` runs through its own monomorphization.
+pub(crate) fn state_copy_body<const K: usize, B: FnMut() + 'static>(mut body: B) -> Body {
+    Box::new(move || body_copy_state::<K, B>(&mut body))
+}
+
+/// All `copies` per-copy bodies of a stateful arm, in copy order: each
+/// copy is one fresh factory call, so every copy body starts from fresh
+/// state.
+pub(crate) fn state_copy_bodies<I, F, B>(
+    input: &Arc<SharedInput<Arc<I>>>,
+    f: &Arc<F>,
+    copies: usize,
+) -> Vec<Body>
+where
+    I: 'static,
+    F: Fn(Arc<I>) -> B + 'static,
+    B: FnMut() + 'static,
+{
+    let mut bodies = Vec::with_capacity(copies);
+    for k in 0..copies {
+        copy_dispatch!(k, |K| {
+            bodies.push(state_copy_body::<K, B>(f(input.get())));
         });
     }
     bodies

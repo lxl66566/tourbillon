@@ -1,12 +1,14 @@
 ---
 id: cost-adaptive-pair-defaults
 description: "cost-adaptive pair defaults: cheap/micro pairs drop copies and skip confirmation; explicit per-pair/CLI values override"
-status: open
+status: done
 priority: 1
 type: task
 tags: [ab, statistics, rigor]
+assignee: lane-ab
 created_at: 2026-12-03T04:36:00.185310936Z
-updated_at: 2026-12-03T04:36:02.993961542Z
+updated_at: 2026-12-03T05:40:37.259926725Z
+done_at: 2026-12-03T05:40:37.259926725Z
 ---
 Settled in pair-micro-budget (2026-12-03 maintainer verdict). Fixed-cost sources to make adaptive (see the accounting there): slice-scale sampling cost, MIN_CHANGE_PAIRS_PER_COPY gating, and the confirm redraw (8 spawns + 8 re-probes + a second pair loop for 4 copies) dominate micro pairs.
 

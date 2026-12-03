@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     process::{Command, Output, Stdio},
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -84,6 +84,10 @@ const ALL_IDS: &[&str] = &[
     "ab/env/baseline",
     "ab/layout/candidate",
     "ab/layout/baseline",
+    "ab/state/candidate",
+    "ab/state/baseline",
+    "ab/names/zstdx",
+    "ab/names/libzstd",
 ];
 
 /// Input type without `Clone`: registering it through the by-ref
@@ -284,29 +288,100 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
         // (pair arms run in the parent) regresses; the confirmation
         // redraw serves both arms in fresh worker processes, where the
         // bodies are identical, so the verdict fails to reproduce and
-        // downgrades to `inconclusive (unconfirmed)`.
-        .ab_pair(tourbillon::ab_pair(
-            "ab/layout",
+        // downgrades to `inconclusive (unconfirmed)`. The explicit
+        // per-pair `confirm_draws(1)` overrides the cost-adaptive
+        // default — the pair is micro-cheap, and this test pair exists
+        // to exercise the confirmation downgrade path, so the run's
+        // default knobs must not skip it.
+        .ab_pair(
+            tourbillon::ab_pair(
+                "ab/layout",
+                || {
+                    (0..4096u64)
+                        .map(|i| i.wrapping_mul(2_654_435_761))
+                        .collect::<Vec<u64>>()
+                },
+                |data: &Vec<u64>| {
+                    static IS_WORKER: LazyLock<bool> = LazyLock::new(|| {
+                        std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG)
+                    });
+                    let popcount = |data: &Vec<u64>| {
+                        black_box(data.iter().map(|x| x.count_ones()).sum::<u32>())
+                    };
+                    if *IS_WORKER {
+                        popcount(data);
+                    } else {
+                        black_box(popcount(data).wrapping_add(popcount(data)));
+                    }
+                },
+                |data: &Vec<u64>| {
+                    black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+                },
+            )
+            .confirm_draws(1),
+        )
+        // Stateful pair: both arms are per-draw factories whose bodies
+        // carry reused mutable state (an output buffer, an accumulator) —
+        // the shape the `Fn` pair contracts cannot express. Every
+        // measurement draw builds fresh state; the shared input is one
+        // lazily built corpus. The arms keep `ab/asym`'s popcount vs
+        // halving asymmetry so the pair settles `improved`.
+        .ab_pair(tourbillon::ab_pair_state(
+            "ab/state",
             || {
-                (0..4096u64)
+                // Smaller corpus than `ab/asym`'s: the halving baseline must
+                // probe well above the 8-iteration cheap-and-micro
+                // threshold, or the adaptive default flips with machine
+                // load and the micro-grid assertions go flaky.
+                (0..1024u64)
                     .map(|i| i.wrapping_mul(2_654_435_761))
                     .collect::<Vec<u64>>()
             },
-            |data: &Vec<u64>| {
-                static IS_WORKER: LazyLock<bool> =
-                    LazyLock::new(|| std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG));
-                let popcount =
-                    |data: &Vec<u64>| black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
-                if *IS_WORKER {
-                    popcount(data);
-                } else {
-                    black_box(popcount(data).wrapping_add(popcount(data)));
+            |data: Arc<Vec<u64>>| {
+                let mut out: Vec<u32> = Vec::with_capacity(data.len());
+                move || {
+                    out.clear();
+                    out.extend(data.iter().map(|x| x.count_ones()));
+                    black_box(&out);
                 }
             },
-            |data: &Vec<u64>| {
-                black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+            |data: Arc<Vec<u64>>| {
+                let mut total = 0u32;
+                move || {
+                    // Same result via repeated halving, matching
+                    // `ab/asym`'s baseline: a real alternative
+                    // implementation, not a synthetic delay.
+                    for &x in data.iter() {
+                        let mut x = x;
+                        while x != 0 {
+                            total += (x & 1) as u32;
+                            x >>= 1;
+                        }
+                    }
+                    black_box(total);
+                }
             },
         ))
+        // Custom arm names: identical popcount work under implementation
+        // names, so the ids read `ab/names/zstdx` and `ab/names/libzstd`
+        // while the first routine keeps the candidate role.
+        .ab_pair(
+            tourbillon::ab_pair(
+                "ab/names",
+                || {
+                    (0..4096u64)
+                        .map(|i| i.wrapping_mul(2_654_435_761))
+                        .collect::<Vec<u64>>()
+                },
+                |data: &Vec<u64>| {
+                    black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+                },
+                |data: &Vec<u64>| {
+                    black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
+                },
+            )
+            .with_arm_names("zstdx", "libzstd"),
+        )
 }
 
 fn main() {
@@ -729,8 +804,28 @@ fn run_tests() -> i32 {
             repeatable_skip_and_anchored_patterns,
         ),
         (
+            "state_arms_pair_runs_copies_and_replays_through_workers",
+            state_arms_pair_runs_copies_and_replays_through_workers,
+        ),
+        (
+            "custom_arm_names_render_in_tables_json_and_list",
+            custom_arm_names_render_in_tables_json_and_list,
+        ),
+        (
+            "no_ab_skips_pair_measurement_and_reports_solo_arms",
+            no_ab_skips_pair_measurement_and_reports_solo_arms,
+        ),
+        (
             "confirm_draws_knob_runs_and_lists_every_requested_draw",
             confirm_draws_knob_runs_and_lists_every_requested_draw,
+        ),
+        (
+            "min_samples_floor_covers_solo_and_pair_loops",
+            min_samples_floor_covers_solo_and_pair_loops,
+        ),
+        (
+            "micro_pair_grid_drops_the_fixed_ceremony",
+            micro_pair_grid_drops_the_fixed_ceremony,
         ),
         (
             "clone_share_measures_annotates_and_persists",
@@ -1655,7 +1750,8 @@ fn progress_lines_cover_every_bench_and_pair() {
     let ws = TempWorkspace::new("progress");
     let out = ws.run(&["--progress", "--json", "-"]);
     assert_success(&out);
-    let total = ALL_IDS.len() + 4;
+    // Every planned bench plus the six A/B pairs, in one total.
+    let total = ALL_IDS.len() + 6;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(&format!("[1/{total}] ")), "{stderr}");
     assert!(
@@ -1674,7 +1770,9 @@ fn progress_lines_cover_every_bench_and_pair() {
 /// `skipped` array.
 fn max_suite_time_skips_remaining_benches_and_pairs() {
     let ws = TempWorkspace::new("suite-time");
-    let total = ALL_IDS.len() + 4;
+    // ALL_IDS covers every solo bench including pair arms; the six
+    // A/B pairs are planned as their own items.
+    let total = ALL_IDS.len() + 6;
     // Generous budget: the selection measures in full, no `skipped`
     // field appears, and the knob never touches the exit code.
     let out = ws.run(&["takes_n", "--max-suite-time", "10m", "--json", "-"]);
@@ -2019,15 +2117,9 @@ fn ab_pairs_measure_report_and_json() {
     assert_success(&out);
     let doc = json_stdout(&out);
     let records = ab_records(&doc);
-    assert_eq!(records.len(), 4, "one record per pair: {doc}");
+    assert_eq!(records.len(), 6, "one record per pair: {doc}");
     for record in &records {
         assert!(record["pairs"].as_u64().expect("pairs") >= 4, "{record}");
-        // The record carries the pairing: pair id plus both arm ids.
-        let id = record["id"].as_str().expect("pair id");
-        let cand_arm = format!("{id}/candidate");
-        let base_arm = format!("{id}/baseline");
-        assert_eq!(record["candidate"].as_str(), Some(cand_arm.as_str()));
-        assert_eq!(record["baseline"].as_str(), Some(base_arm.as_str()));
         // Raw per-pair samples match the pair count on both sides.
         assert_eq!(
             record["cand_samples"].as_array().expect("samples").len() as u64,
@@ -2038,32 +2130,43 @@ fn ab_pairs_measure_report_and_json() {
             record["pairs"].as_u64().expect("pairs")
         );
     }
+    // Default-named pairs carry the conventional arm suffixes; the
+    // custom-named pair carries its own.
+    for id in ["ab/asym", "ab/mut", "ab/env", "ab/layout", "ab/state"] {
+        let record = ab_record(&doc, id);
+        assert_eq!(record["candidate"], format!("{id}/candidate"), "{record}");
+        assert_eq!(record["baseline"], format!("{id}/baseline"), "{record}");
+    }
     // Asymmetric arms: the ~75x slower baseline probes to fewer
-    // iterations than the candidate, and the candidate wins.
-    let asym = ab_record(&doc, "ab/asym");
-    let (cand_iters, base_iters) = (
-        asym["cand_iters"].as_u64().expect("cand_iters"),
-        asym["base_iters"].as_u64().expect("base_iters"),
-    );
-    assert!(
-        cand_iters > base_iters,
-        "asymmetric arms must probe independently: {asym}"
-    );
-    assert_eq!(asym["verdict"], "improved");
-    assert!(asym["pct"].as_f64().expect("pct") < -50.0, "{asym}");
-    // The reproduced verdict carries its confirmation record, with the
-    // second draw's percent in the same direction.
-    let confirmation = &asym["confirmation"];
-    assert_eq!(confirmation["status"], "confirmed", "{asym}");
-    assert!(
-        confirmation["second_pct"].as_f64().expect("second_pct") < -50.0,
-        "{confirmation}"
-    );
+    // iterations than the candidate, and the candidate wins — for the
+    // stateful pair exactly as for the `Fn` pair.
+    for id in ["ab/asym", "ab/state"] {
+        let asym = ab_record(&doc, id);
+        let (cand_iters, base_iters) = (
+            asym["cand_iters"].as_u64().expect("cand_iters"),
+            asym["base_iters"].as_u64().expect("base_iters"),
+        );
+        assert!(
+            cand_iters > base_iters,
+            "asymmetric arms must probe independently: {asym}"
+        );
+        assert_eq!(asym["verdict"], "improved");
+        assert!(asym["pct"].as_f64().expect("pct") < -50.0, "{asym}");
+    }
+    // The `ab/asym` arms probe cheap-and-micro, so the cost-adaptive
+    // default settles the change verdict without a confirmation redraw
+    // and names the skip in the record.
+    let confirmation = &ab_record(&doc, "ab/asym")["confirmation"];
+    assert_eq!(confirmation["status"], "skipped-for-cost", "{doc}");
     // Equal-work pair: unchanged inside the noise band.
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
     // The cloning pair measures too, without asserting a verdict between
     // two sort algorithms.
     assert!(ab_record(&doc, "ab/mut")["pairs"].as_u64().expect("pairs") >= 4);
+    // The custom-named pair reports its arm names.
+    let names = ab_record(&doc, "ab/names");
+    assert_eq!(names["candidate"], "ab/names/zstdx", "{names}");
+    assert_eq!(names["baseline"], "ab/names/libzstd", "{names}");
     // The arms are ordinary benches: present in the results with solo
     // measurements.
     let ids: HashSet<&str> = results_of(&doc)
@@ -2076,6 +2179,10 @@ fn ab_pairs_measure_report_and_json() {
         "ab/env/candidate",
         "ab/mut/candidate",
         "ab/mut/baseline",
+        "ab/state/candidate",
+        "ab/state/baseline",
+        "ab/names/zstdx",
+        "ab/names/libzstd",
     ] {
         assert!(ids.contains(id), "{id} missing from results");
     }
@@ -2085,6 +2192,7 @@ fn ab_pairs_measure_report_and_json() {
     assert!(text.contains("A/B pairs"), "{text}");
     assert!(text.contains("Δ vs baseline"), "{text}");
     assert!(text.contains("improved"), "{text}");
+    assert!(text.contains("ab/names/zstdx"), "{text}");
 }
 
 fn ab_pair_regression_exits_one() {
@@ -2203,7 +2311,8 @@ fn repeatable_skip_and_anchored_patterns() {
     assert!(!text.contains("inner"), "{text}");
     assert!(text.contains("prog"), "{text}");
     // Unanchored, `ab/asym` matches the pair id and both arm ids, so
-    // all three go; the other pairs keep one `candidate` arm each.
+    // all three go; the other pairs keep one `candidate` arm each
+    // (`ab/names` carries custom arm names, so it never counts).
     let candidate_rows = |text: &str| {
         text.lines()
             .filter(|line| line.contains("candidate"))
@@ -2215,7 +2324,7 @@ fn repeatable_skip_and_anchored_patterns() {
     assert!(!text.contains("ab/asym"), "{text}");
     assert_eq!(
         candidate_rows(&text),
-        3,
+        4,
         "asym's arms are gone too:\n{text}"
     );
     // The `$` anchor excludes only the pair: its arm benches stay,
@@ -2229,7 +2338,7 @@ fn repeatable_skip_and_anchored_patterns() {
     );
     assert_eq!(
         candidate_rows(&text),
-        4,
+        5,
         "the anchored skip keeps the arms:\n{text}"
     );
 }
@@ -2284,6 +2393,111 @@ fn ab_pairs_list_and_filter() {
     );
 }
 
+/// Stateful pair arms through the full machinery: the pair measures
+/// interleaved from fresh factory state, a duplicated draw serves one
+/// fresh state build per copy, the confirmation redraw replays both
+/// state arms in worker processes, and a follow-up compare run replays
+/// the arms through the worker RPC like any bench.
+fn state_arms_pair_runs_copies_and_replays_through_workers() {
+    let ws = TempWorkspace::new("ab-state");
+    // Duplicated and confirmed: the improved verdict's redraw serves
+    // both stateful arms in fresh worker processes, one worker per
+    // copy.
+    let out = ws.run(&[
+        "ab/state",
+        "--layout-copies",
+        "2",
+        "--confirm-draws",
+        "1",
+        "--json",
+        "-",
+    ]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let record = ab_record(&doc, "ab/state");
+    assert_eq!(record["layout_copies"], 2, "{record}");
+    assert_eq!(record["verdict"], "improved", "{record}");
+    let confirmation = &record["confirmation"];
+    assert_eq!(confirmation["status"], "confirmed", "{record}");
+    assert!(
+        confirmation["second_pct"].as_f64().expect("second_pct") < -50.0,
+        "the redraw reads the same difference: {confirmation}"
+    );
+    // Compare run: the state arms replay through worker processes like
+    // any bench.
+    let out = ws.run(&["ab/state", "--compare", "latest", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    for id in ["ab/state/candidate", "ab/state/baseline"] {
+        let result = result_by_id(&doc, id);
+        assert_eq!(
+            result["comparison"]["mode"], "replay_interleave",
+            "{result}"
+        );
+    }
+}
+
+/// Custom arm names through the full CLI-to-JSON path: the pair record
+/// carries the named arm ids, the arms measure as ordinary benches
+/// under them, and the human table and `--list` render them.
+fn custom_arm_names_render_in_tables_json_and_list() {
+    let ws = TempWorkspace::new("ab-names");
+    let out = ws.run(&["ab/names", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let record = ab_record(&doc, "ab/names");
+    assert_eq!(record["candidate"], "ab/names/zstdx", "{record}");
+    assert_eq!(record["baseline"], "ab/names/libzstd", "{record}");
+    // Naming only: identical work keeps the unchanged verdict under the
+    // first-routine-is-candidate convention.
+    assert_eq!(record["verdict"], "unchanged", "{record}");
+    for id in ["ab/names/zstdx", "ab/names/libzstd"] {
+        assert_eq!(result_by_id(&doc, id)["provenance"], "measured");
+    }
+    let out = ws.run(&["ab/names", "--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("ab/names/zstdx"), "{text}");
+    assert!(text.contains("ab/names/libzstd"), "{text}");
+    let out = ws.run(&["ab/names", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("ab/names/zstdx"), "{text}");
+    assert!(text.contains("ab/names/libzstd"), "{text}");
+}
+
+/// `--no-ab` skips the pair measurements of the run: the `ab` array is
+/// omitted from the document, no progress line names a pair, and the
+/// arms still measure and report as ordinary solo benches.
+fn no_ab_skips_pair_measurement_and_reports_solo_arms() {
+    let ws = TempWorkspace::new("no-ab");
+    let out = ws.run(&["--no-ab", "--progress", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert!(doc.get("ab").is_none(), "no pair records: {doc}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("] pair "), "pairs skipped: {stderr}");
+    let total = ALL_IDS.len();
+    assert!(
+        stderr.contains(&format!("[{total}/{total}] ")),
+        "progress totals cover benches only: {stderr}"
+    );
+    // The arms still measure as ordinary solo benches.
+    for id in [
+        "ab/asym/candidate",
+        "ab/asym/baseline",
+        "ab/state/baseline",
+        "ab/names/zstdx",
+    ] {
+        assert_eq!(result_by_id(&doc, id)["provenance"], "measured");
+    }
+    let out = ws.run(&["--no-ab", "--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(!text.contains("A/B pairs"), "no A/B section: {text}");
+    assert!(text.contains("ab/asym/candidate"), "{text}");
+}
+
 /// The run result of one bench id.
 fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
     results_of(doc)
@@ -2292,16 +2506,47 @@ fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("`{id}` missing from doc: {doc}"))
 }
 
-/// Clone-share visibility (DESIGN 4.4): a clone-dominated shared-input
-/// bench annotates its row and reports the share in the JSON document;
-/// a cheap clone stays under the annotation threshold; entries without
-/// a harness-managed shared input carry no field; cached rows render
-/// the persisted share without re-measuring.
+/// Cost-adaptive pair defaults through the full CLI-to-JSON path: with
+/// no explicit knob, a pair whose arms probe cheap-and-micro runs
+/// unduplicated and its change verdict settles without the
+/// confirmation redraw (annotated `skipped-for-cost`, never silent);
+/// an expensive pair keeps today's rigor (four copies, one confirmed
+/// draw). Explicit flags override the adaptive scheme in both
+/// directions.
 fn layout_copies_pairs_run_and_report() {
     let ws = TempWorkspace::new("ab-copies");
-    // Default: every pair duplicates at the CLI default of four copies,
-    // so each record carries the copy sweep.
+    // Default run: the micro pairs (popcount-scale arms, thousands of
+    // iterations per sample) drop the sweep; the cloning pair (a
+    // millisecond-scale heapsort arm, one iteration per sample) keeps
+    // it and confirms.
     let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    for id in ["ab/asym", "ab/env", "ab/layout"] {
+        let record = ab_record(&doc, id);
+        assert!(record.get("layout_copies").is_none(), "{record}");
+        assert!(record.get("copy_pcts").is_none(), "{record}");
+    }
+    // The equal-work micro pair still settles unchanged, and the
+    // genuinely different one keeps its change verdict — the skip
+    // leaves the first-draw verdict standing, annotated.
+    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(asym["verdict"], "improved", "{asym}");
+    assert_eq!(
+        asym["confirmation"]["status"], "skipped-for-cost",
+        "the adaptive skip must be its own annotation: {asym}"
+    );
+    // The expensive pair keeps today's rigor: duplicated at the
+    // default four copies, change verdict confirmed in fresh workers.
+    let heavy = ab_record(&doc, "ab/mut");
+    assert_eq!(heavy["layout_copies"], 4, "{heavy}");
+    assert_eq!(heavy["confirmation"]["status"], "confirmed", "{heavy}");
+    let pcts = heavy["copy_pcts"].as_array().expect("copy pcts");
+    assert!(!pcts.is_empty(), "at least one copy measured: {heavy}");
+    // An explicit flag is never adjusted by the adaptive scheme: four
+    // copies force the sweep even on the micro pairs.
+    let out = ws.run(&["--layout-copies", "4", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
     for record in ab_records(&doc) {
@@ -2310,14 +2555,7 @@ fn layout_copies_pairs_run_and_report() {
         assert!(!pcts.is_empty(), "at least one copy measured: {record}");
         assert!(record["copy_pct_spread"].as_f64().is_some(), "{record}");
     }
-    // An unchanged pair still passes with the sweep on: the copy rule
-    // only gates change verdicts.
-    assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
-    // A genuinely different pair keeps its change verdict across the
-    // sweep and confirms.
     let asym = ab_record(&doc, "ab/asym");
-    assert_eq!(asym["verdict"], "improved", "{asym}");
-    assert_eq!(asym["confirmation"]["status"], "confirmed", "{asym}");
     assert!(
         asym["copy_pcts"]
             .as_array()
@@ -2325,6 +2563,28 @@ fn layout_copies_pairs_run_and_report() {
             .iter()
             .all(|pct| pct.as_f64().expect("pct") < -50.0),
         "every copy reads the real difference: {asym}"
+    );
+    // An explicit confirmation flag also wins: the micro pair's change
+    // verdict is confirmed in fresh workers instead of skipped.
+    let out = ws.run(&[
+        "--layout-copies",
+        "4",
+        "--confirm-draws",
+        "1",
+        "--json",
+        "-",
+    ]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(asym["verdict"], "improved", "{asym}");
+    assert_eq!(asym["confirmation"]["status"], "confirmed", "{asym}");
+    assert!(
+        asym["confirmation"]["second_pct"]
+            .as_f64()
+            .expect("second_pct")
+            < -50.0,
+        "the redraw reads the same difference: {asym}"
     );
     // Disabling returns the unduplicated record shape, and the equal-work
     // pair still passes unchanged.
@@ -2365,6 +2625,108 @@ fn confirm_draws_knob_runs_and_lists_every_requested_draw() {
     assert!(
         asym.get("confirmation").is_none(),
         "no confirmation without draws: {asym}"
+    );
+}
+
+/// The `--min-samples` floor through the full CLI-to-JSON path: the
+/// global floor covers the solo sampling loop (a bench's raw sample
+/// count) and the pair loop (the record's pair count) — both loops
+/// otherwise stop at the first batch of four on a tight body.
+fn min_samples_floor_covers_solo_and_pair_loops() {
+    let ws = TempWorkspace::new("min-samples");
+    let out = ws.run(&["ab/asym", "--min-samples", "8", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    // The pair loop keeps pairing until the floor is covered: the
+    // decisive micro pair would otherwise settle after one batch of
+    // four.
+    let asym = ab_record(&doc, "ab/asym");
+    assert!(
+        asym["pairs"].as_u64().expect("pairs") >= 8,
+        "the pair floor holds the verdict stops: {asym}"
+    );
+    // The solo sampling loop of the same run keeps sampling too: the
+    // arms' tight bodies would otherwise stop at four samples.
+    for id in ["ab/asym/candidate", "ab/asym/baseline"] {
+        let result = result_by_id(&doc, id);
+        assert!(
+            result["samples"]["count"].as_u64().expect("sample count") >= 8,
+            "the solo floor holds the precision stop: {result}"
+        );
+    }
+    // Without the flag both loops keep their one-batch stops.
+    let out = ws.run(&["ab/asym", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(
+        asym["pairs"].as_u64().expect("pairs"),
+        4,
+        "the default floor stays unset (first check at the batch of four): {asym}"
+    );
+}
+
+/// Cost-adaptive pair defaults on a micro pair grid (the
+/// microsecond-scale `ab` pairs stand in for AbsoluteX's grid): one pass
+/// over the grid with the adaptive defaults must drop the fixed
+/// ceremony — a micro pair runs unduplicated (so the copy-agreement
+/// collapse that produced the high inconclusive rate cannot fire: no
+/// `placement` reason is structurally possible) and settles change
+/// verdicts without the confirmation redraw (annotated, never silent) —
+/// and the pass must be strictly cheaper than the same grid forced
+/// through today's ceremony (four copies plus a confirmed redraw, eight
+/// worker spawns per change-verdict pair). The forced run goes first:
+/// the later adaptive run then sees warm caches, so the comparison is
+/// biased against the assertion it makes.
+fn micro_pair_grid_drops_the_fixed_ceremony() {
+    let ws = TempWorkspace::new("micro-grid");
+    let forced_started = Instant::now();
+    let out = ws.run(&[
+        "ab",
+        "--layout-copies",
+        "4",
+        "--confirm-draws",
+        "1",
+        "--json",
+        "-",
+    ]);
+    let forced_elapsed = forced_started.elapsed();
+    assert_success(&out);
+    let forced_doc = json_stdout(&out);
+
+    let adaptive_started = Instant::now();
+    let out = ws.run(&["ab", "--json", "-"]);
+    let adaptive_elapsed = adaptive_started.elapsed();
+    assert_success(&out);
+    let doc = json_stdout(&out);
+
+    for record in ab_records(&doc) {
+        // The micro pairs drop the sweep; a placement downgrade is
+        // structurally impossible on an unduplicated draw.
+        if record["id"].as_str().expect("id") != "ab/mut" {
+            assert!(record.get("layout_copies").is_none(), "{record}");
+            assert_ne!(record["inconclusive_reason"], "placement", "{record}");
+        }
+    }
+    let asym = ab_record(&doc, "ab/asym");
+    assert_eq!(
+        asym["confirmation"]["status"], "skipped-for-cost",
+        "the adaptive skip is its own annotation: {asym}"
+    );
+    // The ceremony the forced pass still pays: every pair duplicated,
+    // the change verdicts confirmed through worker redraws.
+    for record in ab_records(&forced_doc) {
+        assert_eq!(record["layout_copies"], 4, "{record}");
+    }
+    assert_eq!(
+        ab_record(&forced_doc, "ab/asym")["confirmation"]["status"],
+        "confirmed",
+        "{forced_doc}"
+    );
+    assert!(
+        adaptive_elapsed < forced_elapsed,
+        "the adaptive pass ({adaptive_elapsed:?}) must beat the forced ceremony          \
+         ({forced_elapsed:?}) on a micro grid"
     );
 }
 

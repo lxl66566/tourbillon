@@ -61,6 +61,20 @@ fn accumulate<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
 
 One entry per listed type, ids suffixed with the rendered type (`accumulate/u32`). The function must be generic over exactly one type parameter and take no runtime parameters; values it needs are created inside the body. `args` and `types` are mutually exclusive; a generic bench without `types` is a compile error.
 
+## Sample floors: `min_samples`
+
+A body whose draws can land in distinct modes (bimodal channels, allocator warm-up) otherwise stops on whichever mode the first draws hit — that mode is itself stable, so 4-8 samples meet the precision target and the loop ends with a misleadingly tight CI naming one mode. A floor keeps the loop sampling toward the other modes; it costs wall time on every well-behaved run, so it is the author's opt-in:
+
+```rust
+#[tourbillon::bench(min_samples = 32)]
+fn bimodal_channel() { /* ... */ }
+```
+
+- Attribute: `min_samples = <n>` on `#[bench]`. Programmatic: chain `.min_samples(n)` on a `BenchSpec`.
+- A/B pairs: chain `.min_pairs(n)` on the `AbPairSpec` — the same floor for the pair loop. There is no `--min-pairs` CLI flag.
+- The floor rides the binary fingerprint: changing it rebuilds and re-fingerprints the binary, so it re-measures without churning the stored `config_hash`. The CLI's `--min-samples N` combines with it by maximum and hashes into `config_hash` instead.
+- A floor is honest, not magic: on a bimodal body it may end `imprecise` (or `inconclusive (cap)`) at the budget rather than guessing one mode — that is the correct failure mode. The machinery: [fine-control.md](fine-control.md).
+
 ## Naming and grouping
 
 `name = "..."` overrides the id segment. `#[tourbillon::bench_group(name = "sort", tags = [...])]` on a module prefixes all benches inside; nested groups accumulate (`sort/stable/quick`). The default group name is the module name; benches record their `module_path!()`, so a group applies to everything lexically inside the module. Full ids look like `group/subgroup/name/value`.
@@ -191,17 +205,51 @@ fn main() {
 - Pick the pair form by input mutability, exactly like `bench_with_setup` vs `bench_with_setup_mut`. `ab_pair` routines are `Fn(&I)`: the reference passes through `black_box` at the boundary, nothing is cloned inside the timing loop, the input type only needs `'static`, and the signature makes the arms' read-only contract a compile-time guarantee — the reference cannot be written through. `ab_pair_mut` routines are `Fn(I)`: each execution receives a `black_box`ed clone (input type `Clone + 'static`), mirroring `bench_with_setup_mut`.
 - For read-only workloads `ab_pair_mut` is a measurement hazard, not a harmless variant: the clone is injected symmetrically on both arms, pulling the ratio toward 1.0 (a genuine 2x gap over an input whose clone costs as much as the bodies reads as `unchanged`), and the clone's memory traffic competes with the workload for bandwidth and warms the input cache. The by-ref form measures body against body; on a cheap body over a multi-MB input it matches a bare `LazyLock` static within noise. On the `_mut` arms each arm reports its own clone share like any shared-input entry; the pair row carries none, because both arms clone the same input and the share cancels in the ratio.
 - The first routine is the **candidate**, the second the **baseline**. `regressed` means the candidate is slower; swapping the two arguments flips the sign and the verdict. Verdict semantics (ratio/percent, CI, `--noise-threshold`, sequential stopping) are the comparison machinery, reused in-process.
-- The routines must be `Fn` (no captured mutable state): the same instance serves both arm benches and the interleaved pair. For stateful bodies, register two ordinary benches instead.
+- The routines must be `Fn` (no captured mutable state): the same instance serves both arm benches and the interleaved pair. For stateful bodies (a reused decoder and output buffer), use [`ab_pair_state`](#stateful-arms-ab_pair_state) below; two ordinary benches would lose the interleaved pair's drift cancellation, which is the reason to use a pair at all.
+- `.with_arm_names("zstdx", "libzstd")` renames the two arm ids to `<id>/zstdx` and `<id>/libzstd` (default `candidate`/`baseline`). Naming only: the first routine stays the candidate, `regressed` still means it is slower, and every rigor knob is unchanged. Empty or equal names are rejected at registration.
 
 ### What a run measures
 
 One `ab_pair` registration expands into three things:
 
 1. `<id>/candidate` and `<id>/baseline` — ordinary solo benches: measured normally, persisted, resumed as `cached`, filterable, and comparable across builds with `--compare` like any bench.
-2. The pair itself — measured fresh in **every** run that selects it, solo or compare mode alike: each arm probes independently (asymmetric arms run at their own iteration counts), then the two bodies are sampled in lock-step, alternating order per pair. The verdict is an interleaved ratio, never a difference of cached arm results — `--no-resume` and `--rerun` do not apply to pairs, because pairs never resume.
+2. The pair itself — measured fresh in **every** run that selects it, solo or compare mode alike: each arm probes independently (asymmetric arms run at their own iteration counts), then the two bodies are sampled in lock-step, alternating order per pair. The verdict is an interleaved ratio, never a difference of cached arm results — `--no-resume` and `--rerun` do not apply to pairs, because pairs never resume. `--no-ab` skips the pair measurements of a run entirely (a convenience for runs that only want the solo arm numbers): the arms still measure and report as ordinary benches, and the run document omits the `ab` array.
 
 Filters select pairs by pair id (substring match, like benches): `cargo bench -- sort/n20000` runs the pair `sort/n20000` plus its two arm benches; `--skip` excludes the same way. `--list` prints pair ids next to their arms.
 
 Pair records go to the run document only (the `ab` array), including the raw per-pair sample arrays — the arms persist their own solo samples, and the ratio is always re-measured, so there is nothing to resume.
 
-Layout duplication (`--layout-copies`, per-pair override `.layout_copies(K)`) applies to pairs; see [fine-control.md](fine-control.md). How the pair table and `ab` JSON records render: [output.md](output.md).
+Per-pair rigor knobs on the `AbPairSpec` override both the CLI flags and the cost-adaptive defaults (which drop the copy sweep and the confirmation redraw on a cheap-and-micro pair — see [fine-control.md](fine-control.md)):
+
+- `.layout_copies(K)` — layout copies each arm is measured at (`0` disables duplication).
+- `.confirm_draws(K)` — confirmation draws settling a change verdict (`0` disables). A change verdict skipped by the *adaptive default* is annotated `skipped-for-cost`; an explicit `0` here is the caller's choice and stays unannotated.
+- `.min_pairs(N)` — the pair loop's sample floor (see [Sample floors](#sample-floors-min_samples)).
+
+Layout duplication (`--layout-copies`) applies to pairs the same way. How the pair table and `ab` JSON records render: [output.md](output.md).
+
+### Stateful arms: `ab_pair_state`
+
+Bodies that keep mutable state across a draw's iterations (a reused decoder and output buffer matching a bulk workload's semantics) cannot be `Fn`. The stateful pair form takes a per-draw factory per arm instead, so every measurement — the solo arm start, every layout copy, every confirmation redraw, every worker replay — builds fresh state:
+
+```rust
+builder = builder.ab_pair(tourbillon::ab_pair_state(
+    &format!("decode/n{n}"),
+    || corpus(n),                          // shared input, built once per pair
+    |data: Arc<Vec<u8>>| {                 // per-draw candidate factory
+        let mut decoder = Decoder::new();  // fresh state per draw
+        let mut out = Vec::with_capacity(n);
+        move || {
+            out.clear();
+            decoder.decode(&data, &mut out);
+            black_box(&out);
+        }
+    },
+    |data: Arc<Vec<u8>>| { /* baseline factory, same shape */ },
+));
+```
+
+- `setup` builds the input once, lazily, outside every timing loop, and each factory call receives an `Arc` handle to it — shared immutable access, cheap to hand to every draw — so both arms still provably consume identical input bytes without the input type needing `Clone`. A body that must modify the input clones it inside the timing loop, and that clone is part of the honest measurement like `ab_pair_mut`'s.
+- The factories are `Fn` and are called once per measurement draw, so any state is rebuilt inside them; the mutable state lives in the returned body and is reused across that draw's iterations — exactly the reused-decoder shape the `Fn` forms cannot express.
+- The body is the factory's own: the harness black-boxes nothing inside it, so pass the input and results through `black_box` at the body's boundary, like a plain `bench_fn` body.
+- Layout copies work like on the `Fn` forms: each copy is one fresh factory build, monomorphized over the concrete body so the body code is duplicated at K addresses; every copy starts from fresh state (see [fine-control.md](fine-control.md)).
+- The `Fn` forms stay preferable when they fit: their per-execution input boundary is a compile-time read-only guarantee plus a `black_box`, stronger than the convention a stateful body upholds itself.

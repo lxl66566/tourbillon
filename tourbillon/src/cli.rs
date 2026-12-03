@@ -68,12 +68,22 @@ Benchmark harness options:
   --precision <pct>         Target relative CI half-width (default: 2%)
   --confidence <pct>        CI confidence level (default: 95%)
   --noise-threshold <pct>   Comparison noise band (default: 1%)
+  --min-samples <n>         Floor on collected samples (solo) or pairs
+                            (comparisons, A/B pairs) before the stopping
+                            rules may stop; keeps sampling a multimodal
+                            body past a misleadingly tight CI
+                            (default 0, no floor)
   --layout-copies <n>       Layout copies each A/B pair arm is measured
                             at: samples the link-time placement; pairs
                             require copy agreement for a change verdict
-                            (default: 4, 0 disables, max 8)
+                            (default: adaptive — 4 unless the pair's
+                            probes classify it cheap-and-micro, then
+                            unduplicated; 0 disables, max 8)
   --confirm-draws <n>       Confirmation draws settling a change verdict
-                            (default: 1, 0 disables, max 16)
+                            (default: adaptive — 1, skipped on a
+                            cheap-and-micro pair; 0 disables, max 16)
+  --no-ab                   Skip the A/B pair measurements; the arms
+                            still measure and report as solo benches
   --max-time <dur>          Hard wall-time cap per bench (default: 10s)
   --max-suite-time <dur>    Hard wall-time budget for the whole run:
                             once exceeded, every remaining bench and
@@ -97,9 +107,20 @@ pub enum ColorMode {
 /// explicit `--slice` is the user's call and stands as parsed.
 pub const DEFAULT_SLICE: Duration = Duration::from_millis(5);
 
+/// Default layout-copy count of an A/B pair when neither the pair spec
+/// nor the CLI sets one: the cost-adaptive resolution starts from this
+/// count and drops it on a cheap-and-micro pair (see the pair engine's
+/// `pair_is_micro`).
+pub const DEFAULT_LAYOUT_COPIES: usize = 4;
+
+/// Default confirmation-draw count when neither the pair spec nor the
+/// CLI sets one: the cost-adaptive resolution skips the confirmation on
+/// a cheap-and-micro pair.
+pub const DEFAULT_CONFIRM_DRAWS: usize = 1;
+
 /// Upper bound on `--confirm-draws`: each draw costs about the first
 /// measurement plus two process spawns, so the count stays bounded.
-const MAX_CONFIRM_DRAWS: usize = 16;
+pub const MAX_CONFIRM_DRAWS: usize = 16;
 
 /// Parsed command line: filters, measurement knobs, output options.
 ///
@@ -165,18 +186,34 @@ pub struct Cli {
     pub confidence: f64,
     /// `--noise-threshold <pct>` as a fraction (default 1%).
     pub noise_threshold: f64,
+    /// `--min-samples <n>`: global floor on collected samples (solo) or
+    /// pairs (comparisons, A/B pairs) before the stopping rules may
+    /// stop. Per-bench and per-pair floors ride the binary fingerprint;
+    /// the CLI floor combines with them by maximum. Measurement-
+    /// affecting: hashed into `config_hash` like the other knobs. 0
+    /// disables the floor.
+    pub min_samples: usize,
     /// `--layout-copies <n>`: layout copies each A/B pair arm is
     /// measured at (DESIGN section 5.3); 0 disables duplication.
-    /// Analysis-only: never hashed into `config_hash` — pairs are
-    /// always re-measured, so the knob never invalidates cached solo
-    /// results.
-    pub layout_copies: usize,
+    /// `None` when the flag was not passed: the pair's own spec wins
+    /// over an explicit flag, and an unset pair resolves cost-adaptively
+    /// (a cheap-and-micro pair drops the sweep). Analysis-only: never
+    /// hashed into `config_hash` — pairs are always re-measured, so the
+    /// knob never invalidates cached solo results.
+    pub layout_copies: Option<usize>,
     /// `--confirm-draws <n>`: how many confirmation draws settle a
     /// change verdict (DESIGN section 5.3); a false verdict whose
     /// per-draw survival probability is `p` survives `K` draws with
-    /// probability `p^K`. 0 disables the confirmation. Analysis-only:
+    /// probability `p^K`. 0 disables the confirmation. `None` when the
+    /// flag was not passed: the pair's own spec wins over an explicit
+    /// flag, and an unset pair resolves cost-adaptively (a
+    /// cheap-and-micro pair skips the redraw for cost). Analysis-only:
     /// never hashed into `config_hash`.
-    pub confirm_draws: usize,
+    pub confirm_draws: Option<usize>,
+    /// `--no-ab`: skip the A/B pair measurements of the run. The pair
+    /// arms stay ordinary benches — measured, cached, and reported as
+    /// solo rows. Analysis-only: never hashed into `config_hash`.
+    pub no_ab: bool,
     /// `--max-time`: hard wall-time cap per bench (default 10 s).
     pub max_time: Duration,
     /// `--max-suite-time`: hard wall-time budget for the whole run.
@@ -212,8 +249,10 @@ impl Default for Cli {
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
-            layout_copies: 4,
-            confirm_draws: 1,
+            min_samples: 0,
+            layout_copies: None,
+            confirm_draws: None,
+            no_ab: false,
             max_time: Duration::from_secs(10),
             max_suite_time: None,
         }
@@ -234,6 +273,7 @@ impl Cli {
             confidence: self.confidence,
             max_time_ns: crate::nanos_saturated(self.max_time),
             noise_threshold: self.noise_threshold,
+            min_samples: self.min_samples,
             timer_resolution_ns: 0,
         }
     }
@@ -312,6 +352,10 @@ where
                     true,
                 )?;
             },
+            Long("min-samples") => {
+                cli.min_samples =
+                    parse_count("--min-samples", &value(&mut parser, "--min-samples")?)?;
+            },
             Long("layout-copies") => {
                 let raw = value(&mut parser, "--layout-copies")?;
                 let copies = parse_count("--layout-copies", &raw)?;
@@ -321,7 +365,7 @@ where
                         crate::layout::MAX_LAYOUT_COPIES
                     )));
                 }
-                cli.layout_copies = copies;
+                cli.layout_copies = Some(copies);
             },
             Long("confirm-draws") => {
                 let raw = value(&mut parser, "--confirm-draws")?;
@@ -331,8 +375,9 @@ where
                         "--confirm-draws must be at most {MAX_CONFIRM_DRAWS}, got `{raw}`"
                     )));
                 }
-                cli.confirm_draws = draws;
+                cli.confirm_draws = Some(draws);
             },
+            Long("no-ab") => cli.no_ab = true,
             Long("max-time") => {
                 cli.max_time = parse_duration("--max-time", &value(&mut parser, "--max-time")?)?;
             },
@@ -547,10 +592,13 @@ mod tests {
         assert_eq!(cli.precision, 0.02);
         assert_eq!(cli.confidence, 0.95);
         assert_eq!(cli.noise_threshold, 0.01);
-        assert_eq!(cli.layout_copies, 4);
+        assert_eq!(cli.min_samples, 0);
+        // The pair knobs resolve cost-adaptively when unset.
+        assert_eq!(cli.layout_copies, None);
+        assert_eq!(cli.confirm_draws, None);
         assert_eq!(cli.max_time, Duration::from_secs(10));
         assert_eq!(cli.color, ColorMode::Auto);
-        assert!(cli.filter.is_none() && !cli.help && !cli.list && !cli.quiet);
+        assert!(cli.filter.is_none() && !cli.help && !cli.list && !cli.quiet && !cli.no_ab);
     }
 
     #[test]
@@ -636,9 +684,9 @@ mod tests {
     #[test]
     fn layout_copies_forms() {
         let cli = parse(&["--layout-copies", "8"]).expect("max copies parse");
-        assert_eq!(cli.layout_copies, 8);
+        assert_eq!(cli.layout_copies, Some(8));
         let cli = parse(&["--layout-copies", "0"]).expect("0 disables");
-        assert_eq!(cli.layout_copies, 0);
+        assert_eq!(cli.layout_copies, Some(0));
         let msg = usage_error(&["--layout-copies", "9"]);
         assert!(msg.contains("--layout-copies must be at most 8"), "{msg}");
         let msg = usage_error(&["--layout-copies", "x"]);
@@ -647,15 +695,42 @@ mod tests {
 
     #[test]
     fn confirm_draws_forms() {
-        assert_eq!(Cli::default().confirm_draws, 1);
+        assert_eq!(Cli::default().confirm_draws, None);
         let cli = parse(&["--confirm-draws", "16"]).expect("max draws parse");
-        assert_eq!(cli.confirm_draws, 16);
+        assert_eq!(cli.confirm_draws, Some(16));
         let cli = parse(&["--confirm-draws", "0"]).expect("0 disables");
-        assert_eq!(cli.confirm_draws, 0);
+        assert_eq!(cli.confirm_draws, Some(0));
         let msg = usage_error(&["--confirm-draws", "17"]);
         assert!(msg.contains("--confirm-draws must be at most 16"), "{msg}");
         let msg = usage_error(&["--confirm-draws", "x"]);
         assert!(msg.contains("non-negative integer"), "{msg}");
+    }
+
+    #[test]
+    fn min_samples_forms() {
+        let cli = parse(&["--min-samples", "32"]).expect("floor parses");
+        assert_eq!(cli.min_samples, 32);
+        assert_eq!(
+            cli.measure_config().min_samples,
+            32,
+            "the CLI floor rides MeasureConfig like the other measurement knobs"
+        );
+        let cli = parse(&["--min-samples", "0"]).expect("0 disables");
+        assert_eq!(cli.min_samples, 0);
+        let msg = usage_error(&["--min-samples", "x"]);
+        assert!(msg.contains("non-negative integer"), "{msg}");
+    }
+
+    #[test]
+    fn no_ab_flag_parses() {
+        let cli = parse(&["--no-ab"]).expect("--no-ab parses");
+        assert!(cli.no_ab);
+        // Analysis-only: the flag never touches the measurement knobs.
+        assert_eq!(
+            cli.measure_config(),
+            Cli::default().measure_config(),
+            "--no-ab must not change the cache key"
+        );
     }
 
     #[test]
@@ -806,14 +881,24 @@ mod tests {
 
     #[test]
     fn measure_config_carries_the_knobs() {
-        let cli = parse(&["--slice", "1ms", "--precision", "1%", "--max-time", "3s"])
-            .expect("knobs parse");
+        let cli = parse(&[
+            "--slice",
+            "1ms",
+            "--precision",
+            "1%",
+            "--max-time",
+            "3s",
+            "--min-samples",
+            "8",
+        ])
+        .expect("knobs parse");
         let cfg = cli.measure_config();
         assert_eq!(cfg.slice_ns, 1_000_000);
         assert_eq!(cfg.precision, 0.01);
         assert_eq!(cfg.max_time_ns, 3_000_000_000);
         assert_eq!(cfg.confidence, 0.95);
         assert_eq!(cfg.noise_threshold, 0.01);
+        assert_eq!(cfg.min_samples, 8);
         assert_eq!(cfg.timer_resolution_ns, 0);
     }
 }

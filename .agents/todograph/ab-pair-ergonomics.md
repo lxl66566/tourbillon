@@ -1,11 +1,13 @@
 ---
 id: ab-pair-ergonomics
 description: "ergonomic follow-ups for ab_pair: attribute sugar, custom arm names, --no-ab convenience flag"
-status: open
+status: done
 priority: 2
 type: task
+assignee: lane-ab
 created_at: 2026-12-01T17:53:05.686534493Z
-updated_at: 2026-12-02T19:48:50.221874343Z
+updated_at: 2026-12-03T05:40:37.260662989Z
+done_at: 2026-12-03T05:40:37.260662989Z
 ---
 From the ab-cross-implementation landing (DESIGN section 5.5): the programmatic `ab_pair(id, setup, candidate, baseline)` covers the matrix case (dynamic grids cannot be attributes anyway), but attribute sugar could make static pairs ergonomic. Candidate shapes, all additive:
 

@@ -1,12 +1,14 @@
 ---
 id: load-sensitive-pair-tests
 description: "engine::pair real-spin tests fail under CPU load: verdicts collapse to Unchanged/Inconclusive"
-status: open
+status: done
 priority: 2
 type: task
 tags: [testing]
+assignee: lane-ab
 created_at: 2026-12-02T18:42:30.708764443Z
-updated_at: 2026-12-02T18:42:30.708764443Z
+updated_at: 2026-12-03T05:40:37.260954415Z
+done_at: 2026-12-03T05:40:37.260954415Z
 ---
 Two lib tests drive compare_arms/compare_arms_copies with real busy-spin bodies (60us vs 150us per call) and assert Verdict::Improved/Regressed:
 

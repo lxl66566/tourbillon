@@ -6,13 +6,18 @@
 //! (`sum_u64s`), milliseconds (`sort/random_100k`), plus `args`,
 //! `types`, `bench_group`, programmatic registration, and A/B pairs in
 //! both shared-input modes (read-only bodies borrow the input,
-//! in-place-mutating bodies receive a fresh clone per execution).
+//! in-place-mutating bodies receive a fresh clone per execution) and the
+//! stateful-arm mode (per-draw factories build fresh state per
+//! measurement).
 //!
 //! Bench bodies must be deterministic: comparison pairs this binary
 //! against cached baselines, and fair pairing assumes identical work
 //! (DESIGN section 5.4).
 
-use std::{hint::black_box, sync::LazyLock};
+use std::{
+    hint::black_box,
+    sync::{Arc, LazyLock},
+};
 
 #[tourbillon::bench]
 fn popcount() {
@@ -142,7 +147,37 @@ fn main() {
                 heapsort(&mut data);
                 black_box(data);
             },
-        ));
+        ))
+        // A/B pair with stateful arms: both routines count set bits, but
+        // each keeps mutable state across a draw's iterations (a reused
+        // output buffer, a reused accumulator) — the shape the `Fn` pair
+        // contracts cannot express, so the arms are per-draw factories
+        // that build fresh state for every measurement. The custom arm
+        // names make the ids read `sum_styles_state/buffered` and
+        // `sum_styles_state/accumulated`; the first routine keeps the
+        // candidate role.
+        .ab_pair(
+            tourbillon::ab_pair_state(
+                "sum_styles_state",
+                || (0..8192u64).map(|i| i * 2 / 3).collect::<Vec<u64>>(),
+                |data: Arc<Vec<u64>>| {
+                    let mut out: Vec<u32> = Vec::with_capacity(data.len());
+                    move || {
+                        out.clear();
+                        out.extend(data.iter().map(|x| x.count_ones()));
+                        black_box(&out);
+                    }
+                },
+                |data: Arc<Vec<u64>>| {
+                    let mut total = 0u32;
+                    move || {
+                        total = total.wrapping_add(data.iter().map(|x| x.count_ones()).sum());
+                        black_box(total);
+                    }
+                },
+            )
+            .with_arm_names("buffered", "accumulated"),
+        );
     tourbillon::main_with(programmatic);
 }
 

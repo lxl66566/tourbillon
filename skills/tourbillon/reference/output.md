@@ -42,7 +42,7 @@ benchmark   │ time/iter  95% CI         │ Δ vs baseline    │ verdict  │
 sort/n20000 │  174.1 µs  [170.0..178.1] │ -85.13% [±0.60%] │ improved │     4
 ```
 
-`time/iter` is the candidate arm's interleaved mean; `Δ vs baseline` is the drift-free ratio. Each verdict annotation and the A/B copy range print one dim explanation line under the table when they appear, so the shorthand is never left unexplained.
+`time/iter` is the candidate arm's interleaved mean; `Δ vs baseline` is the drift-free ratio. Each verdict annotation and the A/B copy range print one dim explanation line under the table when they appear, so the shorthand is never left unexplained. Arm rows in the solo table above carry the pair's arm names — `candidate`/`baseline` by default, or the pair's custom names (`.with_arm_names(...)`).
 
 ### Colors
 
@@ -58,7 +58,7 @@ The table sheds width in value order: the `note` column drops first, then `sampl
 - `unchanged`: CI inside the noise band.
 - `inconclusive`: the time cap was hit first, or a change verdict failed its layout confirmation, or a duplicated pair's per-copy effects disagreed beyond the tolerance with statistically confirmed intervals. The stop reason separates the three in the table (`inconclusive (cap)` vs `inconclusive (unconfirmed)` vs `inconclusive (placement)`) and in JSON (`inconclusive_reason`: `cap` | `unconfirmed` | `placement`): a larger budget helps the cap, never a layout reason. On a narrow terminal the parenthetical drops (see Narrow terminals) and the footnote under the table carries the reason.
 
-The confirmation machinery behind `unconfirmed` and `placement` is covered in [fine-control.md](fine-control.md).
+A change verdict on an A/B pair whose probes classified it cheap-and-micro settles without the confirmation redraw (the cost-adaptive default): the verdict stands at a lower rigor level and is annotated `(confirm skipped)` in the table and `skipped-for-cost` in JSON — never a silent absence. An explicit `--confirm-draws 0` disables the confirmation by the caller's own choice and carries no annotation. The confirmation machinery behind `unconfirmed` and `placement` is covered in [fine-control.md](fine-control.md).
 
 ## Run-level stderr lines
 
@@ -75,8 +75,8 @@ Machine output is one JSON document per run: `--json <path>` writes a file, `--j
 - An optional `throughput` object per result: `unit` (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, and the rate CI `per_sec_lo`/`per_sec_hi`.
 - An optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries).
 - An optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%).
-- Full comparison records, including both sides' raw per-pair samples (`a_samples`/`b_samples` — the archive suffices for re-analysis without the local history) and the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw. A comparison whose baseline run measured under a different `config_hash` carries `baseline_config_differs: true`.
-- An `ab` array for A/B pair records (absent when the run has no pairs):
+- Full comparison records, including both sides' raw per-pair samples (`a_samples`/`b_samples` — the archive suffices for re-analysis without the local history) and the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped` / `skipped-for-cost`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw. A comparison whose baseline run measured under a different `config_hash` carries `baseline_config_differs: true`.
+- An `ab` array for A/B pair records (absent when the run has no pairs, including a `--no-ab` run):
 
 ```json
 {"ab": [{"id": "sort/n20000", "candidate": "sort/n20000/candidate", "baseline": "sort/n20000/baseline",
@@ -87,7 +87,7 @@ Machine output is one JSON document per run: `--json <path>` writes a file, `--j
           "cand_samples": [5052296, 5049301, 4956062, 5055492], "base_samples": [4653155, 4668303, 4646302, 4634059]}]}
 ```
 
-`cand_iters`/`base_iters` show the independent per-arm iteration counts of asymmetric arms. Duplicated pairs carry `layout_copies`, `copy_pcts` (one percent effect per measured copy), `copy_pairs` (the pair count per measured copy, aligned with `copy_pcts`), and `copy_pct_spread`; the four fields are absent when the pair runs unduplicated, and the table appends the copy range to the delta cell when the spread exceeds the magnitude tolerance.
+`cand_iters`/`base_iters` show the independent per-arm iteration counts of asymmetric arms. Duplicated pairs carry `layout_copies`, `copy_pcts` (one percent effect per measured copy), `copy_pairs` (the pair count per measured copy, aligned with `copy_pcts`), and `copy_pct_spread`; the four fields are absent when the pair runs unduplicated (the cost-adaptive default for a cheap-and-micro pair), and the table appends the copy range to the delta cell when the spread exceeds the magnitude tolerance.
 
 Field names are stable per schema version, so scripts can key on them.
 

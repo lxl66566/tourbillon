@@ -11,7 +11,8 @@
 pub use clock::{measure_resolution, slice_floor_ns};
 pub use confirm::{confirm_verdict, copies_agree, copies_range};
 pub use pair::{
-    compare_arms, compare_arms_copies, compare_live, compare_live_copies, compare_loaded,
+    compare_arms, compare_arms_copies, compare_arms_probed, compare_live, compare_live_copies,
+    compare_loaded, pair_is_micro, probe_arm,
 };
 pub use worker::{
     Frame, INTERNAL_ENV_PREFIX, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, worker_read_timeout,

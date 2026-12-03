@@ -205,6 +205,9 @@ fn verdict_cell(
     if matches!(confirmation, Some(Confirmation::Failed { .. })) {
         spans.push(Span::droppable(" (confirm failed)".to_owned(), style));
     }
+    if matches!(confirmation, Some(Confirmation::SkippedForCost)) {
+        spans.push(Span::droppable(" (confirm skipped)".to_owned(), style));
+    }
     (Cell::spans(spans, Align::Left), style)
 }
 
@@ -445,7 +448,8 @@ fn verdict_footnotes<'a>(
     >,
     has_copy_spread: bool,
 ) -> Vec<(&'static str, &'static str)> {
-    let (mut cap, mut unconfirmed, mut placement, mut failed) = (false, false, false, false);
+    let (mut cap, mut unconfirmed, mut placement, mut failed, mut skipped) =
+        (false, false, false, false, false);
     for (verdict, reason, confirmation) in rows {
         if verdict == Verdict::Inconclusive
             && let Some(reason) = reason
@@ -458,6 +462,9 @@ fn verdict_footnotes<'a>(
         }
         if matches!(confirmation, Some(Confirmation::Failed { .. })) {
             failed = true;
+        }
+        if matches!(confirmation, Some(Confirmation::SkippedForCost)) {
+            skipped = true;
         }
     }
     let mut notes = Vec::new();
@@ -487,6 +494,14 @@ fn verdict_footnotes<'a>(
             "(confirm failed)",
             "the confirmation re-measurement could not run (worker crash); the verdict was never \
              reproduced",
+        ));
+    }
+    if skipped {
+        notes.push((
+            "(confirm skipped)",
+            "the pair's probes classified it cheap-and-micro, so the cost-adaptive default \
+             skipped the confirmation redraw; the change verdict stands without a fresh-process \
+             check — pass --confirm-draws 1 to force one",
         ));
     }
     if has_copy_spread {
@@ -1618,6 +1633,29 @@ sort
             .find(|line| line.contains("regressed"))
             .expect("row rendered");
         assert!(!clean.contains('('), "confirmed pair stays clean: {clean}");
+
+        // The cost-adaptive skip is its own annotation on the pair table:
+        // the change verdict stands, marked, with a footnote naming the
+        // knob that forces the confirmation back on.
+        let mut skipped = ab_table_rows(-89.5, Verdict::Improved);
+        skipped.1.confirmation = Some(Confirmation::SkippedForCost);
+        let out = ab_table(&[skipped.clone()]).render(140, false);
+        assert!(out.contains("improved (confirm skipped)"), "{out}");
+        let notes = verdict_footnotes(
+            std::iter::once((
+                skipped.1.verdict,
+                skipped.1.inconclusive_reason,
+                skipped.1.confirmation.as_ref(),
+            )),
+            false,
+        );
+        assert!(
+            notes.iter().any(|(annotation, explanation)| {
+                *annotation == "(confirm skipped)"
+                    && explanation.contains("--confirm-draws 1 to force one")
+            }),
+            "the footnote names the forcing knob: {notes:?}"
+        );
     }
 
     /// One A/B table row from raw outcome fields.

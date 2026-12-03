@@ -17,8 +17,8 @@
 //!   per-run file the document is the CI archive, so results and comparisons carry their raw sample
 //!   arrays (DESIGN 7.2).
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
-//!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
-//!   DESIGN 4.1).
+//!   `min_samples`, `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock
+//!   granularity, DESIGN 4.1).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `estimate` (`mean_ns`,
 //!   `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`, `fenced_hi_ns`, `ci` as `[lo, hi]`,
 //!   `confidence`, `trimmed`), `samples` (`iters`, `count`, and the raw untrimmed sample array
@@ -39,8 +39,10 @@
 //!   `inconclusive` verdict records its stop reason) and `confirmation` (present when a change
 //!   verdict was confirmed or its confirmation was skipped: `{status: "confirmed", second_pct,
 //!   second_ci}` | `{status: "unconfirmed", second_verdict, second_pct, second_ci}` | `{status:
-//!   "failed", reason}` | `{status: "skipped"}`), plus the optional `baseline_config_differs`
-//!   (`true` when the baseline run's `config_hash` differs from the current run's).
+//!   "failed", reason}` | `{status: "skipped"}` | `{status: "skipped-for-cost"}`, the last when the
+//!   cost-adaptive pair default skipped the confirmation of a cheap-and-micro pair), plus the
+//!   optional `baseline_config_differs` (`true` when the baseline run's `config_hash` differs from
+//!   the current run's).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
@@ -166,6 +168,7 @@ pub fn run_document_with_ab(
             "confidence": info.config.confidence,
             "max_time_ns": info.config.max_time_ns,
             "noise_threshold": info.config.noise_threshold,
+            "min_samples": info.config.min_samples,
             "timer_resolution_ns": info.config.timer_resolution_ns,
         },
         "config_hash": info.config_hash,
@@ -342,6 +345,7 @@ fn confirmation_value(confirmation: &Confirmation) -> Value {
             v
         },
         Confirmation::Skipped => json!({ "status": "skipped" }),
+        Confirmation::SkippedForCost => json!({ "status": "skipped-for-cost" }),
     }
 }
 
@@ -601,6 +605,7 @@ mod tests {
             confidence: 0.95,
             max_time_ns: 10_000_000_000,
             noise_threshold: 0.01,
+            min_samples: 0,
             timer_resolution_ns: 25,
         }
     }

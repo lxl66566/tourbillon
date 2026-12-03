@@ -15,6 +15,9 @@ use tourbillon::{
 #[tourbillon::bench]
 fn plain() {}
 
+#[tourbillon::bench(min_samples = 32)]
+fn floored() {}
+
 #[tourbillon::bench(bytes = 4096)]
 fn with_bytes() {}
 
@@ -149,7 +152,16 @@ fn registers_every_attribute_entry() {
     ] {
         assert!(ids.contains(&expected), "missing `{expected}` in {ids:?}");
     }
-    assert_eq!(ids.len(), 25);
+    assert_eq!(ids.len(), 26);
+}
+
+#[test]
+fn min_samples_option_attaches_to_the_entry() {
+    // The `min_samples` attribute option reaches the registry entry as
+    // the per-bench sample floor; entries without the option carry
+    // `None` and follow the CLI floor only.
+    assert_eq!(find("plain").min_samples, None);
+    assert_eq!(find("floored").min_samples, Some(32));
 }
 
 #[test]
