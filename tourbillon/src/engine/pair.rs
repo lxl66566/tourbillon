@@ -228,9 +228,9 @@ pub fn compare_live_copies(
     cfg: &MeasureConfig,
 ) -> Result<AbOutcome, Error> {
     super::validate_cfg(cfg)?;
-    let copies = cand_children.len();
+    let copies = cand_children.len().min(base_children.len());
     debug_assert_eq!(
-        copies,
+        cand_children.len(),
         base_children.len(),
         "both arms carry one worker per copy"
     );
@@ -274,21 +274,22 @@ pub fn compare_live_copies(
 /// Iterations per sample both arms must probe to before a pair counts
 /// as cheap-and-micro: the probe sizes one sample to the slice target,
 /// so `iters >= MICRO_ITERS_PER_SAMPLE` means one execution of the arm
-/// costs at most an `MICRO_ITERS_PER_SAMPLE`-th of the slice scale. A
-/// full draw of both arms then runs far under the slice scale, and the
-/// pair's wall cost is dominated by fixed ceremony (spawn floors,
-/// re-probe rounds, the confirmation redraw) rather than by the
-/// measurement itself.
+/// costs at most an `MICRO_ITERS_PER_SAMPLE`-th of the slice scale. The
+/// threshold separates pairs whose per-execution cost is cheap from
+/// pairs whose cost sits in the fixed ceremony every draw pays (spawn
+/// floors, re-probe rounds, the confirmation redraw).
 const MICRO_ITERS_PER_SAMPLE: u64 = 8;
 
-/// Whether a pair's probe results classify it cheap-and-micro: both arms
-/// probe to at least `MICRO_ITERS_PER_SAMPLE` iterations per sample, so
-/// one workload draw of both arms costs far under the slice scale.
-/// Cheap-and-micro pairs trigger the cost-adaptive pair defaults
-/// (unduplicated layout, no confirmation redraw); slice-scale draws (one
-/// iteration per sample) always keep today's rigor. Explicit knobs
-/// (pair spec or CLI) are never adjusted by this classification — the
-/// caller owns that resolution.
+/// Whether a pair's probe results classify it cheap-and-micro: both
+/// arms probe to at least `MICRO_ITERS_PER_SAMPLE` iterations per
+/// sample, so one execution of either arm costs at most an eighth of
+/// the slice scale and the draw's cost sits in the fixed ceremony
+/// (spawn floors, re-probe rounds, the confirmation redraw) rather
+/// than in the measurement itself. Cheap-and-micro pairs trigger the
+/// cost-adaptive pair defaults (unduplicated layout, no confirmation
+/// redraw); slice-scale draws (one iteration per sample) always keep
+/// today's rigor. Explicit knobs (pair spec or CLI) are never adjusted
+/// by this classification — the caller owns that resolution.
 #[must_use]
 pub fn pair_is_micro(cand_iters: u64, base_iters: u64) -> bool {
     cand_iters >= MICRO_ITERS_PER_SAMPLE && base_iters >= MICRO_ITERS_PER_SAMPLE
@@ -990,10 +991,10 @@ mod tests {
     fn pair_is_micro_requires_both_arms_far_under_the_slice_scale() {
         // The probe sizes one sample to the slice target, so iterations
         // per sample are the slice-relative cost: both arms need at
-        // least eight per sample (a full draw at most a quarter of the
-        // slice scale); a slice-scale draw (one iteration per sample)
-        // never classifies micro, and one expensive arm is enough to
-        // keep the pair at today's rigor.
+        // least eight per sample (one execution of either arm at most
+        // an eighth of the slice scale); a slice-scale arm (one
+        // iteration per sample) never classifies micro, and one
+        // expensive arm is enough to keep the pair at today's rigor.
         assert!(pair_is_micro(8, 100_000));
         assert!(!pair_is_micro(7, 100_000));
         assert!(

@@ -115,10 +115,8 @@ macro_rules! copy_dispatch {
 }
 pub(crate) use copy_dispatch;
 
-/// Byte length of copy `K`'s inline padding (a const fn, so the array
-/// length may scale with the const generic index).
-/// Byte length of one inline padding block; `pad_len` is the module
-/// constant the padding below repeats per copy index.
+/// Byte length of one inline padding block; the per-copy padding below
+/// repeats this block by the copy index.
 const PAD_BLOCK: usize = 16;
 
 /// Copy-specific cold callee keeping the copies' code distinct (see the
@@ -392,7 +390,7 @@ mod tests {
 
         static SETUPS: AtomicUsize = AtomicUsize::new(0);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = crate::ab_pair(
+        let mut spec = crate::ab_pair(
             "copies",
             || {
                 SETUPS.fetch_add(1, Ordering::Relaxed);
@@ -426,7 +424,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = crate::ab_pair_mut(
+        let mut spec = crate::ab_pair_mut(
             "copies-mut",
             || vec![3u64, 1, 2],
             |mut data: Vec<u64>| {

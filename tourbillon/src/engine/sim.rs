@@ -341,6 +341,10 @@ pub(super) struct CellReport {
 
 fn summarize(trials: Vec<SoloSim>, truth: f64) -> CellReport {
     let stopped: Vec<SoloSim> = trials.into_iter().filter(|t| t.stopped).collect();
+    // A rule that never stops inside the bound leaves every cell ratio
+    // undefined; fail loud instead of reporting NaN coverage as a
+    // number.
+    assert!(!stopped.is_empty(), "coverage cell with no stopped trial");
     let covered = stopped
         .iter()
         .filter(|t| (truth - t.mean).abs() <= t.half)
@@ -356,7 +360,14 @@ fn summarize(trials: Vec<SoloSim>, truth: f64) -> CellReport {
         coverage: covered as f64 / stopped.len() as f64,
         mean_samples,
         trimmed: (stopped.len() - untrimmed.len()) as f64 / stopped.len() as f64,
-        coverage_untrimmed: covered_untrimmed as f64 / untrimmed.len() as f64,
+        // An all-trimmed cell has no untrimmed stop to cover; report
+        // zero instead of NaN so the trim-attribution assertions read
+        // a real number.
+        coverage_untrimmed: if untrimmed.is_empty() {
+            0.0
+        } else {
+            covered_untrimmed as f64 / untrimmed.len() as f64
+        },
     }
 }
 
@@ -596,8 +607,8 @@ mod tests {
     /// under the shipped rule across the noise models, at the default
     /// and the publish-grade precision. The assertion bands carry the
     /// Monte-Carlo standard error (about one percent) plus ulp-level
-    /// platform differences in the RNG's transcendentals; the exact
-    /// values are quoted in docs/DESIGN.md from a run of this test
+    /// platform differences in the RNG's transcendentals; a release run
+    /// of this test prints the exact values
     /// (`cargo test --release sim -- --nocapture`).
     #[test]
     fn solo_reported_ci_coverage() {

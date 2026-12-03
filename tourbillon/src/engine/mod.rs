@@ -117,6 +117,17 @@ pub(crate) fn validate_cfg(cfg: &MeasureConfig) -> Result<(), Error> {
     if cfg.max_time_ns == 0 {
         return Err(Error::Config("max_time_ns must be positive".into()));
     }
+    // Non-Unix has no portable thread CPU clock: every sample would
+    // read the all-zero stub and the run would report `too_fast`
+    // instead of measuring. The CLI rejects it at parse time; this
+    // boundary catches programmatic callers.
+    #[cfg(not(unix))]
+    if cfg.timer == Timer::Cpu {
+        return Err(Error::Config(
+            "timer cpu requires the Unix thread CPU clock, which this platform does not provide"
+                .into(),
+        ));
+    }
     Ok(())
 }
 

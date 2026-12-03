@@ -124,11 +124,12 @@ pub(crate) type Body = Box<dyn FnMut() + 'static>;
 /// Start thunk: runs entry-level setup once and returns the body runner.
 type StartBody = Box<dyn FnOnce() -> Body>;
 /// Start thunk of an A/B pair: builds both arms' bodies for a sweep of
-/// `copies` layout addresses (DESIGN section 5.3) — one body per arm
-/// when the pair runs unduplicated. The argument is the pair's
-/// resolved copy count, so registration stays independent of the CLI
-/// default.
-type StartPair = Box<dyn FnOnce(usize) -> (Vec<Body>, Vec<Body>)>;
+/// `copies` layout addresses (one body per arm when the pair runs
+/// unduplicated). The argument is the pair's resolved copy count, so
+/// registration stays independent of the CLI default. Callable more
+/// than once: the dispatch probes one body per arm before deciding
+/// the sweep, then materializes the sweep it will measure.
+type StartPair = Box<dyn FnMut(usize) -> (Vec<Body>, Vec<Body>)>;
 
 /// One programmatically registered benchmark, produced by [`bench_fn`] or
 /// [`bench_with_setup`] and consumed by [`main_with`].
@@ -560,11 +561,11 @@ where
             (
                 vec![plain_ref_body(
                     Arc::clone(&input),
-                    cand as Arc<dyn Fn(&I) + 'static>,
+                    Arc::clone(&cand) as Arc<dyn Fn(&I) + 'static>,
                 )],
                 vec![plain_ref_body(
                     Arc::clone(&input),
-                    base as Arc<dyn Fn(&I) + 'static>,
+                    Arc::clone(&base) as Arc<dyn Fn(&I) + 'static>,
                 )],
             )
         } else {
@@ -591,11 +592,11 @@ where
             (
                 vec![plain_mut_body(
                     Arc::clone(&input),
-                    cand as Arc<dyn Fn(I) + 'static>,
+                    Arc::clone(&cand) as Arc<dyn Fn(I) + 'static>,
                 )],
                 vec![plain_mut_body(
                     Arc::clone(&input),
-                    base as Arc<dyn Fn(I) + 'static>,
+                    Arc::clone(&base) as Arc<dyn Fn(I) + 'static>,
                 )],
             )
         } else {
@@ -2214,7 +2215,7 @@ fn run_ab_pairs(
             meta,
             candidate,
             baseline,
-            start,
+            mut start,
             layout_copies,
             min_pairs,
             confirm_draws,
@@ -2249,15 +2250,24 @@ fn run_ab_pairs(
             .unwrap_or(cli::DEFAULT_LAYOUT_COPIES)
             .max(1);
         let explicit_copies = layout_copies.is_some() || cli.layout_copies.is_some();
-        let (mut cand_bodies, mut base_bodies) = start(request);
-        // Probe both arms once: the free cost estimate behind the
-        // classification, reused by the pair draw as its warm-up.
-        let cand_iters = engine::probe_arm(&mut *cand_bodies[0], &pair_cfg);
-        let base_iters = engine::probe_arm(&mut *base_bodies[0], &pair_cfg);
+        // Probe one body per arm before materializing the sweep: the
+        // classification runs on the probe results, so a pair that will
+        // run unduplicated builds one body per arm instead of a full
+        // sweep it immediately truncates. An unduplicated draw reuses
+        // the probed bodies and keeps their warm-up; a duplicated draw
+        // builds a fresh sweep whose every copy starts from the same
+        // unmeasured state, with the copy priming inside the pair loop
+        // settling steady state.
+        let (mut cand_probe, mut base_probe) = start(1);
+        let cand_iters = engine::probe_arm(&mut *cand_probe[0], &pair_cfg);
+        let base_iters = engine::probe_arm(&mut *base_probe[0], &pair_cfg);
         let micro = engine::pair_is_micro(cand_iters, base_iters);
         let copies = if micro && !explicit_copies { 1 } else { request };
-        cand_bodies.truncate(copies);
-        base_bodies.truncate(copies);
+        let (mut cand_bodies, mut base_bodies) = if copies == 1 {
+            (cand_probe, base_probe)
+        } else {
+            start(copies)
+        };
         let cand: Vec<BenchFn> = cand_bodies
             .iter_mut()
             .map(|body| &mut **body as BenchFn)
@@ -2900,7 +2910,7 @@ mod tests {
     fn ab_pair_builds_shared_input_once_and_borrows_per_call() {
         static SETUPS: AtomicUsize = AtomicUsize::new(0);
         static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = ab_pair(
+        let mut spec = ab_pair(
             "pair",
             || {
                 SETUPS.fetch_add(1, Ordering::Relaxed);
@@ -2946,7 +2956,7 @@ mod tests {
         static SETUPS: AtomicUsize = AtomicUsize::new(0);
         static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
         static BASE_CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = ab_pair_mut(
+        let mut spec = ab_pair_mut(
             "pair-mut",
             || {
                 SETUPS.fetch_add(1, Ordering::Relaxed);
@@ -3099,7 +3109,7 @@ mod tests {
         static SETUPS: AtomicUsize = AtomicUsize::new(0);
         static CAND_DRAWS: AtomicUsize = AtomicUsize::new(0);
         static CAND_CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = ab_pair_state(
+        let mut spec = ab_pair_state(
             "pair-state",
             || {
                 SETUPS.fetch_add(1, Ordering::Relaxed);
@@ -3153,7 +3163,7 @@ mod tests {
     fn ab_pair_state_pair_copies_call_the_factory_per_copy() {
         static DRAWS: AtomicUsize = AtomicUsize::new(0);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let spec = ab_pair_state(
+        let mut spec = ab_pair_state(
             "pair-state-copies",
             || 0u64,
             |_: Arc<u64>| {

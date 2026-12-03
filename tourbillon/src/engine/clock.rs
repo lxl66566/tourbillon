@@ -1,15 +1,15 @@
-//! Startup clock calibration (DESIGN section 4.1): measure the selected
-//! clock's real granularity once per run, then derive the timing floors
-//! that a fixed constant can only guess at. divan's `measure_precision`
-//! and nanobench's `calcClockResolution` are the models: spin pairs of
+//! Startup clock calibration: measure the selected clock's real
+//! granularity once per run, then derive the timing floors that a fixed
+//! constant can only guess at. divan's `measure_precision` and
+//! nanobench's `calcClockResolution` are the models: spin pairs of
 //! clock reads, keep the minimum positive delta.
 //!
-//! Two clocks serve the timing loop (DESIGN section 4.1): the monotonic
-//! wall clock (`Instant`), and on Unix the measuring thread's CPU time
-//! (`CLOCK_THREAD_CPUTIME_ID` via [`Timer::Cpu`]) for runs that want CPU
-//! work separated from wall waits. Calibration is clock-agnostic: the
-//! same minimum-positive-delta search runs over whichever clock the run
-//! reads.
+//! Two clocks serve the timing loop: the monotonic wall clock
+//! (`Instant`), and on Unix the measuring thread's CPU time
+//! (`CLOCK_THREAD_CPUTIME_ID` via [`Timer::Cpu`]) for runs that want
+//! CPU work separated from wall waits. Calibration is clock-agnostic:
+//! the same minimum-positive-delta search runs over whichever clock the
+//! run reads.
 
 use std::time::{Duration, Instant};
 
