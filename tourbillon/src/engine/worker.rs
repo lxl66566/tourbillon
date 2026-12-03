@@ -1098,6 +1098,8 @@ mod tests {
         // A `run` command under the CPU clock reports the thread's CPU
         // nanoseconds: a busy body accumulates a positive reading even
         // when the scheduler starves the process between samples.
+        // Non-Unix has no thread CPU clock: the stub reads zero and the
+        // run reports `too_fast` instead of inventing CPU numbers.
         let script = r#"{"type":"hello","version":3,"bench_id":"prog"}
 {"type":"run","iters":200000}
 {"type":"done"}
@@ -1105,7 +1107,10 @@ mod tests {
         let (replies, result) = serve_framed(script, "prog", Timer::Cpu, None, &mut body);
         result.expect("serve ended cleanly on done");
         let ns = replies[1]["ns"].as_u64().expect("sample ns");
+        #[cfg(unix)]
         assert!(ns > 0, "thread CPU clock must advance: {ns}");
+        #[cfg(not(unix))]
+        assert_eq!(ns, 0, "the non-Unix clock stub reports zero");
     }
 
     #[test]

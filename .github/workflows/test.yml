@@ -99,7 +99,9 @@ jobs:
           run_once() {
             local doc="$1"
             rm -rf target
-            cargo bench --bench example --release --locked -- \
+            # cargo bench builds the release profile by default; current
+            # cargo rejects `--release` on bench invocations.
+            cargo bench --locked --bench example -- \
               sum_u64s --json "$doc" --quiet --max-time 2s
             python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprint"])' "$doc"
           }

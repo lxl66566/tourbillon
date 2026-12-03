@@ -778,6 +778,9 @@ mod tests {
         let mut annotated = comparison(CompareMode::ReplayInterleave);
         annotated.baseline_note = Some(Note::Imprecise);
         annotated.baseline_config_hash = Some("0123abcd".to_owned());
+        // Bound before the array: rustc 1.88 (the MSRV) rejects a
+        // reference to this temporary inside the array literal.
+        let bare = comparison(CompareMode::ReplayInterleave);
         let entries = [
             ReportEntry {
                 tags: &[],
@@ -790,7 +793,7 @@ mod tests {
                 tags: &[],
                 id: "sort/plain",
                 outcome: &outcome(Note::None),
-                comparison: Some(&comparison(CompareMode::ReplayInterleave)),
+                comparison: Some(&bare),
                 throughput: None,
             },
         ];

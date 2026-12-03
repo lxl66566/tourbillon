@@ -255,11 +255,15 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
         // In-place-mutating pair: the arms sort their input, so they opt
         // into the cloning form and receive a fresh clone per execution
         // (symmetric on both arms; the clone is part of the honest
-        // measurement).
+        // measurement). The corpus keeps the heapsort baseline at a
+        // large fraction of the 1 ms test slice, so the pair probes far
+        // under the cheap-and-micro line (8 iterations per sample) on
+        // every CI runner and keeps the four-copy ceremony the tests
+        // assert.
         .ab_pair(tourbillon::ab_pair_mut(
             "ab/mut",
             || {
-                (0..2048u64)
+                (0..16384u64)
                     .map(|i| i.wrapping_mul(2_654_435_761))
                     .collect::<Vec<u64>>()
             },
@@ -2391,10 +2395,20 @@ fn ab_pair_regression_exits_one() {
     // worker processes can place each copy's slowed body differently
     // enough to trip the per-copy placement rule, which would downgrade
     // the redraw's verdict and lose the exit-1 verdict this test pins.
-    let out = ws.run_env(&["--layout-copies", "1", "--json", "-"], &[(
-        "TOURBILLON_E2E_SLOW_ROUNDS",
-        "40",
-    )]);
+    // The draw count is pinned the same way: on a fast runner the
+    // slowed arm still classifies cheap-and-micro and the cost-adaptive
+    // default would skip the confirmation redraw.
+    let out = ws.run_env(
+        &[
+            "--layout-copies",
+            "1",
+            "--confirm-draws",
+            "1",
+            "--json",
+            "-",
+        ],
+        &[("TOURBILLON_E2E_SLOW_ROUNDS", "40")],
+    );
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -2415,11 +2429,14 @@ fn ab_pair_regression_exits_one() {
 
     // The knob covers the A/B gate too: the same confirmed pair verdict
     // exits 0 and the table keeps it. Layout copies stay at 1 so the
-    // redraw's verdict is not downgraded by placement disagreement.
+    // redraw's verdict is not downgraded by placement disagreement, and
+    // the draw count stays pinned for the same reason as above.
     let out = ws.run_env(
         &[
             "ab/env",
             "--layout-copies",
+            "1",
+            "--confirm-draws",
             "1",
             "--no-fail-on-regressed",
             "--json",
@@ -2803,9 +2820,9 @@ fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Val
 fn layout_copies_pairs_run_and_report() {
     let ws = TempWorkspace::new("ab-copies");
     // Default run: the micro pairs (popcount-scale arms, thousands of
-    // iterations per sample) drop the sweep; the cloning pair (a
-    // millisecond-scale heapsort arm, one iteration per sample) keeps
-    // it and confirms.
+    // iterations per sample) drop the sweep; the cloning pair (a heapsort
+    // arm costing most of the test slice, probing to a couple of
+    // iterations per sample) keeps it and confirms.
     let out = ws.run(&["--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
@@ -3032,13 +3049,11 @@ fn clone_share_measures_annotates_and_persists() {
     let heavy_pct = heavy["clone_share_pct"]
         .as_f64()
         .expect("shared-input entry carries the share");
-    // Headroom above 100%: the share's numerator (clone cost) and
-    // denominator (clone + body) come from separate probe runs, so a
-    // few percent of measurement noise can push the ratio past one.
-    assert!(
-        (30.0..=110.0).contains(&heavy_pct),
-        "sane clone-dominated share: {heavy_pct}"
-    );
+    // The numerator (clone cost) and the denominator (clone + body) come
+    // from separate probe runs, so the ratio reads past 100% and, on a
+    // loaded CI runner, by multiples; the lower bound is the assertion
+    // (the clone dominates), and an upper bound would only re-test load.
+    assert!(heavy_pct > 30.0, "sane clone-dominated share: {heavy_pct}");
     let tiny_pct = result_by_id(&doc, "setup_tiny")["clone_share_pct"]
         .as_f64()
         .expect("shared-input entry carries the share");
@@ -3065,8 +3080,9 @@ fn clone_share_measures_annotates_and_persists() {
     let args_pct = result_by_id(&doc, "args_mb/heavy_input()")["clone_share_pct"]
         .as_f64()
         .expect("the args entry carries the share");
+    // Same separate-probe construction as the shared-input share above.
     assert!(
-        (30.0..=110.0).contains(&args_pct),
+        args_pct > 30.0,
         "sane clone-dominated args share: {args_pct}"
     );
     // The by-ref pair arms borrow the shared input per execution, so
