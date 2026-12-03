@@ -1349,16 +1349,15 @@ fn duplicate_id(benches: &[PlannedBench]) -> Option<&str> {
     None
 }
 
-/// Filter semantics (DESIGN section 9): substring match on the canonical
-/// id; `--skip` excludes, the positional filter includes.
+/// Filter semantics: `cli::pattern_matches` (substring with `^`/`$`
+/// anchors) on the canonical id; `--skip` excludes (any of them
+/// matches), the positional filter includes.
 fn selected_by(cli: &cli::Cli, id: &str) -> bool {
-    if let Some(skip) = &cli.skip
-        && id.contains(skip.as_str())
-    {
+    if cli.skip.iter().any(|skip| cli::pattern_matches(skip, id)) {
         return false;
     }
     if let Some(filter) = &cli.filter
-        && !id.contains(filter.as_str())
+        && !cli::pattern_matches(filter, id)
     {
         return false;
     }
@@ -1913,11 +1912,12 @@ fn report_rows(rows: &[BenchRow], removed: &[String]) -> Vec<report::CompareRow>
     rows
 }
 
-/// Whether `--rerun <substr>` selects `id` for re-measurement.
+/// Whether `--rerun <pattern>` selects `id` for re-measurement (same
+/// anchor semantics as the filter and `--skip`).
 fn rerun_matches(cli: &cli::Cli, id: &str) -> bool {
     cli.rerun
         .as_ref()
-        .is_some_and(|substr| id.contains(substr.as_str()))
+        .is_some_and(|pattern| cli::pattern_matches(pattern, id))
 }
 
 /// Run-start bookkeeping (DESIGN sections 6.3-6.5): the in-progress
@@ -2467,14 +2467,30 @@ mod tests {
     }
 
     #[test]
-    fn selection_is_substring_based() {
+    fn rerun_matches_patterns() {
+        let mut cli = cli::Cli::default();
+        assert!(!rerun_matches(&cli, "sort/quick"));
+        cli.rerun = Some("sort/quick/n=1000$".to_owned());
+        assert!(rerun_matches(&cli, "sort/quick/n=1000"));
+        assert!(!rerun_matches(&cli, "sort/quick/n=100000"));
+    }
+
+    #[test]
+    fn selection_matches_patterns_with_anchors() {
         let mut cli = cli::Cli::default();
         assert!(selected_by(&cli, "sort/quick/n=1000"));
         cli.filter = Some("quick".to_owned());
         assert!(selected_by(&cli, "sort/quick/n=1000"));
         assert!(!selected_by(&cli, "sort/insertion"));
-        cli.skip = Some("insertion".to_owned());
+        // An end anchor stops the substring over-match.
+        cli.filter = Some("sort/quick/n=1000$".to_owned());
+        assert!(selected_by(&cli, "sort/quick/n=1000"));
+        assert!(!selected_by(&cli, "sort/quick/n=100000"));
+        // `--skip` repeats, and any of them excludes.
+        cli.filter = None;
+        cli.skip = vec!["insertion".to_owned(), "^setup".to_owned()];
         assert!(!selected_by(&cli, "sort/insertion/n=10"));
+        assert!(!selected_by(&cli, "setup_bench"));
         assert!(selected_by(&cli, "sort/quick/n=1000"));
     }
 

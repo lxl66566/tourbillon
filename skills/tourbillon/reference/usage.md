@@ -30,13 +30,13 @@ The second form is what you need when registering benches programmatically (see 
 
 ```sh
 cargo bench                              # everything
-cargo bench -- sort                      # ids containing "sort"
-cargo bench -- --skip slow               # exclude matching ids
-cargo bench -- sort --skip insertion      # combine filter and skip
+cargo bench -- sort                      # ids matching "sort"
+cargo bench -- --skip slow               # exclude matching ids (repeatable)
+cargo bench -- sort --skip insertion     # combine filter and skip
 cargo bench -- --list                    # print ids, exit
 ```
 
-Filtering is a single substring match on the canonical id (no patterns, no multiple filters; a second positional argument is a usage error). `--skip` excludes by substring. `--list` prints the tree of registered ids without measuring; it cannot be combined with `--json` (a run document describes a measurement). A selection that matches nothing warns `nothing to measure` and rewrites no history. A positional filter never fabricates `removed` rows in compare mode: baseline-only benches are resolved against the full plan, not the filtered one.
+Selection is a pattern match on the canonical id: a plain substring by default, with `^` anchoring the pattern to the id's start and `$` to its end — `^sort` matches ids starting with `sort`, `sort$` ids ending in it, `^sort$` only the exact id, and `foo/10000$` stops before `foo/100000` (unanchored, it matches both). Anchors exist because ids concatenate `/`-delimited segments, so a substring can over-match a longer id; unanchored strings keep their historical substring meaning. A second positional argument is a usage error. `--skip` uses the same patterns and repeats — a bench matching any of them is excluded. `--list` prints the tree of registered ids without measuring; it cannot be combined with `--json` (a run document describes a measurement). A selection that matches nothing warns `nothing to measure` and rewrites no history. A positional filter never fabricates `removed` rows in compare mode: baseline-only benches are resolved against the full plan, not the filtered one.
 
 ## History: keys, resume, retention
 
@@ -96,8 +96,8 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 
 | Flag                            | Effect                                                            |
 | ------------------------------- | ---------------------------------------------------------------- |
-| `[filter]`                      | run only ids containing the substring (single)                   |
-| `--skip <substr>`               | exclude ids containing the substring                              |
+| `[filter]`                      | run only ids matching the pattern (substring; `^`/`$` anchor it) |
+| `--skip <pattern>`              | exclude ids matching the pattern (repeatable, any match excludes)  |
 | `--list`                        | print registered ids and exit                                    |
 | `--log`                         | print the recorded runs (fp, session end, benches, bin, argv) and exit |
 | `--progress`                    | one progress line per bench/pair on stderr                        |
@@ -108,7 +108,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--no-replay`                   | force the cross-session loaded comparison (no spawning the cached baseline) |
 | `--worker-env <KEY=VAL>`        | env override for the candidate worker (repeatable; `KEY=` clears) |
 | `--no-resume`                   | re-measure even when cached results match                        |
-| `--rerun <substr>`              | re-measure matching ids, resume the rest                          |
+| `--rerun <pattern>`             | re-measure matching ids, resume the rest                          |
 | `--gc <n>`                      | prune cached executables, keep newest n (default 8)              |
 | `--slice <dur>`                 | probe target per batch (default 5ms, min 100us)                  |
 | `--precision <pct>`             | target CI half-width (default 2%)                                 |

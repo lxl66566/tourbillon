@@ -689,6 +689,10 @@ fn run_tests() -> i32 {
         ),
         ("ab_pairs_list_and_filter", ab_pairs_list_and_filter),
         (
+            "repeatable_skip_and_anchored_patterns",
+            repeatable_skip_and_anchored_patterns,
+        ),
+        (
             "confirm_draws_knob_runs_and_lists_every_requested_draw",
             confirm_draws_knob_runs_and_lists_every_requested_draw,
         ),
@@ -1074,22 +1078,30 @@ fn loaded_comparison_when_baseline_bin_is_gone() {
     let ws = TempWorkspace::new("loaded");
     // Cross-session comparison does not cancel host drift; a 95% band
     // on both runs keeps the config_hash identical (so resume bypass is
-    // still exercised) while absorbing VM frequency swings.
-    assert_success(&ws.run(&["--noise-threshold", "95"]));
+    // still exercised) while absorbing VM frequency swings. Selection
+    // knobs never enter the config hash, so the two runs may skip
+    // different benches: repeatable --skip excludes both noise sources
+    // in one run here. `lazy_bench`'s per-iteration mean shifts with the
+    // probe's iteration choice (lazy init amortized over a varying
+    // iters count), and the `ab/layout` pair and its arms are
+    // byte-identical loops whose fresh draw can swing past 100% —
+    // beyond any `--noise-threshold`. None of them stores a baseline,
+    // so the compare run below renders them as added rows, which carry
+    // no verdict.
+    assert_success(&ws.run(&[
+        "--noise-threshold",
+        "95",
+        "--skip",
+        "lazy_bench",
+        "--skip",
+        "ab/layout",
+    ]));
     let bin = ws.run_dir().join("bin");
     assert!(bin.join("bench-exec").is_file(), "executable was cached");
     std::fs::remove_dir_all(&bin).expect("remove cached bin");
-    // JSON to a file so the table stays visible on stdout. lazy_bench
-    // stays skipped: its cross-session per-iteration mean shifts with
-    // the probe's iteration choice (lazy init amortized over a varying
-    // iters count), so a loaded verdict for it is session noise, and
-    // this test pins the loaded-comparison contract, which the rest of
-    // the suite covers.
     let out = ws.run(&[
         "--compare",
         "latest",
-        "--skip",
-        "lazy_bench",
         "--noise-threshold",
         "95",
         "--json",
@@ -1101,13 +1113,28 @@ fn loaded_comparison_when_baseline_bin_is_gone() {
     let bytes = std::fs::read(ws.0.join("run.json")).expect("json file written");
     let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("run document parses");
     for result in &results_of(&doc) {
+        assert_eq!(result["provenance"], "measured", "{result}");
         let comparison = &result["comparison"];
-        assert_eq!(comparison["mode"], "loaded_cross_session", "{result}");
-        assert_eq!(comparison["confidence"], "low", "{result}");
+        if comparison.is_null() {
+            // Only a bench without a stored baseline renders without a
+            // comparison: the added rows — `lazy_bench` plus the
+            // `ab/layout` arms, all skipped in the baseline run.
+            assert!(
+                result["id"].as_str().is_some_and(|id| {
+                    matches!(
+                        id,
+                        "lazy_bench" | "ab/layout/candidate" | "ab/layout/baseline"
+                    )
+                }),
+                "{result}"
+            );
+            continue;
+        }
         // A loaded comparison pairs this run's fresh samples with the
         // stored baseline; a resumed outcome would pair two stored
-        // records, so every bench re-measures.
-        assert_eq!(result["provenance"], "measured", "{result}");
+        // records, so every compared bench re-measures.
+        assert_eq!(comparison["mode"], "loaded_cross_session", "{result}");
+        assert_eq!(comparison["confidence"], "low", "{result}");
     }
 }
 
@@ -1661,6 +1688,52 @@ fn ab_layout_confirmation_downgrades_unreproduced_verdict() {
     assert!(
         text.contains("inconclusive (unconfirmed)"),
         "the downgrade must be distinguishable in the table:\n{text}"
+    );
+}
+
+/// Pattern selection end to end: `--skip` repeats (a bench matching
+/// any of them is excluded), and `$` keeps a pattern from
+/// over-matching ids that merely extend it — the pair id `ab/asym` is
+/// a substring of its arm ids, the anchored form is not.
+fn repeatable_skip_and_anchored_patterns() {
+    let ws = TempWorkspace::new("patterns");
+    // Repeatable skips in one run: both id groups disappear from the
+    // listing.
+    let out = ws.run(&["--skip", "takes_n", "--skip", "grp", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(!text.contains("takes_n"), "{text}");
+    assert!(!text.contains("inner"), "{text}");
+    assert!(text.contains("prog"), "{text}");
+    // Unanchored, `ab/asym` matches the pair id and both arm ids, so
+    // all three go; the other pairs keep one `candidate` arm each.
+    let candidate_rows = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("candidate"))
+            .count()
+    };
+    let out = ws.run(&["--skip", "ab/asym", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(!text.contains("ab/asym"), "{text}");
+    assert_eq!(
+        candidate_rows(&text),
+        3,
+        "asym's arms are gone too:\n{text}"
+    );
+    // The `$` anchor excludes only the pair: its arm benches stay,
+    // rendered under their `ab/asym` group header.
+    let out = ws.run(&["--skip", "ab/asym$", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("ab/asym"),
+        "the arms keep their header:\n{text}"
+    );
+    assert_eq!(
+        candidate_rows(&text),
+        4,
+        "the anchored skip keeps the arms:\n{text}"
     );
 }
 

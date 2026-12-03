@@ -1,4 +1,4 @@
-//! Command-line surface: lexopt-based parsing and filtering (DESIGN section 9).
+//! Command-line surface: lexopt-based parsing and id-pattern matching.
 
 use std::{ffi::OsString, time::Duration};
 
@@ -10,9 +10,20 @@ use crate::{error::Error, types::MeasureConfig};
 pub const HELP: &str = "\
 Usage: <bench binary> [filter] [OPTIONS]
 
+Id patterns are substrings with optional anchors: `^` ties the pattern to
+the id's start, `$` to its end, so `foo/10000$` stops before
+`foo/100000`. Unanchored patterns keep plain substring meaning.
+
+Anchors:
+  ^sort      ids starting with `sort`
+  sort$      ids ending with `sort`
+  ^sort$     only the exact id `sort`
+
 Benchmark harness options:
-  [filter]                  Run only benches whose id contains this substring
-  --skip <substr>           Exclude benches whose id contains this substring
+  [filter]                  Run only benches whose id matches this pattern
+  --skip <pattern>          Exclude benches whose id matches this pattern
+                            (repeatable; a bench matching any of them is
+                            excluded)
   --list                    Print the registered bench ids and exit
   --log                     Print the recorded runs of this workspace and exit
                             (fingerprint, session end, bench count, cached
@@ -33,7 +44,7 @@ Benchmark harness options:
                             comparison (repeatable; KEY= with an empty value
                             clears the variable; the baseline is unaffected)
   --no-resume               Re-measure even when cached results match
-  --rerun <substr>          Re-measure matching benches, resume the rest
+  --rerun <pattern>         Re-measure matching benches, resume the rest
   --gc <keep-n>             Prune cached baseline executables, keeping the
                             newest n fingerprints (result files are kept)
 
@@ -80,10 +91,11 @@ const MAX_CONFIRM_DRAWS: usize = 16;
 pub struct Cli {
     /// `--help` was passed; the caller prints `HELP` and exits 0.
     pub help: bool,
-    /// Positional substring filter for bench ids.
+    /// Positional id pattern for bench ids.
     pub filter: Option<String>,
-    /// `--skip <substr>`: exclude matching bench ids.
-    pub skip: Option<String>,
+    /// `--skip <pattern>`: exclude matching bench ids (repeatable;
+    /// a bench matching any of them is excluded).
+    pub skip: Vec<String>,
     /// `--list`: print bench ids and exit.
     pub list: bool,
     /// `--log`: print the recorded runs of this workspace and exit.
@@ -140,7 +152,7 @@ impl Default for Cli {
         Self {
             help: false,
             filter: None,
-            skip: None,
+            skip: Vec::new(),
             list: false,
             log: false,
             progress: false,
@@ -206,7 +218,7 @@ where
             Long("list") => cli.list = true,
             Long("log") => cli.log = true,
             Long("progress") => cli.progress = true,
-            Long("skip") => cli.skip = Some(value(&mut parser, "--skip")?),
+            Long("skip") => cli.skip.push(value(&mut parser, "--skip")?),
             Long("json") => cli.json = Some(value(&mut parser, "--json")?),
             Long("color") => {
                 let raw = value(&mut parser, "--color")?;
@@ -276,7 +288,7 @@ where
                 let raw = raw.to_string_lossy().into_owned();
                 if cli.filter.is_some() {
                     return Err(Error::Usage(format!(
-                        "only one filter substring is supported, got `{raw}`"
+                        "only one filter pattern is supported, got `{raw}`"
                     )));
                 }
                 cli.filter = Some(raw);
@@ -299,6 +311,30 @@ fn value(parser: &mut Parser, flag: &str) -> Result<String, Error> {
         .value()
         .map_err(|err| Error::Usage(format!("{flag}: {err}")))
         .map(|raw| raw.to_string_lossy().into_owned())
+}
+
+/// Pattern match for bench ids: a substring by default, with `^`
+/// anchoring the pattern to the id's start and `$` to its end.
+/// `^foo` matches ids starting with `foo`, `bar$` ids ending in `bar`,
+/// `^baz$` only the exact id; unanchored patterns keep their plain
+/// substring meaning, so existing filter strings select what they
+/// always selected.
+#[must_use]
+pub fn pattern_matches(pattern: &str, id: &str) -> bool {
+    let (start_anchored, body) = match pattern.strip_prefix('^') {
+        Some(rest) => (true, rest),
+        None => (false, pattern),
+    };
+    let (end_anchored, body) = match body.strip_suffix('$') {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    match (start_anchored, end_anchored) {
+        (true, true) => body.is_empty() || id == body,
+        (true, false) => id.starts_with(body),
+        (false, true) => id.ends_with(body),
+        (false, false) => id.contains(body),
+    }
 }
 
 fn usage(err: &lexopt::Error) -> Error {
@@ -452,7 +488,7 @@ mod tests {
         ])
         .expect("flags parse");
         assert_eq!(cli.filter.as_deref(), Some("sort"));
-        assert_eq!(cli.skip.as_deref(), Some("slow"));
+        assert_eq!(cli.skip, vec!["slow".to_owned()]);
         assert!(cli.quiet && cli.no_resume);
         assert_eq!(cli.json.as_deref(), Some("-"));
         assert_eq!(cli.color, ColorMode::Never);
@@ -540,7 +576,37 @@ mod tests {
     #[test]
     fn rejects_multiple_positional_filters() {
         let msg = usage_error(&["a", "b"]);
-        assert!(msg.contains("only one filter substring"), "{msg}");
+        assert!(msg.contains("only one filter pattern"), "{msg}");
+    }
+
+    #[test]
+    fn skip_accumulates_in_order() {
+        let cli = parse(&["--skip", "slow", "--skip", "tiny"]).expect("repeatable skip parses");
+        assert_eq!(cli.skip, vec!["slow".to_owned(), "tiny".to_owned()]);
+    }
+
+    #[test]
+    fn pattern_matching_honors_anchors() {
+        use crate::cli::pattern_matches as m;
+        // Unanchored: plain substring, so `foo/10000` matches `foo/100000`.
+        assert!(m("foo/10000", "foo/100000"));
+        assert!(m("foo/10000", "pre/foo/10000/post"));
+        // Anchors stop the over-match.
+        assert!(!m("foo/10000$", "foo/100000"));
+        assert!(m("foo/10000$", "pre/foo/10000"));
+        assert!(m("^foo", "foo/100000"));
+        assert!(!m("^foo", "pre/foo"));
+        assert!(m("^foo/10000$", "foo/10000"));
+        assert!(!m("^foo/10000$", "foo/100000"));
+        assert!(!m("^foo$", "foo/10000"));
+        // Anchor-only and empty patterns match every id.
+        assert!(m("", "foo/10000"));
+        assert!(m("^", "foo/10000"));
+        assert!(m("$", "foo/10000"));
+        assert!(m("^$", "foo/10000"));
+        // A bare `$` in the middle stays literal: substring semantics.
+        assert!(m("1000$0", "foo/1000$0"));
+        assert!(!m("1000$0", "foo/100000"));
     }
 
     #[test]
