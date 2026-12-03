@@ -73,3 +73,51 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo test
         run: cargo test --all-features --locked --release
+
+  macos-fingerprint:
+    # Mach-O fingerprint stability across clean rebuilds: the mask covers
+    # LC_UUID, but whether an ad-hoc arm64 signature (LC_CODE_SIGNATURE) or
+    # fat-binary layout perturbs the fingerprint beyond that mask can only
+    # be observed by building twice on a real macOS runner. The job builds
+    # the example bench from a clean target dir, runs it once, wipes the
+    # target dir, rebuilds, runs again, and compares the two stored
+    # fingerprints. A mismatch FAILS with a diagnostic naming the likely
+    # signing instability: the runner may legitimately re-sign differently
+    # per build, and that finding means the mask needs a new rule before the
+    # job can pass — never a silent pass.
+    name: Mach-O fingerprint stability (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: kunobi-ninja/kache-action@v1
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: two clean rebuilds must yield one fingerprint
+        run: |
+          set -euo pipefail
+
+          run_once() {
+            local doc="$1"
+            rm -rf target
+            cargo bench --bench example --release --locked -- \
+              sum_u64s --json "$doc" --quiet --max-time 2s
+            python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprint"])' "$doc"
+          }
+
+          fp1="$(run_once "$RUNNER_TEMP/fp1.json")"
+          echo "build 1 fingerprint: $fp1"
+          fp2="$(run_once "$RUNNER_TEMP/fp2.json")"
+          echo "build 2 fingerprint: $fp2"
+
+          if [ "$fp1" != "$fp2" ]; then
+            echo "::error::two clean rebuilds stored different fingerprints: $fp1 vs $fp2"
+            echo "The Mach-O mask covers LC_UUID only. macOS re-signs binaries"
+            echo "per link (ad-hoc arm64 LC_CODE_SIGNATURE) and CI runners may"
+            echo "legitimately sign differently between builds; if the embedded"
+            echo "signature or code directory hash is the differing bytes, the"
+            echo "mask needs a new rule covering them before this job can pass."
+            echo "Compare the two binaries field by field (otool -lV, codesign -dvv)"
+            echo "before treating this as a harness bug."
+            exit 1
+          fi
+          echo "both clean rebuilds stored one fingerprint: $fp1"

@@ -274,7 +274,7 @@ Shape rationale: pairing two already-registered bench ids — a CLI `--ab` mode 
 
 - PE: zero COFF `TimeDateStamp`, every debug-directory entry `TimeDateStamp`, the CodeView `RSDS` GUID.
 - ELF: no expected volatile fields (`.note.gnu.build-id` is content-derived); mask nothing, verify at bring-up.
-- Mach-O: the 16-byte `LC_UUID` payload, in every architecture slice of a fat/universal image (thin-verified on real slices, fat traversal fixture-tested; relink-stability bring-up on macOS hardware is tracked in review triage).
+- Mach-O: the 16-byte `LC_UUID` payload, in every architecture slice of a fat/universal image (thin-verified on real slices, fat traversal fixture-tested; relink stability is asserted by the macOS CI job, which builds the example bench twice from clean target dirs, runs each build once, and fails with a diagnostic on differing stored fingerprints — a mismatch there names the ad-hoc arm64 signing (`LC_CODE_SIGNATURE`) as the first suspect, since the runner re-signs per link and the mask covers `LC_UUID` only).
 
 The masked fields are outside executed code, so masking can only produce false misses (re-measure), never false hits. Unknown object formats → fingerprint over the raw file bytes (conservative). Parse failures of known formats → fall back to raw hash and warn.
 
