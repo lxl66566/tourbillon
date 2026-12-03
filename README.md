@@ -229,6 +229,7 @@ cargo bench -- --no-resume
 cargo bench -- --rerun sort
 
 # CI gate: write JSON, suppress table, exit 1 if any benchmark regressed
+# (--no-fail-on-regressed keeps the verdicts but exits 0)
 cargo bench -- --compare latest --json report.json --quiet
 ```
 

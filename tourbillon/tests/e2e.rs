@@ -1388,6 +1388,41 @@ fn regressed_verdict_exits_one() {
         "unchanged",
         "pairs run in the parent process"
     );
+
+    // The knob: the same regressed verdict exits 0 while the table and
+    // JSON keep it. The filter narrows the run to the regressing bench;
+    // selection knobs never enter the config hash, so the compare still
+    // resolves the same baseline and the env knob still diverges the
+    // candidate worker.
+    let out = ws.run(&[
+        "env_bench",
+        "--compare",
+        "latest",
+        "--worker-env",
+        "TOURBILLON_E2E_SLOW_ROUNDS=40",
+        "--no-fail-on-regressed",
+        "--json",
+        "run.json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--no-fail-on-regressed must not fail the run\n--stdout--\n{}\n--stderr--\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("regressed"),
+        "the table keeps the verdict:\n{text}"
+    );
+    let bytes = std::fs::read(ws.0.join("run.json")).expect("json file written");
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("run document parses");
+    assert_eq!(
+        result_by_id(&doc, "env_bench")["comparison"]["verdict"],
+        "regressed",
+        "the verdict is unchanged by the knob: {doc}"
+    );
 }
 
 fn noisy_body_output_stays_off_the_report_channels() {
@@ -1651,6 +1686,38 @@ fn ab_pair_regression_exits_one() {
     );
     // Both signs coexist in one run; the exit code is the union.
     assert_eq!(ab_record(&doc, "ab/asym")["verdict"], "improved");
+
+    // The knob covers the A/B gate too: the same confirmed pair verdict
+    // exits 0 and the table keeps it. Layout copies stay at 1 so the
+    // redraw's verdict is not downgraded by placement disagreement.
+    let out = ws.run_env(
+        &[
+            "ab/env",
+            "--layout-copies",
+            "1",
+            "--no-fail-on-regressed",
+            "--json",
+            "run.json",
+        ],
+        &[("TOURBILLON_E2E_SLOW_ROUNDS", "40")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--no-fail-on-regressed must not fail the A/B run\n--stdout--\n{}\n--stderr--\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("regressed"),
+        "the table keeps the verdict:\n{text}"
+    );
+    let bytes = std::fs::read(ws.0.join("run.json")).expect("json file written");
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("run document parses");
+    let record = ab_record(&doc, "ab/env");
+    assert_eq!(record["verdict"], "regressed", "{record}");
+    assert_eq!(record["confirmation"]["status"], "confirmed", "{record}");
 }
 
 /// Layout-confirmation downgrade path: the `ab/layout` pair regresses

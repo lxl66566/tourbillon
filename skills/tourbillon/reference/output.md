@@ -87,5 +87,5 @@ Field names are stable per schema version, so scripts can key on them.
 ## Exit codes
 
 - 0: normal run (unchanged verdicts included).
-- 1: any `regressed` verdict — union of `--compare` verdicts and A/B pair regressions — so both flows work as CI gates.
+- 1: any `regressed` verdict — union of `--compare` verdicts and A/B pair regressions, both comparison modes included — so both flows work as CI gates. `--no-fail-on-regressed` keeps the verdicts in the table and JSON but exits 0; the loaded cross-session low-confidence caveat stays on the report surface either way.
 - 2: usage or IO error.

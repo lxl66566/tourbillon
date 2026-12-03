@@ -225,6 +225,7 @@ cargo bench -- --no-resume
 cargo bench -- --rerun sort
 
 # 用于 CI 卡点：写入 JSON、关闭表格，任一测试退化则退出码为 1
+# （--no-fail-on-regressed 保留退化结论但退出码为 0）
 cargo bench -- --compare latest --json report.json --quiet
 ```
 

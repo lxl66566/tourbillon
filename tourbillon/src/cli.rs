@@ -40,6 +40,8 @@ Benchmark harness options:
   --no-replay               Force the cross-session loaded comparison even
                             when the baseline executable is cached
                             (restricted CI: no spawning cached binaries)
+  --no-fail-on-regressed    Exit 0 even when a verdict regresses; the
+                            table and JSON verdicts stay unchanged
   --worker-env <KEY=VALUE>  Set KEY in the candidate worker of a replay
                             comparison (repeatable; KEY= with an empty value
                             clears the variable; the baseline is unaffected)
@@ -113,6 +115,9 @@ pub struct Cli {
     /// `--no-replay`: force the loaded cross-session comparison even when
     /// the baseline executable is cached.
     pub no_replay: bool,
+    /// `--no-fail-on-regressed`: exit 0 even when a verdict regresses;
+    /// the verdicts in the table and JSON stay unchanged.
+    pub no_fail_on_regressed: bool,
     /// `--worker-env <KEY=VALUE>` overrides for the candidate worker of
     /// a replay-interleave comparison (repeatable; `KEY=` clears).
     pub worker_env: Vec<crate::engine::WorkerEnv>,
@@ -161,6 +166,7 @@ impl Default for Cli {
             quiet: false,
             compare: None,
             no_replay: false,
+            no_fail_on_regressed: false,
             worker_env: Vec::new(),
             no_resume: false,
             rerun: None,
@@ -227,6 +233,7 @@ where
             Long("quiet") => cli.quiet = true,
             Long("compare") => cli.compare = Some(value(&mut parser, "--compare")?),
             Long("no-replay") => cli.no_replay = true,
+            Long("no-fail-on-regressed") => cli.no_fail_on_regressed = true,
             Long("worker-env") => {
                 let raw = value(&mut parser, "--worker-env")?;
                 cli.worker_env.push(parse_worker_env(&raw)?);
@@ -583,6 +590,13 @@ mod tests {
     fn skip_accumulates_in_order() {
         let cli = parse(&["--skip", "slow", "--skip", "tiny"]).expect("repeatable skip parses");
         assert_eq!(cli.skip, vec!["slow".to_owned(), "tiny".to_owned()]);
+    }
+
+    #[test]
+    fn no_fail_on_regressed_flag() {
+        assert!(!Cli::default().no_fail_on_regressed);
+        let cli = parse(&["--no-fail-on-regressed"]).expect("flag parses");
+        assert!(cli.no_fail_on_regressed);
     }
 
     #[test]

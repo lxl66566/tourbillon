@@ -57,7 +57,7 @@ Results live in a machine-local cache, never in `target/` or the repo:
 - `meta.json` describes the run's binary, not the last invocation: `bench_ids` is the full plan, and a filtered run never rewrites it down to the selection (the selection stays recoverable from `argv`).
 - `ws-key` derives from the workspace root's absolute path; linked git worktrees share the main repo's history. Moving the workspace orphans the history.
 - `fingerprint` is a normalized self-hash of the bench binary (volatile PE/ELF/Mach-O fields masked so rebuilds hash identically when code is identical).
-- `config_hash` covers the measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`). Changing any of them re-measures; changing analysis-only options (color, JSON path, filters, `--layout-copies`, `--confirm-draws`) never does.
+- `config_hash` covers the measurement knobs (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`). Changing any of them re-measures; changing analysis-only options (color, JSON path, filters, `--layout-copies`, `--confirm-draws`, `--no-fail-on-regressed`) never does.
 - `bench_key` hashes the canonical id for the filename, so user strings never touch the filesystem.
 
 Resume behavior: each bench is persisted the moment it completes. On startup, a bench whose stored file exists under the same fingerprint and config hash loads and renders as `cached` (the stored quality note survives: `cached, imprecise`). Interrupted runs therefore pick up where they stopped. Force re-measurement with:
@@ -88,7 +88,7 @@ What happens per bench:
 2. If the baseline's executable copy still exists in the cache, comparison runs as **replay interleave**: the current binary spawns two worker children over stdio pipes — a copy of itself and the cached baseline executable — and samples them in lock-step, alternating which side goes first per pair. Each side probes its own binary and both use the smaller iteration count. Per-pair differences feed a t-interval.
 3. Otherwise comparison falls back to **loaded mode**: stored raw samples vs a fresh run, Welch t-interval, labeled `cross-session, low-confidence` in the table and JSON. Loaded benches re-measure instead of resuming, so the candidate side is always fresh; a `too_fast` baseline row is skipped (its zero mean cannot be compared); a worker that fails to spawn or handshake downgrades to this mode with a warning, and a worker failure during sampling costs only that row's comparison. Cross-machine or cross-workspace fingerprints are listed, never compared.
 
-Comparisons stop early when the CI is precise or clearly outside the ±noise band, so a 30% regression shows a verdict after a handful of pairs. Verdict semantics and the settling of a change verdict by confirmation draws (the machinery behind `--layout-copies` and `--confirm-draws`) are covered in [fine-control.md](fine-control.md); how verdicts render in table and JSON is covered in [output.md](output.md). The exit code (1 on any `regressed` verdict) makes `--compare` a drop-in CI gate.
+Comparisons stop early when the CI is precise or clearly outside the ±noise band, so a 30% regression shows a verdict after a handful of pairs. Verdict semantics and the settling of a change verdict by confirmation draws (the machinery behind `--layout-copies` and `--confirm-draws`) are covered in [fine-control.md](fine-control.md); how verdicts render in table and JSON is covered in [output.md](output.md). The exit code (1 on any `regressed` verdict) makes `--compare` a drop-in CI gate; `--no-fail-on-regressed` keeps the verdicts in the table and JSON but exits 0.
 
 `--worker-env KEY=VAL` (repeatable) sets environment variables in the candidate worker only, e.g. A/B a runtime config flag against the cached baseline that keeps the parent's environment: `--worker-env RAYON_NUM_THREADS=1`. `KEY=` with an empty value clears the variable. Keys under the reserved `__TOURBILLON_` prefix are rejected — they steer the harness (layout copy selection, the layout pad, the RPC token), not the bench. It has no effect in the loaded fallback, where the candidate side is the parent's own run.
 
@@ -106,6 +106,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--quiet`                       | suppress the table (JSON unaffected)                             |
 | `--compare <fp-prefix\|latest>` | pair against a stored run                                        |
 | `--no-replay`                   | force the cross-session loaded comparison (no spawning the cached baseline) |
+| `--no-fail-on-regressed`        | exit 0 even on a regressed verdict (verdicts unchanged)           |
 | `--worker-env <KEY=VAL>`        | env override for the candidate worker (repeatable; `KEY=` clears) |
 | `--no-resume`                   | re-measure even when cached results match                        |
 | `--rerun <pattern>`             | re-measure matching ids, resume the rest                          |

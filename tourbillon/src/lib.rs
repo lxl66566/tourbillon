@@ -1192,15 +1192,18 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // measurement lock before the reports.
     drop(measure_lock);
 
-    // Any regressed verdict exits 1 (DESIGN section 9).
+    // A regressed verdict — compare rows and A/B pairs alike — exits 1
+    // so `--compare` works as a CI gate; `--no-fail-on-regressed`
+    // keeps the verdicts in the table and JSON but exits 0.
     let exit = i32::from(
-        rows.iter().any(|row| {
-            row.comparison
-                .as_ref()
-                .is_some_and(|comparison| comparison.verdict == Verdict::Regressed)
-        }) || ab_rows
-            .iter()
-            .any(|(_, outcome)| outcome.verdict == Verdict::Regressed),
+        !cli.no_fail_on_regressed
+            && (rows.iter().any(|row| {
+                row.comparison
+                    .as_ref()
+                    .is_some_and(|comparison| comparison.verdict == Verdict::Regressed)
+            }) || ab_rows
+                .iter()
+                .any(|(_, outcome)| outcome.verdict == Verdict::Regressed)),
     );
     // Measurement is over: stdout carries the reports again.
     drop(stdout_guard);
