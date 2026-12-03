@@ -307,7 +307,7 @@ Write discipline: temp file + rename (remove-then-rename on Windows). A corrupt 
 
 ### 6.4 Resume and skipping
 
-Every measured benchmark is persisted immediately. At startup, for each planned benchmark: if `runs/<fingerprint>/results/<bench-key>.json` exists, parses, and its `config_hash` matches, load it, render as `cached` in the table, and skip measurement. The stored note keeps the original measurement quality (`imprecise`, `too fast`): `cached` is a separate provenance flag on the outcome that composes with the note (`cached, imprecise`) instead of masking it. `--no-resume` forces full re-measurement; `--rerun <substr>` re-measures a subset. Interrupted runs therefore resume for free, and re-running a branch whose code was already measured loads instead of measuring.
+Every measured benchmark is persisted immediately. At startup, for each planned benchmark: if `runs/<fingerprint>/results/<bench-key>.json` exists, parses, and its `config_hash` matches, load it, render as `cached` in the table, and skip measurement. The stored note keeps the original measurement quality (`imprecise`, `too fast`): `cached` is a separate provenance flag on the outcome that composes with the note (`cached, imprecise`) instead of masking it. `--no-resume` forces full re-measurement; `--rerun <pattern>` re-measures the matching subset (id or `tag:` patterns, section 9). Interrupted runs therefore resume for free, and re-running a branch whose code was already measured loads instead of measuring.
 
 ### 6.5 Retention
 
@@ -369,7 +369,7 @@ pub struct AbOutcome { pub id: String, pub candidate: String, pub baseline: Stri
 pub struct MeasureConfig { pub slice_ns: u64, pub precision: f64, pub confidence: f64, pub max_time_ns: u64, pub noise_threshold: f64, pub timer: Timer, pub timer_resolution_ns: u64 }   // knobs hashed into config_hash (6.2), `timer` included — the wall-vs-CPU choice changes what the numbers mean; timer_resolution_ns is measured machine state (4.1), excluded from the hash like every host fact
 pub enum Timer { Wall, Cpu }   // the clock the timing loop reads (4.1): the monotonic wall clock by default, the measuring thread's CPU time (CLOCK_THREAD_CPUTIME_ID) under `--timer cpu`, Unix-only
 pub enum Throughput { Bytes(u64), BytesDecimal(u64), Bits(u64), Elements(u64) }   // per-iteration work volume for throughput reporting (section 4.6): IEC bytes, SI bytes, SI bits, SI elements
-pub struct BenchMeta { pub id: String, pub group: Vec<String>, pub tags: Vec<String>, pub index: usize, pub throughput: Option<Throughput> }   // tags: declared on the bench and its enclosing groups; listed by `--list`, carried in the JSON run document, reserved for filtering
+pub struct BenchMeta { pub id: String, pub group: Vec<String>, pub tags: Vec<String>, pub index: usize, pub throughput: Option<Throughput> }   // tags: declared on the bench and its enclosing groups; listed by `--list`, carried in the JSON run document, matched by `tag:` patterns (filter, `--skip`, `--rerun`)
 ```
 
 Engine API (impl-core provides):
@@ -398,9 +398,9 @@ impl StoredResult { pub fn into_outcome(self) -> BenchOutcome /* keeps the note,
 
 lexopt, flat flags, `--help` hand-written. Surface (v1):
 
-- positional: substring filter (multiple = OR of ANDs? v1: single substring, matching cargo's filter semantics; `--skip <substr>` to exclude)
+- positional: selection-pattern filter (substring by default; `^`/`$` anchor the pattern to the id's start/end; a `tag:` prefix switches the match target to the bench's tags, anchors applying per tag, a bench matching when any of its tags matches, untagged benches never matching; v1: single pattern, matching cargo's filter semantics; `--skip <pattern>` to exclude, repeatable, same pattern forms)
 - `--list` (tree listing with ids and declared tags), `--json <path|->`, `--color auto|always|never`, `--width <cols>` (rendered table width, overriding the terminal probe), `--wide` (min/median/trimmed% table columns), `--quiet`
-- `--compare <fp-prefix|latest>`, `--no-resume`, `--rerun <substr>`, `--gc <keep-n>`
+- `--compare <fp-prefix|latest>`, `--no-resume`, `--rerun <pattern>`, `--gc <keep-n>`
 - `--slice <dur>`, `--precision <pct>`, `--confidence <pct>`, `--noise-threshold <pct>`, `--timer <wall|cpu>` (Unix only for `cpu`; measurement-affecting: hashed into `config_hash`), `--layout-copies <n>` (analysis-only: 0 or the pair spec override disables), `--confirm-draws <n>` (analysis-only: 0 disables), `--max-time <dur>`, `--worker-env <KEY=VALUE>` (repeatable; `KEY=` clears; candidate worker only)
 
 Invalid values (NaN, inf, non-positive) produce a friendly error — `Duration::from_secs_f64` panics are forbidden (criterion M1). Exit codes: 0 normal (including `unchanged` verdicts), 1 on any `regressed` verdict (CI-friendly, like tango), 2 usage/IO errors.

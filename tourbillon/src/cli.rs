@@ -1,4 +1,5 @@
-//! Command-line surface: lexopt-based parsing and id-pattern matching.
+//! Command-line surface: lexopt-based parsing and selection-pattern
+//! matching.
 
 use std::{ffi::OsString, time::Duration};
 
@@ -19,11 +20,17 @@ Anchors:
   sort$      ids ending with `sort`
   ^sort$     only the exact id `sort`
 
+A `tag:` prefix switches the match target from the id to the bench's tags:
+anchors apply within each tag, a bench matches when any of its tags
+matches, and benches without tags never match. The positional filter,
+`--skip`, and `--rerun` all take both pattern forms.
+
 Benchmark harness options:
-  [filter]                  Run only benches whose id matches this pattern
-  --skip <pattern>          Exclude benches whose id matches this pattern
-                            (repeatable; a bench matching any of them is
-                            excluded)
+  [filter]                  Run only benches whose id or tags match this
+                            pattern
+  --skip <pattern>          Exclude benches whose id or tags match this
+                            pattern (repeatable; a bench matching any of
+                            them is excluded)
   --list                    Print the registered bench ids and exit
   --log                     Print the recorded runs of this workspace and exit
                             (fingerprint, session end, bench count, cached
@@ -62,7 +69,8 @@ Benchmark harness options:
                             (repeatable; warns when a baseline's values
                             differ; never sets KEY anywhere)
   --no-resume               Re-measure even when cached results match
-  --rerun <pattern>         Re-measure matching benches, resume the rest
+  --rerun <pattern>         Re-measure matching benches (id or tag
+                            pattern), resume the rest
   --gc <keep-n>             Prune cached baseline executables, keeping the
                             newest n fingerprints (result files are kept)
 
@@ -150,10 +158,11 @@ pub struct Cli {
     /// `--version` was passed; the caller prints the harness version and
     /// exits 0.
     pub version: bool,
-    /// Positional id pattern for bench ids.
+    /// Positional selection pattern: an id pattern, or a `tag:`
+    /// pattern matching the bench's tags.
     pub filter: Option<String>,
-    /// `--skip <pattern>`: exclude matching bench ids (repeatable;
-    /// a bench matching any of them is excluded).
+    /// `--skip <pattern>`: exclude matching benches by id or tag
+    /// pattern (repeatable; a bench matching any of them is excluded).
     pub skip: Vec<String>,
     /// `--list`: print bench ids and exit.
     pub list: bool,
@@ -199,7 +208,8 @@ pub struct Cli {
     pub track_env: Vec<String>,
     /// `--no-resume`: re-measure even when cached results match.
     pub no_resume: bool,
-    /// `--rerun <pattern>`: re-measure matching benches, resume the rest.
+    /// `--rerun <pattern>`: re-measure matching benches (id or tag
+    /// pattern), resume the rest.
     pub rerun: Option<String>,
     /// `--gc <keep-n>`: prune cached baseline executables, keep the
     /// newest n fingerprints. Result files are never deleted.
@@ -489,14 +499,14 @@ fn value(parser: &mut Parser, flag: &str) -> Result<String, Error> {
         .map(|raw| raw.to_string_lossy().into_owned())
 }
 
-/// Pattern match for bench ids: a substring by default, with `^`
-/// anchoring the pattern to the id's start and `$` to its end.
-/// `^foo` matches ids starting with `foo`, `bar$` ids ending in `bar`,
-/// `^baz$` only the exact id; unanchored patterns keep their plain
-/// substring meaning, so existing filter strings select what they
-/// always selected.
+/// Pattern match on one string: a substring by default, with `^`
+/// anchoring the pattern to the string's start and `$` to its end.
+/// `^foo` matches strings starting with `foo`, `bar$` strings ending
+/// in `bar`, `^baz$` only the exact string; unanchored patterns keep
+/// their plain substring meaning, so existing filter strings select
+/// what they always selected.
 #[must_use]
-pub fn pattern_matches(pattern: &str, id: &str) -> bool {
+pub fn pattern_matches(pattern: &str, target: &str) -> bool {
     let (start_anchored, body) = match pattern.strip_prefix('^') {
         Some(rest) => (true, rest),
         None => (false, pattern),
@@ -506,10 +516,27 @@ pub fn pattern_matches(pattern: &str, id: &str) -> bool {
         None => (false, body),
     };
     match (start_anchored, end_anchored) {
-        (true, true) => body.is_empty() || id == body,
-        (true, false) => id.starts_with(body),
-        (false, true) => id.ends_with(body),
-        (false, false) => id.contains(body),
+        (true, true) => body.is_empty() || target == body,
+        (true, false) => target.starts_with(body),
+        (false, true) => target.ends_with(body),
+        (false, false) => target.contains(body),
+    }
+}
+
+/// Prefix switching a pattern's match target from the bench id to the
+/// bench's tags.
+const TAG_PREFIX: &str = "tag:";
+
+/// One selection pattern's decision: without the prefix the pattern
+/// matches the entry's id ([`pattern_matches`]); a `tag:` prefix
+/// switches the match target to the entry's tags — the anchors apply
+/// within each tag, the entry matches when any of its tags matches,
+/// and an entry with no tags never matches.
+#[must_use]
+pub fn pattern_selects(pattern: &str, id: &str, tags: &[String]) -> bool {
+    match pattern.strip_prefix(TAG_PREFIX) {
+        Some(tag_pattern) => tags.iter().any(|tag| pattern_matches(tag_pattern, tag)),
+        None => pattern_matches(pattern, id),
     }
 }
 
@@ -876,6 +903,17 @@ mod tests {
     }
 
     #[test]
+    fn tag_pattern_forms_parse_into_their_flags() {
+        let cli = parse(&["tag:smoke", "--list"]).expect("positional tag pattern parses");
+        assert_eq!(cli.filter.as_deref(), Some("tag:smoke"));
+        assert!(cli.list);
+        let cli = parse(&["--skip", "tag:slow", "--rerun", "tag:nightly"])
+            .expect("skip and rerun tag patterns parse");
+        assert_eq!(cli.skip, vec!["tag:slow".to_owned()]);
+        assert_eq!(cli.rerun.as_deref(), Some("tag:nightly"));
+    }
+
+    #[test]
     fn no_fail_on_regressed_flag() {
         assert!(!Cli::default().no_fail_on_regressed);
         let cli = parse(&["--no-fail-on-regressed"]).expect("flag parses");
@@ -925,6 +963,30 @@ mod tests {
         // A bare `$` in the middle stays literal: substring semantics.
         assert!(m("1000$0", "foo/1000$0"));
         assert!(!m("1000$0", "foo/100000"));
+    }
+
+    #[test]
+    fn tag_patterns_switch_the_match_target() {
+        use crate::cli::pattern_selects as s;
+        let tags =
+            |tags: &[&str]| -> Vec<String> { tags.iter().map(|&tag| tag.to_owned()).collect() };
+        // A tag pattern matches any of the entry's tags, never its id.
+        assert!(s("tag:slow", "sort/quick", &tags(&["slow"])));
+        assert!(s("tag:slow", "sort/quick", &tags(&["fast", "slow"])));
+        assert!(!s("tag:slow", "sort/quick", &tags(&["fast"])));
+        assert!(!s("tag:slow", "tag:slow", &[]));
+        // Anchors apply within each tag.
+        assert!(s("tag:^sl", "sort/quick", &tags(&["slow"])));
+        assert!(s("tag:ow$", "sort/quick", &tags(&["slow"])));
+        assert!(!s("tag:^sl$", "sort/quick", &tags(&["slow"])));
+        assert!(s("tag:^slow$", "sort/quick", &tags(&["slow"])));
+        // Untagged entries never match a tag pattern, the empty one
+        // included; a tagged entry matches the empty tag pattern.
+        assert!(!s("tag:", "sort/quick", &[]));
+        assert!(s("tag:", "sort/quick", &tags(&["slow"])));
+        // Without the prefix the pattern matches the id as before.
+        assert!(s("quick", "sort/quick", &[]));
+        assert!(!s("quick", "sort/insertion", &tags(&["quick"])));
     }
 
     #[test]

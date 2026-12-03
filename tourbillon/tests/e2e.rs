@@ -29,7 +29,7 @@ use std::{
 // against inter-process jitter (per-iteration nanosecond bodies leave
 // the relative noise band below the jitter floor).
 
-#[tourbillon::bench(args = [4096])]
+#[tourbillon::bench(args = [4096], tags = ["smoke"])]
 fn takes_n(n: u64) {
     let mut acc = 0u64;
     for i in 0..n {
@@ -186,17 +186,20 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                 black_box(data.len());
             },
         ))
-        .bench(tourbillon::bench_with_setup_mut(
-            "setup_tiny",
-            || 0xfeed_u64,
-            |n: u64| {
-                let mut acc = 0u64;
-                for i in 0..4096u64 {
-                    acc = acc.wrapping_mul(31).wrapping_add(n + i);
-                }
-                black_box(acc);
-            },
-        ))
+        .bench(
+            tourbillon::bench_with_setup_mut(
+                "setup_tiny",
+                || 0xfeed_u64,
+                |n: u64| {
+                    let mut acc = 0u64;
+                    for i in 0..4096u64 {
+                        acc = acc.wrapping_mul(31).wrapping_add(n + i);
+                    }
+                    black_box(acc);
+                },
+            )
+            .tags(["tiny"]),
+        )
         .bench(tourbillon::bench_fn("noisy_bench", || {
             // Body I/O contract: the body prints to stdout and, in worker
             // mode, reads stdin — before stdio isolation either broke the
@@ -396,7 +399,8 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                     black_box(data.iter().map(|x| x.count_ones()).sum::<u32>());
                 },
             )
-            .with_arm_names("zstdx", "libzstd"),
+            .with_arm_names("zstdx", "libzstd")
+            .tags(["codec"]),
         )
 }
 
@@ -835,6 +839,8 @@ fn run_tests() -> i32 {
             "repeatable_skip_and_anchored_patterns",
             repeatable_skip_and_anchored_patterns,
         ),
+        ("tag_patterns_filter_and_skip", tag_patterns_filter_and_skip),
+        ("tag_patterns_drive_rerun", tag_patterns_drive_rerun),
         (
             "state_arms_pair_runs_copies_and_replays_through_workers",
             state_arms_pair_runs_copies_and_replays_through_workers,
@@ -2522,6 +2528,105 @@ fn repeatable_skip_and_anchored_patterns() {
         candidate_rows(&text),
         5,
         "the anchored skip keeps the arms:\n{text}"
+    );
+}
+
+/// Tag-pattern selection end to end: `tag:` switches a pattern's match
+/// target from the id to the entry's tags (attribute benches,
+/// programmatic specs, and pair arms inheriting the pair's tags), a
+/// bench matches when any of its tags matches, and untagged benches
+/// never match a tag pattern.
+fn tag_patterns_filter_and_skip() {
+    let ws = TempWorkspace::new("tag-patterns");
+    // The positional filter keeps only the tagged benches: the
+    // attribute-tagged `takes_n` stays, untagged benches and other
+    // tags' benches never match.
+    let out = ws.run(&["tag:smoke", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("takes_n/4096"),
+        "the tagged bench lists:\\n{text}"
+    );
+    assert!(
+        !text.contains("prog"),
+        "untagged benches never match:\\n{text}"
+    );
+    assert!(
+        !text.contains("setup_tiny"),
+        "other tags never match:\\n{text}"
+    );
+    // A programmatic spec's tag selects it; anchors apply within the
+    // tag, so the anchored form keeps out a tag that merely extends
+    // it.
+    let out = ws.run(&["tag:^tiny", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("setup_tiny"),
+        "the programmatic tag selects:\\n{text}"
+    );
+    let out = ws.run(&["tag:^tiny2$", "--list"]);
+    assert_success(&out);
+    assert!(!stdout(&out).contains("setup_tiny"));
+    // A pair's tags reach its arms, so one tag pattern selects the
+    // pair and both arm benches.
+    let out = ws.run(&["tag:codec", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    for id in ["ab/names", "ab/names/zstdx", "ab/names/libzstd"] {
+        assert!(
+            text.contains(id),
+            "`{id}` must inherit the pair tag:\\n{text}"
+        );
+    }
+    assert!(
+        !text.contains("ab/asym"),
+        "untagged pairs never match:\\n{text}"
+    );
+    // `--skip tag:` hides the tagged benches and leaves the untagged
+    // ones visible.
+    let out = ws.run(&["--skip", "tag:smoke", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        !text.contains("takes_n"),
+        "the tagged bench is hidden:\\n{text}"
+    );
+    assert!(
+        text.contains("prog"),
+        "the untagged bench stays visible:\\n{text}"
+    );
+    assert!(
+        text.contains("inner [unit]"),
+        "other tags' benches stay visible:\\n{text}"
+    );
+    let out = ws.run(&["--skip", "tag:codec", "--list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        !text.contains("ab/names"),
+        "the pair and its arms are hidden:\\n{text}"
+    );
+    assert!(
+        text.contains("ab/asym"),
+        "untagged pairs stay visible:\\n{text}"
+    );
+}
+
+/// `--rerun tag:` re-measures the tagged benches and resumes the rest.
+fn tag_patterns_drive_rerun() {
+    let ws = TempWorkspace::new("tag-rerun");
+    assert_success(&ws.run(&[]));
+    let out = ws.run(&["--rerun", "tag:smoke", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let takes_n = result_by_id(&doc, "takes_n/4096");
+    assert_eq!(takes_n["provenance"], "measured", "{takes_n}");
+    let prog = result_by_id(&doc, "prog");
+    assert_eq!(
+        prog["provenance"], "cached",
+        "untagged benches resume: {prog}"
     );
 }
 

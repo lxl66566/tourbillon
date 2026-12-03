@@ -24,8 +24,8 @@ use syn::{
 ///
 /// Options:
 /// - `name = "x"`: bench name (default: the fn name)
-/// - `tags = ["a", "b"]`: listed by `--list` and carried in the JSON run document; no CLI filtering
-///   effect in v1
+/// - `tags = ["a", "b"]`: listed by `--list`, carried in the JSON run document, and matched by
+///   `tag:` patterns (filter, `--skip`, `--rerun`)
 /// - `bytes = <u64 expr>`: IEC bytes processed per iteration (B/s, KiB/s, MiB/s, ...) for
 ///   throughput reporting
 /// - `bytes_decimal = <u64 expr>`: SI bytes processed per iteration (B/s, KB/s, MB/s, ...)

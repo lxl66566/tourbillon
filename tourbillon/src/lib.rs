@@ -156,8 +156,8 @@ pub struct BenchSpec {
     pub id: String,
     /// Group path; set through the [`BenchSpec::group`] builder.
     group: Vec<String>,
-    /// Tags listed by `--list` and carried in the JSON run document;
-    /// reserved for filtering (no CLI filtering effect in v1).
+    /// Tags listed by `--list`, carried in the JSON run document, and
+    /// matched by `tag:` patterns (filter, `--skip`, `--rerun`).
     tags: Vec<String>,
     /// Optional per-iteration work volume for throughput reporting.
     pub throughput: Option<Throughput>,
@@ -223,9 +223,9 @@ impl BenchSpec {
         self
     }
 
-    /// Set this bench's tags: listed by `--list` and carried in the JSON
-    /// run document; reserved for filtering (no CLI filtering effect in
-    /// v1).
+    /// Set this bench's tags: listed by `--list`, carried in the JSON
+    /// run document, and matched by `tag:` patterns (filter,
+    /// `--skip`, `--rerun`).
     #[must_use]
     pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tags = tags.into_iter().map(Into::into).collect();
@@ -437,8 +437,8 @@ impl AbPairSpec {
     }
 
     /// Set the tags carried by the pair and both arm benches: listed by
-    /// `--list` and carried in the JSON run document; reserved for
-    /// filtering (no CLI filtering effect in v1).
+    /// `--list`, carried in the JSON run document, and matched by
+    /// `tag:` patterns (filter, `--skip`, `--rerun`).
     #[must_use]
     pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tags = tags.into_iter().map(Into::into).collect();
@@ -1027,12 +1027,12 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
     if cli.list {
         let metas: Vec<BenchMeta> = benches
             .iter()
-            .filter(|bench| selected_by(&cli, &bench.meta.id))
+            .filter(|bench| selected_by(&cli, &bench.meta))
             .map(|bench| bench.meta.clone())
             .chain(
                 pairs
                     .iter()
-                    .filter(|pair| selected_by(&cli, &pair.meta.id))
+                    .filter(|pair| selected_by(&cli, &pair.meta))
                     .map(|pair| pair.meta.clone()),
             )
             .collect();
@@ -1332,12 +1332,12 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     } else {
         pairs
             .into_iter()
-            .filter(|pair| selected_by(cli, &pair.meta.id))
+            .filter(|pair| selected_by(cli, &pair.meta))
             .collect()
     };
     let selected: Vec<PlannedBench> = benches
         .into_iter()
-        .filter(|bench| selected_by(cli, &bench.meta.id))
+        .filter(|bench| selected_by(cli, &bench.meta))
         .collect();
     if selected.is_empty() && selected_pairs.is_empty() {
         eprintln!(
@@ -1880,15 +1880,21 @@ fn duplicate_id(benches: &[PlannedBench]) -> Option<&str> {
     None
 }
 
-/// Filter semantics: `cli::pattern_matches` (substring with `^`/`$`
-/// anchors) on the canonical id; `--skip` excludes (any of them
-/// matches), the positional filter includes.
-fn selected_by(cli: &cli::Cli, id: &str) -> bool {
-    if cli.skip.iter().any(|skip| cli::pattern_matches(skip, id)) {
+/// Filter semantics: `cli::pattern_selects` on the entry's identity —
+/// an id pattern matches the canonical id, a `tag:` pattern matches
+/// any of the entry's tags (anchors apply per tag, untagged entries
+/// never match). `--skip` excludes (any of them matches), the
+/// positional filter includes.
+fn selected_by(cli: &cli::Cli, meta: &BenchMeta) -> bool {
+    if cli
+        .skip
+        .iter()
+        .any(|skip| cli::pattern_selects(skip, &meta.id, &meta.tags))
+    {
         return false;
     }
     if let Some(filter) = &cli.filter
-        && !cli::pattern_matches(filter, id)
+        && !cli::pattern_selects(filter, &meta.id, &meta.tags)
     {
         return false;
     }
@@ -2443,7 +2449,7 @@ fn measure_bench(
     // fingerprint and measurement config renders as cached;
     // `--no-resume` and `--rerun` force re-measurement.
     let outcome = if !cli.no_resume
-        && !rerun_matches(cli, &meta.id)
+        && !rerun_matches(cli, &meta)
         && !loaded_compare
         && let Some((history, fp)) = history.zip(fp)
         && let Some(stored) = history.load_result(&fp, &key)
@@ -2713,12 +2719,13 @@ fn report_rows(rows: &[BenchRow], removed: &[String]) -> Vec<report::CompareRow>
     rows
 }
 
-/// Whether `--rerun <pattern>` selects `id` for re-measurement (same
-/// anchor semantics as the filter and `--skip`).
-fn rerun_matches(cli: &cli::Cli, id: &str) -> bool {
+/// Whether `--rerun <pattern>` selects `meta` for re-measurement (same
+/// pattern semantics as the filter and `--skip`: id patterns, or `tag:`
+/// patterns matching any of the entry's tags).
+fn rerun_matches(cli: &cli::Cli, meta: &BenchMeta) -> bool {
     cli.rerun
         .as_ref()
-        .is_some_and(|pattern| cli::pattern_matches(pattern, id))
+        .is_some_and(|pattern| cli::pattern_selects(pattern, &meta.id, &meta.tags))
 }
 
 /// Run-state discovery, done once per run: the running executable and
@@ -3709,7 +3716,15 @@ mod tests {
         .tags(["core"]);
         let builder = RegistryBuilder::new().ab_pair(spec);
         let (benches, pairs) = plan(Some(builder));
-        for bench in &benches {
+        // In-crate attribute tests register into the same global registry,
+        // so the plan holds benches this pair never declared: only the
+        // pair's own arm benches carry the spec's group and tags.
+        let arms = benches
+            .iter()
+            .filter(|bench| bench.meta.id.starts_with("pair/"))
+            .collect::<Vec<_>>();
+        assert_eq!(arms.len(), 2);
+        for bench in &arms {
             assert_eq!(bench.meta.group, vec!["codec".to_owned()]);
             assert_eq!(bench.meta.tags, vec!["core".to_owned()]);
         }
@@ -3736,29 +3751,61 @@ mod tests {
     #[test]
     fn rerun_matches_patterns() {
         let mut cli = cli::Cli::default();
-        assert!(!rerun_matches(&cli, "sort/quick"));
+        assert!(!rerun_matches(&cli, &meta("sort/quick", &[])));
         cli.rerun = Some("sort/quick/n=1000$".to_owned());
-        assert!(rerun_matches(&cli, "sort/quick/n=1000"));
-        assert!(!rerun_matches(&cli, "sort/quick/n=100000"));
+        assert!(rerun_matches(&cli, &meta("sort/quick/n=1000", &[])));
+        assert!(!rerun_matches(&cli, &meta("sort/quick/n=100000", &[])));
+        // A tag pattern re-measures by tag; untagged benches never match.
+        cli.rerun = Some("tag:^slow$".to_owned());
+        assert!(rerun_matches(&cli, &meta("sort/quick/n=1000", &["slow"])));
+        assert!(!rerun_matches(&cli, &meta("sort/quick/n=1000", &["fast"])));
+        assert!(!rerun_matches(&cli, &meta("sort/quick/n=1000", &[])));
     }
 
     #[test]
     fn selection_matches_patterns_with_anchors() {
         let mut cli = cli::Cli::default();
-        assert!(selected_by(&cli, "sort/quick/n=1000"));
+        assert!(selected_by(&cli, &meta("sort/quick/n=1000", &[])));
         cli.filter = Some("quick".to_owned());
-        assert!(selected_by(&cli, "sort/quick/n=1000"));
-        assert!(!selected_by(&cli, "sort/insertion"));
+        assert!(selected_by(&cli, &meta("sort/quick/n=1000", &[])));
+        assert!(!selected_by(&cli, &meta("sort/insertion", &[])));
         // An end anchor stops the substring over-match.
         cli.filter = Some("sort/quick/n=1000$".to_owned());
-        assert!(selected_by(&cli, "sort/quick/n=1000"));
-        assert!(!selected_by(&cli, "sort/quick/n=100000"));
+        assert!(selected_by(&cli, &meta("sort/quick/n=1000", &[])));
+        assert!(!selected_by(&cli, &meta("sort/quick/n=100000", &[])));
         // `--skip` repeats, and any of them excludes.
         cli.filter = None;
         cli.skip = vec!["insertion".to_owned(), "^setup".to_owned()];
-        assert!(!selected_by(&cli, "sort/insertion/n=10"));
-        assert!(!selected_by(&cli, "setup_bench"));
-        assert!(selected_by(&cli, "sort/quick/n=1000"));
+        assert!(!selected_by(&cli, &meta("sort/insertion/n=10", &[])));
+        assert!(!selected_by(&cli, &meta("setup_bench", &[])));
+        assert!(selected_by(&cli, &meta("sort/quick/n=1000", &[])));
+        // A `tag:` pattern matches any tag, never the id; untagged
+        // benches never match one.
+        cli.skip = vec!["tag:slow".to_owned()];
+        assert!(!selected_by(&cli, &meta("sort/quick/n=1000", &["slow"])));
+        assert!(selected_by(&cli, &meta("tag:slow", &[])));
+        cli.skip = Vec::new();
+        cli.filter = Some("tag:slow".to_owned());
+        assert!(selected_by(
+            &cli,
+            &meta("sort/insertion", &["fast", "slow"])
+        ));
+        assert!(!selected_by(&cli, &meta("sort/insertion", &["fast"])));
+        assert!(!selected_by(&cli, &meta("sort/insertion", &[])));
+        // A tagged bench is still reachable by id patterns too.
+        cli.filter = Some("insertion".to_owned());
+        assert!(selected_by(&cli, &meta("sort/insertion", &["slow"])));
+    }
+
+    /// Minimal `BenchMeta` for the selection tests.
+    fn meta(id: &str, tags: &[&str]) -> BenchMeta {
+        BenchMeta {
+            id: id.to_owned(),
+            group: Vec::new(),
+            tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+            index: 0,
+            throughput: None,
+        }
     }
 
     /// Stored-result fixture whose note is the caller's choice.

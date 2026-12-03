@@ -21,8 +21,9 @@ pub struct RegistryEntry {
     pub id: String,
     /// Group path derived from `#[bench_group]` nesting.
     pub group: Vec<String>,
-    /// Tags declared on the bench and its enclosing groups; stored, reserved
-    /// for filtering, no CLI effect in v1.
+    /// Tags declared on the bench and its enclosing groups; listed by
+    /// `--list`, carried in the JSON run document, and matched by
+    /// `tag:` patterns (filter, `--skip`, `--rerun`).
     pub tags: Vec<String>,
     /// Deferred per-iteration work volume thunk (private: read it
     /// through [`throughput`](RegistryEntry::throughput) or

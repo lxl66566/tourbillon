@@ -33,10 +33,11 @@ cargo bench                              # everything
 cargo bench -- sort                      # ids matching "sort"
 cargo bench -- --skip slow               # exclude matching ids (repeatable)
 cargo bench -- sort --skip insertion     # combine filter and skip
+cargo bench -- tag:smoke                 # benches tagged "smoke"
 cargo bench -- --list                    # print ids, exit
 ```
 
-Selection is a pattern match on the canonical id: a plain substring by default, with `^` anchoring the pattern to the id's start and `$` to its end — `^sort` matches ids starting with `sort`, `sort$` ids ending in it, `^sort$` only the exact id, and `foo/10000$` stops before `foo/100000` (unanchored, it matches both). Anchors exist because ids concatenate `/`-delimited segments, so a substring can over-match a longer id; unanchored strings keep their historical substring meaning. A second positional argument is a usage error. `--skip` uses the same patterns and repeats — a bench matching any of them is excluded. `--list` prints the tree of registered ids without measuring, appending ` [tag, ...]` to any bench that declares tags; it cannot be combined with `--json` (a run document describes a measurement). A selection that matches nothing warns `nothing to measure` and rewrites no history. A positional filter never fabricates `removed` rows in compare mode: baseline-only benches are resolved against the full plan, not the filtered one.
+Selection is a pattern match on the canonical id: a plain substring by default, with `^` anchoring the pattern to the id's start and `$` to its end — `^sort` matches ids starting with `sort`, `sort$` ids ending in it, `^sort$` only the exact id, and `foo/10000$` stops before `foo/100000` (unanchored, it matches both). Anchors exist because ids concatenate `/`-delimited segments, so a substring can over-match a longer id; unanchored strings keep their historical substring meaning. A `tag:` prefix switches the match target from the id to the bench's tags: the anchors apply within each tag (`tag:^smoke` matches tags starting with `smoke`, `tag:^smoke$` only the exact tag), a bench matches when any of its tags matches, and benches without tags never match a tag pattern. Tags come from the bench and its enclosing groups (`#[tourbillon::bench(tags = [...])]`, `#[tourbillon::bench_group(tags = [...])]`, `.tags([...])`), and pair arms inherit the pair's tags. The positional filter, `--skip`, and `--rerun` all take both pattern forms. A second positional argument is a usage error. `--skip` repeats — a bench matching any of them is excluded. `--list` prints the tree of registered ids without measuring, appending ` [tag, ...]` to any bench that declares tags; it cannot be combined with `--json` (a run document describes a measurement). A selection that matches nothing warns `nothing to measure` and rewrites no history. A positional filter never fabricates `removed` rows in compare mode: baseline-only benches are resolved against the full plan, not the filtered one.
 
 ## History: keys, resume, retention
 
@@ -65,6 +66,7 @@ Resume behavior: each bench is persisted the moment it completes. On startup, a 
 ```sh
 cargo bench -- --no-resume           # re-measure everything
 cargo bench -- --rerun sort           # re-measure matching ids, resume the rest
+cargo bench -- --rerun tag:smoke     # re-measure the tagged benches, resume the rest
 ```
 
 Results live in the platform user cache (`LOCALAPPDATA` on Windows, `XDG_CACHE_HOME` when set, else `~/Library/Caches` on macOS and `~/.cache` elsewhere), in directories the harness keeps at 0700; `meta.json` records argv with `--worker-env` values redacted. The workspace root scoping the cache is the nearest ancestor with a `[workspace]` manifest table, or — for single-crate projects — the nearest ancestor with any `Cargo.toml` (the crate root), so it is stable from any launch directory; only a launch with no manifest anywhere up the tree falls back to the cwd with a warning. Retention: result JSON is kept forever (KB-scale per bench); cached executables are pruned to the newest N after each run (`--gc <n>`, default 8), tombstone-renamed before deletion so a concurrent run never reads a half-deleted copy. One run measures at a time per workspace (`measure.lock`); a contending run warns that its numbers are noisy instead of blocking. The cache is machine-local by identity, not just by location: `workspace.json` records the machine's host id, and a cache directory shared across machines (NFS, CI runners) is refused instead of silently reusing another machine's timings — the run degrades to stateless with a warning, and an explicit `--compare` exits with the refusal. The executable copy installs at run start, verified byte-identical to the fingerprinted binary, and an identical existing copy is reused (a fully-cached run copies nothing). `meta.json` is written at run start with an open session and finalized after the A/B pairs, so an interrupted run is still discoverable by `--compare latest` and usable as a replay baseline. Harness upgrades invalidate history because the harness is inside the hashed binary — the measurer is part of the measurement. A corrupt or future-version result file warns once per file and re-measures; a corrupt or missing history degrades the run to stateless with a warning. Report writes (table or JSON) never overwrite the verdict exit code: a run that measured, decided, and persisted keeps its exit status even when the report could not be written.
@@ -110,8 +112,8 @@ cargo bench -- --compare-bin ~/builds/colleague/bench   # A/B against their buil
 
 | Flag                            | Effect                                                            |
 | ------------------------------- | ---------------------------------------------------------------- |
-| `[filter]`                      | run only ids matching the pattern (substring; `^`/`$` anchor it) |
-| `--skip <pattern>`              | exclude ids matching the pattern (repeatable, any match excludes)  |
+| `[filter]`                      | run only benches matching the pattern: substring with `^`/`$` anchors on the id, or `tag:` + the same anchors on a bench tag |
+| `--skip <pattern>`              | exclude matching benches (same pattern forms, repeatable, any match excludes)  |
 | `--list`                        | print registered ids and exit                                    |
 | `--log`                         | print the recorded runs (fp, session end, benches, bin, argv) and exit |
 | `--progress`                    | one progress line per bench/pair on stderr                        |
@@ -127,7 +129,7 @@ cargo bench -- --compare-bin ~/builds/colleague/bench   # A/B against their buil
 | `--worker-env <KEY=VAL>`        | env override for the candidate worker (repeatable; `KEY=` clears) |
 | `--track-env <KEY>`            | record KEY's value and fold it into the resume/compare identity (repeatable) |
 | `--no-resume`                   | re-measure even when cached results match                        |
-| `--rerun <pattern>`             | re-measure matching ids, resume the rest                          |
+| `--rerun <pattern>`             | re-measure matching benches (same pattern forms), resume the rest  |
 | `--gc <n>`                      | prune cached executables, keep newest n (default 8)              |
 | `--slice <dur>`                 | probe target per batch (default 5ms, min 100us)                  |
 | `--timer <wall\|cpu>`           | clock the samples measure on (default wall; `cpu` = the measuring thread's CPU time, Unix only); measurement-affecting |
