@@ -105,6 +105,8 @@ Benchmark harness options:
                             which benches run, never what a number
                             means)
 
+  --version                 Print the harness version and exit
+
   -h, --help                Print this help";
 
 /// `--color` setting.
@@ -145,6 +147,9 @@ pub const MAX_CONFIRM_DRAWS: usize = 16;
 pub struct Cli {
     /// `--help` was passed; the caller prints `HELP` and exits 0.
     pub help: bool,
+    /// `--version` was passed; the caller prints the harness version and
+    /// exits 0.
+    pub version: bool,
     /// Positional id pattern for bench ids.
     pub filter: Option<String>,
     /// `--skip <pattern>`: exclude matching bench ids (repeatable;
@@ -262,6 +267,7 @@ impl Default for Cli {
     fn default() -> Self {
         Self {
             help: false,
+            version: false,
             filter: None,
             skip: Vec::new(),
             list: false,
@@ -335,6 +341,7 @@ where
     while let Some(arg) = parser.next().map_err(|err| usage(&err))? {
         match arg {
             Short('h') | Long("help") => cli.help = true,
+            Long("version") => cli.version = true,
             // `cargo bench` passes --bench to the bench binary (libtest
             // convention); a harness=false target must tolerate it.
             Long("bench") => {},
@@ -840,6 +847,20 @@ mod tests {
     fn help_flag() {
         let cli = parse(&["--help"]).expect("--help parses");
         assert!(cli.help);
+    }
+
+    #[test]
+    fn version_flag_parses() {
+        assert!(!Cli::default().version);
+        let cli = parse(&["--version"]).expect("--version parses");
+        assert!(cli.version);
+        assert!(!cli.help);
+        // Analysis-only: the flag never reaches the measurement knobs.
+        assert_eq!(
+            cli.measure_config(),
+            Cli::default().measure_config(),
+            "--version must not change the cache key"
+        );
     }
 
     #[test]

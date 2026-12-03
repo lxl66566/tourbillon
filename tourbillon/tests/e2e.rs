@@ -683,6 +683,10 @@ fn run_tests() -> i32 {
     let tests: &[(&str, fn())] = &[
         ("list_lists_all_benches", list_lists_all_benches),
         (
+            "version_flag_prints_the_harness_version",
+            version_flag_prints_the_harness_version,
+        ),
+        (
             "libtest_flags_reach_the_test_runner",
             libtest_flags_reach_the_test_runner,
         ),
@@ -935,6 +939,16 @@ fn list_lists_all_benches() {
         assert!(text.contains(token), "missing `{token}` in:\n{text}");
     }
     assert!(!text.contains('\u{1b}'), "non-tty listing must not color");
+}
+
+/// `--version` prints the harness version — the same string
+/// `meta.json` and the JSON document record as `harness_version` — and
+/// exits 0 without measuring.
+fn version_flag_prints_the_harness_version() {
+    let ws = TempWorkspace::new("version");
+    let out = ws.run(&["--version"]);
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim(), env!("CARGO_PKG_VERSION"));
 }
 
 fn solo_run_reports_table() {

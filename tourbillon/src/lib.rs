@@ -937,6 +937,12 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
         print!("{}", cli::HELP);
         return 0;
     }
+    if cli.version {
+        // The same string `meta.json` and the JSON run document record
+        // as `harness_version`, so scripts get one version source.
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
 
     let (benches, pairs) = plan(builder);
     if let Some(id) = duplicate_id(&benches) {
