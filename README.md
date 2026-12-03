@@ -8,7 +8,7 @@ A Rust benchmark harness with persistent binary-level caching and interleaved A/
 
 - **Interleaved A/B comparison.** Two forms: `cargo bench -- --compare latest` compares two builds of the same bench; `tourbillon::ab_pair` compares two implementations of one workload in the same process. Measurement runs interleaved, cancelling machine fluctuations and reaching the target precision with fewer executions. (Approach borrowed from [tango](https://github.com/bazhenov/tango).)
 - **Reduced layout bias.** Where code lands in memory affects execution time (the memory layout lottery). When a change is detected, tourbillon automatically re-measures it in fresh processes; in-process A/B pairs compile each arm into several copies at distinct addresses and measure them in rotation. A verdict that fails to reproduce is downgraded to `inconclusive`, not reported as a settled result.
-- **Adaptive stopping.** A probe determines the per-batch iteration count, then sampling runs in batches until the 95% confidence interval reaches your target precision (default ±2%). Noisy benchmarks keep sampling up to `--max-time` (default 10s); a benchmark that still does not converge is honestly marked `imprecise`. A 16-sample floor is the default, so a stable mode of a multimodal workload cannot stop the loop with a misleadingly tight CI; `--min-samples N` raises it, `--min-samples 0` disables it, and `#[bench(min_samples = N)]` raises it per bench.
+- **Adaptive stopping.** A probe determines the per-batch iteration count, then sampling runs in batches until the 95% confidence interval reaches your target precision (default ±2%). Noisy benchmarks keep sampling up to `--max-time` (default 10s); a benchmark that still does not converge is honestly marked `imprecise`. A default 16-sample floor (`--min-samples`) keeps a few lucky samples from stopping the loop too early.
 - **Binary-fingerprint caching, no re-measuring.** Results are stored under a hash of the compiled bench binary and your measurement flags. When code does not change, `cargo bench` loads stored results instead of re-measuring. Interrupted runs resume from the last completed benchmark. No manual baseline management.
 - **Easy to adopt, restrained output.** Register benchmarks with `#[tourbillon::bench]`, including private functions in `src/`. Output is one terminal table or one JSON file. No HTML reports, plots, or CSVs.
 
@@ -185,7 +185,7 @@ Dev-dependencies are not visible inside `src/`. Use an optional dependency behin
 
 ```toml
 [dependencies]
-tourbillon = { version = "0.3", optional = true }
+tourbillon = { version = "0.4", optional = true }
 
 [features]
 bench = ["dep:tourbillon"]
