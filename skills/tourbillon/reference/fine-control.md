@@ -12,6 +12,8 @@ Each bench goes through:
 
 The CI is a t-interval at `--confidence` (default 95%) over Tukey-trimmed samples (1.5×IQR fences, IQR floored at one measured timer tick scaled to per-iteration units, tick / iters). Raw untrimmed samples are always persisted; the estimate records how many were trimmed.
 
+Each solo bench also reports `halves_ratio`: the mean of the second time half over the mean of the first, computed from the raw samples in collection order. Above 1 the bench slowed across the run (machine drift, a thermal ramp), below 1 it sped up (a warm-up gap the probe rounds did not absorb) — two causes a wide CI folds into noise. The ratio is informational only: it never gates a verdict, appears in the JSON document (`halves_ratio`) and the per-bench results file, and a departure of 10% or more annotates the row `drift +N%`/`drift -N%` in the note column. Comparison and A/B pair samples interleave two bodies, so they carry no ratio. Records written before the field existed backfill it from their persisted raw samples.
+
 On Unix, each bench's sampling is wrapped in a `getrusage` pair (two syscalls per bench): the kernel-mode fraction of the sampled wall time is reported as `kernel_share_pct`, and a share at or above 5% annotates the row `kernel N%` — the wall clock then counted page faults and syscalls, not the body. Solo runs and in-process A/B pairs measure it; `--compare` replay rows do not (the bodies run in worker processes whose rusage the parent cannot see). Non-Unix reports no share.
 
 ## Run-start calibration

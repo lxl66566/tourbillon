@@ -1027,6 +1027,7 @@ mod tests {
                     ns: vec![40, 39, 38, 43],
                 },
                 note: Note::Imprecise,
+                halves_ratio: crate::engine::halves_ratio(&[40, 39, 38, 43]),
                 clone_share: None,
                 kernel_share: None,
                 cached: false,

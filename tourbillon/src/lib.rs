@@ -3531,6 +3531,7 @@ mod tests {
                     ns: vec![40, 39, 41, 40],
                 },
                 note,
+                halves_ratio: None,
                 clone_share: None,
                 kernel_share: None,
                 cached: false,

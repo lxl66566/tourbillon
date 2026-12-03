@@ -58,6 +58,11 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
     if let Some(env_hash) = result.env_hash {
         value["env_hash"] = serde_json::json!(env_hash.to_hex());
     }
+    // Additive: the in-run drift ratio; records written before the
+    // field existed backfill it from the raw samples at read time.
+    if let Some(ratio) = outcome.halves_ratio {
+        value["halves_ratio"] = serde_json::json!(ratio);
+    }
     if let Some(share) = outcome.clone_share {
         value["clone_share"] = serde_json::json!(share);
     }
@@ -282,6 +287,13 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     let kernel_share = value
         .get("kernel_share")
         .and_then(serde_json::Value::as_f64);
+    // Additive: records written before the field backfill it from the
+    // raw samples; an unreadable value reads the same way as an absent
+    // one.
+    let halves_ratio = value
+        .get("halves_ratio")
+        .and_then(serde_json::Value::as_f64)
+        .or_else(|| crate::engine::halves_ratio(&samples.ns));
     let started_at = get_u64(value, "started_at")?;
     let duration_ns = get_u64(value, "duration_ns")?;
     let comparison = match value.get("comparison") {
@@ -293,6 +305,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
             estimate,
             samples,
             note,
+            halves_ratio,
             clone_share,
             kernel_share,
             // Provenance is a per-run fact; every stored record was
@@ -672,6 +685,10 @@ mod tests {
                     ns: vec![100, 101, 99, 102, 98, 100, 103, 97],
                 },
                 note: Note::Imprecise,
+                // The ratio its own samples produce: the reader
+                // backfills the field from the raw samples, so a
+                // write-then-load cycle must round trip it.
+                halves_ratio: crate::engine::halves_ratio(&[100, 101, 99, 102, 98, 100, 103, 97]),
                 clone_share: None,
                 kernel_share: None,
                 cached: false,
@@ -1032,6 +1049,43 @@ mod tests {
             .outcome;
         assert_eq!(outcome.baseline_note, None);
         assert_eq!(outcome.baseline_config_hash, None);
+    }
+
+    #[test]
+    fn halves_ratio_round_trips_and_backfills_from_raw_samples() {
+        // The drift ratio persists exactly; a record written before the
+        // field existed backfills it from the raw samples, and an
+        // unreadable value reads the same way as an absent one.
+        let mut stored = fixture_result(false);
+        stored.outcome.halves_ratio = Some(0.998_866_637_236_851_9);
+        let value = result_to_json(&stored);
+        assert_eq!(value["halves_ratio"], 0.998_866_637_236_851_9);
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+
+        let mut value = result_to_json(&stored);
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("halves_ratio");
+        let parsed = result_from_json(&value).expect("parse");
+        // Fixture samples: [100, 101, 99, 102, 98, 100, 103, 97], halves
+        // [100, 101, 99, 102] vs [98, 100, 103, 97] -> 99.5 / 100.5.
+        let backfilled = 99.5 / 100.5;
+        assert_eq!(parsed.outcome.halves_ratio, Some(backfilled));
+        assert_eq!(
+            parsed.outcome.halves_ratio.map(f64::to_bits),
+            crate::engine::halves_ratio(&stored.outcome.samples.ns).map(f64::to_bits)
+        );
+
+        let mut value = result_to_json(&stored);
+        value["halves_ratio"] = json!("garbage");
+        assert_eq!(
+            result_from_json(&value)
+                .expect("parse")
+                .outcome
+                .halves_ratio,
+            Some(backfilled)
+        );
     }
 
     #[test]

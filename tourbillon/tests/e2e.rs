@@ -991,6 +991,13 @@ fn json_document_covers_all_results() {
     for result in &results {
         assert_eq!(result["provenance"], "measured", "{result}");
         assert!(result["estimate"]["mean_ns"].as_f64().is_some(), "{result}");
+        // Every measured entry carries the in-run drift ratio: the
+        // µs-scale bodies are never `too_fast`, so both halves always
+        // hold positive samples.
+        assert!(
+            result["halves_ratio"].as_f64().is_some_and(f64::is_finite),
+            "{result}"
+        );
     }
     // Tags surface per result: declared tags list in the entry, tag-less
     // benches carry no field.

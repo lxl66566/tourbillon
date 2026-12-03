@@ -117,9 +117,68 @@ pub fn sample_extremes(samples: &SampleSet, iqr_floor_ns: f64) -> (f64, f64, f64
     (min, max, fenced_lo, fenced_hi)
 }
 
+/// Ratio of the mean of a sample set's second time half to the mean of
+/// its first, over the raw samples in collection order: above 1 the
+/// bench slowed across the run (machine drift, a thermal ramp), below 1
+/// it sped up (a warm-up gap the probe rounds did not absorb). `None`
+/// when either half is empty or the first-half mean is zero, so a
+/// degenerate (`too_fast`) sample set reports no ratio. Informational
+/// only — nothing gates on it. History backfill recomputes the field
+/// from the persisted raw samples for records written before it existed.
+#[must_use]
+pub fn halves_ratio(ns: &[u64]) -> Option<f64> {
+    let first_len = ns.len() / 2;
+    if first_len == 0 {
+        return None;
+    }
+    let mean = |slice: &[u64]| slice.iter().map(|&t| t as f64).sum::<f64>() / slice.len() as f64;
+    let first = mean(&ns[..first_len]);
+    // Zero or NaN means no ratio: the division would fabricate a drift
+    // signal out of a degenerate clock reading.
+    if !first.is_finite() || first <= 0.0 {
+        return None;
+    }
+    let ratio = mean(&ns[first_len..]) / first;
+    ratio.is_finite().then_some(ratio)
+}
+
 /// Measure the per-call cost of one shared-input clone with the same
 /// probe machinery as a solo run (DESIGN section 4.4). One call of `f`
 /// must perform exactly one clone (and drop) of the shared input.
 pub fn measure_clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
     solo::clone_cost(f, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::halves_ratio;
+
+    #[test]
+    fn halves_ratio_reads_collection_order() {
+        // First half slow, second half fast: the ratio lands under 1
+        // (a warm-up gap). An odd count puts the extra sample in the
+        // second half.
+        let warm_up = [200, 200, 100, 100, 100];
+        let ratio = halves_ratio(&warm_up).expect("positive halves");
+        assert!((ratio - 0.5).abs() < 1e-12, "{ratio}");
+
+        // Drift: the second half runs 25% slower.
+        let drifting = [1000, 1000, 1250, 1250];
+        let ratio = halves_ratio(&drifting).expect("positive halves");
+        assert!((ratio - 1.25).abs() < 1e-12, "{ratio}");
+
+        // A constant run sits exactly at 1.
+        let steady = [7; 128];
+        assert_eq!(halves_ratio(&steady), Some(1.0));
+    }
+
+    #[test]
+    fn halves_ratio_guards_degenerate_input() {
+        // Fewer than two samples: no two halves.
+        assert_eq!(halves_ratio(&[]), None);
+        assert_eq!(halves_ratio(&[5]), None);
+        // A zero first-half mean reports no ratio: the division would
+        // fabricate a drift signal out of a degenerate clock reading.
+        assert_eq!(halves_ratio(&[0, 0, 5, 5]), None);
+    }
 }

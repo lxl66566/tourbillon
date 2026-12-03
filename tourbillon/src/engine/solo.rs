@@ -142,10 +142,13 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
     };
     // Final estimate over every collected sample, computed once.
     let (estimate, _) = estimate(&ns, iters, cfg.confidence, iqr_floor_ns);
+    // In-run drift signal: halves of the raw chronological samples.
+    let halves = super::halves_ratio(&ns);
     BenchOutcome {
         estimate,
         samples: SampleSet { iters, ns },
         note,
+        halves_ratio: halves,
         // Attached by the dispatch layer for cloning shared-input
         // entries (DESIGN section 4.4); the engine measures the body only.
         clone_share: None,
@@ -295,6 +298,9 @@ mod tests {
         assert_eq!(outcome.samples.ns, [1000, 2000, 1000, 2000]);
         assert_eq!(outcome.estimate.trimmed, 0);
         assert_close(outcome.estimate.mean, 1500.0, 1e-12);
+        // Both halves alternate the same way, so the drift signal is a
+        // measured steady state, not noise.
+        assert_eq!(outcome.halves_ratio, Some(1.0));
     }
 
     #[test]
@@ -304,6 +310,10 @@ mod tests {
         assert_eq!(outcome.samples.ns, [0, 0, 0, 0]);
         assert_eq!(outcome.estimate.mean, 0.0);
         assert_eq!(outcome.estimate.ci, (0.0, 0.0));
+        assert_eq!(
+            outcome.halves_ratio, None,
+            "degenerate samples carry no ratio"
+        );
     }
 
     #[test]
@@ -335,6 +345,11 @@ mod tests {
         assert_eq!(
             (outcome.estimate.min, outcome.estimate.max),
             (1500.0, 1500.0)
+        );
+        assert_eq!(
+            outcome.halves_ratio,
+            Some(1.0),
+            "steady run carries no drift"
         );
         assert_eq!(
             (outcome.estimate.fenced_lo, outcome.estimate.fenced_hi),

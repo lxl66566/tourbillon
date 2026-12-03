@@ -121,18 +121,19 @@ fn name_cell(id: &str, group_prefix: Option<&str>, is_last_in_group: bool) -> Ce
     )
 }
 
-/// Note text and style for the note column, with the clone-share and
-/// kernel-share annotations appended when they are significant (DESIGN
-/// sections 4.4 and 4.5). A cached row prefixes `cached` to its note: a
+/// Note text and style for the note column, with the clone-share,
+/// kernel-share, and drift annotations appended when they are
+/// significant. A cached row prefixes `cached` to its note: a
 /// provenance marker composed with the original quality note
 /// (`cached, imprecise`), never a replacement for it. A significant
-/// share styles yellow: it is the actionable signal, stronger than a
-/// provenance note.
+/// share or a drifting run styles yellow: they are the actionable
+/// signals, stronger than a provenance note.
 fn note_label(
     note: Note,
     cached: bool,
     clone_share: Option<f64>,
     kernel_share: Option<f64>,
+    halves_ratio: Option<f64>,
 ) -> (String, Option<Style>) {
     let quality = match note {
         Note::None => String::new(),
@@ -156,13 +157,14 @@ fn note_label(
         "clone",
         CLONE_SHARE_NOTE_THRESHOLD,
     );
-    annotate(
+    let (text, style) = annotate(
         text,
         style,
         kernel_share,
         "kernel",
         KERNEL_SHARE_NOTE_THRESHOLD,
-    )
+    );
+    annotate_drift(text, style, halves_ratio, DRIFT_NOTE_THRESHOLD)
 }
 
 /// Append a `{label} N%` annotation for a share at or above its
@@ -186,6 +188,28 @@ fn annotate(
     (text, Some(Style::Yellow))
 }
 
+/// Append a `drift +N%` annotation when the halves ratio departs from
+/// 1.0 by at least the threshold: the hint names in-run drift (the
+/// bench slowed across the run) and warm-up gaps (it sped up), which a
+/// wide CI hides. Whole percent, matching the share annotations; the
+/// JSON field carries the exact ratio.
+fn annotate_drift(
+    text: String,
+    style: Option<Style>,
+    halves_ratio: Option<f64>,
+    threshold: f64,
+) -> (String, Option<Style>) {
+    let Some(departure) = halves_ratio.map(|ratio| ratio - 1.0) else {
+        return (text, style);
+    };
+    if departure.abs() < threshold {
+        return (text, style);
+    }
+    let annotation = format!("drift {:+.0}%", departure * 100.0);
+    let text = if text.is_empty() { annotation } else { format!("{text} {annotation}") };
+    (text, Some(Style::Yellow))
+}
+
 /// Clone-share annotation threshold (DESIGN section 4.4): a shared-input
 /// clone at or above this fraction of the per-iteration estimate
 /// annotates the row. Below it the share stays in the JSON document
@@ -197,9 +221,14 @@ const CLONE_SHARE_NOTE_THRESHOLD: f64 = 0.05;
 /// Below it the share stays in the JSON document only.
 const KERNEL_SHARE_NOTE_THRESHOLD: f64 = 0.05;
 
+/// Drift-note threshold: a halves ratio departing from 1.0 by at least
+/// this much annotates the row. Below it the ratio stays in the JSON
+/// document only. Wider than the share thresholds because the halves
+/// of a short run (a handful of samples each) are noisy.
+const DRIFT_NOTE_THRESHOLD: f64 = 0.10;
+
 /// Whether a row needs the note column: an explicit note, or a
-/// significant clone-share or kernel-share annotation (DESIGN sections
-/// 4.4 and 4.5).
+/// significant clone-share, kernel-share, or drift annotation.
 fn note_present(outcome: &BenchOutcome) -> bool {
     outcome.note != Note::None
         || outcome
@@ -208,6 +237,9 @@ fn note_present(outcome: &BenchOutcome) -> bool {
         || outcome
             .kernel_share
             .is_some_and(|share| share >= KERNEL_SHARE_NOTE_THRESHOLD)
+        || outcome
+            .halves_ratio
+            .is_some_and(|ratio| (ratio - 1.0).abs() >= DRIFT_NOTE_THRESHOLD)
 }
 
 /// Verdict cell for the compare and pair tables (DESIGN section 5.3):
@@ -471,6 +503,7 @@ fn solo_table(rows: &[BenchRow], wide: bool) -> Table {
                     outcome.cached,
                     outcome.clone_share,
                     outcome.kernel_share,
+                    outcome.halves_ratio,
                 );
                 cells.push(label_cell(&label, style));
             }
@@ -830,6 +863,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                             outcome.cached,
                             outcome.clone_share,
                             outcome.kernel_share,
+                            outcome.halves_ratio,
                         );
                         let differs = comparison.baseline_config_differs;
                         let mut note_text = note;
@@ -871,6 +905,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                             outcome.cached,
                             outcome.clone_share,
                             outcome.kernel_share,
+                            outcome.halves_ratio,
                         );
                         row_cells.push(label_cell(&note, note_style));
                     }
@@ -1193,6 +1228,7 @@ mod tests {
                 ns: vec![100; samples],
             },
             note,
+            halves_ratio: None,
             clone_share: None,
             kernel_share: None,
             cached: false,
@@ -1877,6 +1913,37 @@ sort
             !untouched.contains("copies"),
             "plain pairs stay clean: {untouched}"
         );
+    }
+
+    #[test]
+    fn halves_ratio_annotates_only_when_significant() {
+        // A run that slowed past the threshold annotates `drift +N%`, a
+        // warm-up gap annotates `drift -N%`, a steady or slightly
+        // moving run stays clean, and the annotation composes with the
+        // share notes.
+        let mut slowed = outcome(890.0, 885.0, 896.0, 60, Note::None);
+        slowed.halves_ratio = Some(1.12);
+        let mut warmed = outcome(1_500.000_000, 1_400_000.0, 1_600_000.0, 48, Note::None);
+        warmed.halves_ratio = Some(0.88);
+        let mut boundary = outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::Imprecise);
+        boundary.halves_ratio = Some(1.10);
+        let mut steady = outcome(890.0, 885.0, 896.0, 60, Note::None);
+        steady.halves_ratio = Some(1.02);
+        let rows = [
+            solo_row(meta("drift/slowed", &["drift"]), slowed),
+            solo_row(meta("drift/warmed", &["drift"]), warmed),
+            solo_row(meta("drift/boundary", &["drift"]), boundary),
+            solo_row(meta("drift/steady", &["drift"]), steady),
+        ];
+        let out = solo_table(&rows, false).render(120, false);
+        assert!(out.contains("drift +12%"), "{out}");
+        assert!(out.contains("drift -12%"), "{out}");
+        assert!(out.contains("imprecise drift +10%"), "{out}");
+        let steady_line = out
+            .lines()
+            .find(|line| line.contains("steady"))
+            .expect("row rendered");
+        assert!(!steady_line.contains("drift"), "{steady_line}");
     }
 
     #[test]

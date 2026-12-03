@@ -45,6 +45,14 @@ pub struct BenchOutcome {
     pub estimate: Estimate,
     pub samples: SampleSet,
     pub note: Note,
+    /// Ratio of the second-half mean to the first-half mean of the raw
+    /// samples in collection order: above 1 the bench slowed across the
+    /// run (machine drift, a thermal ramp), below 1 it sped up (a warm-up
+    /// gap the probe rounds did not absorb). `None` when either half is
+    /// empty or the first-half mean is zero, so a degenerate (`too_fast`)
+    /// sample set reports no ratio. Informational only: it never gates a
+    /// verdict.
+    pub halves_ratio: Option<f64>,
     /// Clone share of the per-iteration estimate: the fraction of one
     /// measured iteration spent cloning the shared input, for entries
     /// whose bodies consume a fresh clone per execution (DESIGN section

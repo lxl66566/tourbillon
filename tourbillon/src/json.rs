@@ -25,11 +25,15 @@
 //!   `fenced_hi_ns`, `ci` as `[lo, hi]`, `confidence`, `trimmed`), `samples` (`iters`, `count`, and
 //!   the raw untrimmed sample array `ns`, wall times in ns — the document is the re-analysis
 //!   archive, so the raw data travels with it), `note` (`"none"` | `"imprecise"` | `"too_fast"` |
-//!   `"cached"`), `throughput` (optional; `unit` (`"bytes"` IEC 1024 | `"bytes_decimal"` SI |
-//!   `"bits"` SI | `"elements"` SI), `count`, `per_sec`, plus the rate CI `per_sec_lo`/`per_sec_hi`
-//!   mapped monotonically from the time CI when it is positive-finite), `clone_share_pct`
-//!   (optional; percent of the per-iteration estimate spent cloning the shared input, present only
-//!   on cloning shared-input entries, DESIGN 4.4), and for compare runs `comparison`.
+//!   `"cached"`), `halves_ratio` (optional; the mean of the second time half over the mean of the
+//!   first, taken over the raw samples in collection order — above 1 the bench slowed across the
+//!   run, below 1 it sped up — present whenever the halves carry a positive mean, so an archived
+//!   document exposes in-run drift without the history store), `throughput` (optional; `unit`
+//!   (`"bytes"` IEC 1024 | `"bytes_decimal"` SI | `"bits"` SI | `"elements"` SI), `count`,
+//!   `per_sec`, plus the rate CI `per_sec_lo`/`per_sec_hi` mapped monotonically from the time CI
+//!   when it is positive-finite), `clone_share_pct` (optional; percent of the per-iteration
+//!   estimate spent cloning the shared input, present only on cloning shared-input entries, DESIGN
+//!   4.4), and for compare runs `comparison`.
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
@@ -244,6 +248,11 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         let per_sec = if degenerate { None } else { tp.per_sec(estimate.mean) };
         let per_sec_ci = if degenerate { None } else { tp.per_sec_ci(estimate.ci) };
         value["throughput"] = throughput_value(tp, per_sec, per_sec_ci);
+    }
+    if let Some(ratio) = outcome.halves_ratio {
+        // Additive: the in-run drift signal over the raw samples'
+        // collection order — informational, never a verdict input.
+        value["halves_ratio"] = json!(ratio);
     }
     if let Some(share) = outcome.clone_share {
         // Percent units, matching the document's `pct` fields; the
@@ -586,6 +595,7 @@ mod tests {
                 ns: vec![8900; 60],
             },
             note,
+            halves_ratio: None,
             clone_share: None,
             kernel_share: None,
             cached: false,
@@ -1252,6 +1262,52 @@ mod tests {
         assert!(
             results[1].get("tags").is_none(),
             "tag-less benches carry no tags field"
+        );
+    }
+
+    #[test]
+    fn halves_ratio_is_optional() {
+        // The drift ratio lists whenever the halves carry a positive
+        // mean; degenerate entries keep the exact old record shape.
+        let mut drifting = outcome(Note::None);
+        drifting.halves_ratio = Some(1.12);
+        let entries = [
+            ReportEntry {
+                tags: &[],
+                id: "drifting",
+                outcome: &drifting,
+                comparison: None,
+                throughput: None,
+            },
+            ReportEntry {
+                tags: &[],
+                id: "steady",
+                outcome: &outcome(Note::None),
+                comparison: None,
+                throughput: None,
+            },
+        ];
+        let info = RunInfo {
+            session_start: None,
+            session_end: None,
+            fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: Vec::new(),
+        };
+        let doc = run_document(&info, &entries);
+        let results = doc["results"].as_array().expect("results");
+        assert_eq!(results[0]["halves_ratio"], 1.12);
+        assert!(
+            results[1].get("halves_ratio").is_none(),
+            "a ratio-less row keeps the exact old shape"
         );
     }
 
