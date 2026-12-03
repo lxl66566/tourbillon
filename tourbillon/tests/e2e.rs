@@ -688,6 +688,14 @@ fn run_tests() -> i32 {
             "compare_and_compare_bin_conflict_is_a_usage_error",
             compare_and_compare_bin_conflict_is_a_usage_error,
         ),
+        (
+            "max_suite_time_skips_remaining_benches_and_pairs",
+            max_suite_time_skips_remaining_benches_and_pairs,
+        ),
+        (
+            "progress_lines_estimate_the_remaining_suite_time",
+            progress_lines_estimate_the_remaining_suite_time,
+        ),
         ("log_lists_the_recorded_runs", log_lists_the_recorded_runs),
         (
             "progress_lines_cover_every_bench_and_pair",
@@ -1657,6 +1665,92 @@ fn progress_lines_cover_every_bench_and_pair() {
     assert!(
         stderr.contains("ab/asym"),
         "the pair progress names its id:\n{stderr}"
+    );
+}
+
+/// `--max-suite-time`: a generous budget never fires, and a budget
+/// already spent at run dispatch skips every item — nothing measures,
+/// nothing persists, and the skips are named on stderr and in the JSON
+/// `skipped` array.
+fn max_suite_time_skips_remaining_benches_and_pairs() {
+    let ws = TempWorkspace::new("suite-time");
+    let total = ALL_IDS.len() + 4;
+    // Generous budget: the selection measures in full, no `skipped`
+    // field appears, and the knob never touches the exit code.
+    let out = ws.run(&["takes_n", "--max-suite-time", "10m", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(
+        results_of(&doc).len(),
+        1,
+        "positional filter selected one bench"
+    );
+    assert!(doc.get("skipped").is_none(), "nothing was skipped: {doc}");
+    // A 1ns budget is spent before the first item: startup alone
+    // (clock calibration, history open, executable copy) exceeds it.
+    let out = ws.run(&["--max-suite-time", "1ns", "--progress", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert!(results_of(&doc).is_empty(), "nothing measured: {doc}");
+    let skipped: Vec<&str> = doc["skipped"]
+        .as_array()
+        .expect("skipped array")
+        .iter()
+        .map(|id| id.as_str().expect("string id"))
+        .collect();
+    assert_eq!(
+        skipped.len(),
+        total,
+        "every bench and pair is accounted: {skipped:?}"
+    );
+    assert!(skipped.contains(&"takes_n/4096"), "{skipped:?}");
+    assert!(
+        skipped.contains(&"ab/asym"),
+        "pairs are gated too: {skipped:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("exhausted after"),
+        "the first skip announces the rule: {err}"
+    );
+    assert!(err.contains("skip measurement"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "[1/{total}] takes_n/4096 (skipped: suite time budget)"
+        )),
+        "progress names each skipped item:\n{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "--max-suite-time skipped {total} of {total} benches and pairs"
+        )),
+        "the run-end summary counts and lists the skips:\n{err}"
+    );
+    // The budget skipped, not corrupted: a following run without the
+    // knob sees the plan and history untouched.
+    let out = ws.run(&["takes_n", "--json", "-"]);
+    assert_success(&out);
+    assert_eq!(results_of(&json_stdout(&out)).len(), 1);
+}
+
+/// The `--progress` lines carry an ETA from a running mean over the
+/// completed items, marked as an estimate.
+fn progress_lines_estimate_the_remaining_suite_time() {
+    let ws = TempWorkspace::new("progress-eta");
+    let out = ws.run(&["setup", "--progress"]);
+    assert_success(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err
+        .lines()
+        .find(|line| line.starts_with("[1/"))
+        .expect("first progress line");
+    assert!(
+        !first.contains("est."),
+        "no item completed yet, no estimate:\n{err}"
+    );
+    assert!(
+        err.contains("est. ~"),
+        "the second and later progress lines carry a marked estimate:\n{err}"
     );
 }
 

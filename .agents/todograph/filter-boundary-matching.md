@@ -1,12 +1,14 @@
 ---
 id: filter-boundary-matching
 description: "filter/--skip/--rerun are pure substrings: `foo/10000` also matches `foo/100000`; add boundary or anchor matching semantics"
-status: open
+status: done
 priority: 2
 type: task
 tags: [cli]
+assignee: lane-cli
 created_at: 2026-12-02T19:48:42.410047753Z
-updated_at: 2026-12-02T19:48:42.410047753Z
+updated_at: 2026-12-03T05:12:50.140472007Z
+done_at: 2026-12-03T05:12:50.140472007Z
 ---
 Field feedback (AbsoluteX, 2026-12-03): the positional filter is a plain substring, so `youpipe_mpsc/10000` also selects `youpipe_mpsc/100000`; users must over-specify and append `/` by hand. Same trap for --skip and --rerun.
 

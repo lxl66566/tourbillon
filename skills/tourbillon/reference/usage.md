@@ -78,7 +78,7 @@ cargo bench -- --compare latest --json - > after.json
 cargo bench -- --compare latest --no-replay   # never execute the cached baseline
 ```
 
-`--no-replay` forces the loaded cross-session comparison even when the baseline executable survives in the cache — restricted CI environments that may not spawn cached binaries. Browse what is recorded with `--log`: one line per run (fingerprint, session end or `in progress`, bench count, a `bin` marker when the cached executable survives, warning count, recorded argv), newest first. `--progress` prints one stderr line per bench (`[i/total] <id>`, pairs as `[i/total] pair <id>`) for long silent suites.
+`--no-replay` forces the loaded cross-session comparison even when the baseline executable survives in the cache — restricted CI environments that may not spawn cached binaries. Browse what is recorded with `--log`: one line per run (fingerprint, session end or `in progress`, bench count, a `bin` marker when the cached executable survives, warning count, recorded argv), newest first. `--progress` prints one stderr line per bench (`[i/total] <id>`, pairs as `[i/total] pair <id>`) for long silent suites; from the second item on, each line also carries a suite-completion estimate from a running mean over the completed items (`[2/10] sort/insertion (est. ~4.2s left)`), marked `est.` because cached rows skew the mean down and pairs up.
 
 `latest` picks the run with the newest session end (nanosecond resolution) among runs that completed with a `meta.json`; a cold start with no recorded run is a normal state — the run measures solo with a warning. A hex prefix must match exactly one run; absence or ambiguity lists the candidates and exits 2, so copy enough characters to be unique.
 
@@ -102,6 +102,9 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 cargo bench -- --compare-bin ~/builds/colleague/bench   # A/B against their build
 ```
 
+### Bounding the whole suite
+
+`--max-suite-time <dur>` bounds the run's wall time from dispatch on (selection, history, comparisons, measurement, A/B pairs). The cap is checked between items: the item running when it fires always finishes, and every remaining bench and pair is skipped whole — resume loads and comparisons included, so the bound is simple and predictable. A skipped item measures nothing, persists nothing, and renders no row; it is named on the first-fire stderr warning, on the `--progress` lines (`[5/24] prog (skipped: suite time budget)`), in a run-end stderr summary listing every skipped id, and in the JSON document's `skipped` array. The knob is analysis-only — never hashed into `config_hash`, because it changes which benches a run measures, never what a measured number means — and it never changes the exit code.
 
 ## Flag reference
 
@@ -131,9 +134,10 @@ cargo bench -- --compare-bin ~/builds/colleague/bench   # A/B against their buil
 | `--layout-copies <n>`           | layout copies per A/B pair arm (default 4, `0` disables, max 8) |
 | `--confirm-draws <n>`           | confirmation draws per change verdict (default 1, `0` disables, max 16) |
 | `--max-time <dur>`              | wall-time cap per bench (default 10s)                            |
+| `--max-suite-time <dur>`        | wall-time budget for the whole run; skips the remainder once spent |
 | `-h`, `--help`                  | print help                                                       |
 
-Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. `--track-env` keys hash into a parallel env hash, kept out of `config_hash` on purpose: only runs that pass the flag carry one, so adopting env identity invalidates exactly the suites that opted in. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies` and `--confirm-draws` are analysis-only knobs: they settle verdicts without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
+Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. `--track-env` keys hash into a parallel env hash, kept out of `config_hash` on purpose: only runs that pass the flag carry one, so adopting env identity invalidates exactly the suites that opted in. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies`, `--confirm-draws`, and `--max-suite-time` are analysis-only knobs: they settle verdicts or bound wall time without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
 
 ## Recipes
 

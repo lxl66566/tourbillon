@@ -1,12 +1,14 @@
 ---
 id: resume-loudness
 description: Resumed rows replay byte-identical numbers with only a yellow `cached` cell; add a run-level resume summary and hint --no-resume/--rerun
-status: open
+status: done
 priority: 2
 type: task
 tags: [cache, honesty]
+assignee: lane-cli
 created_at: 2026-12-02T19:48:42.416574167Z
-updated_at: 2026-12-02T19:53:56.714844078Z
+updated_at: 2026-12-03T05:12:50.141189215Z
+done_at: 2026-12-03T05:12:50.141189215Z
 ---
 Field feedback (AbsoluteX, 2026-12-03): repeated runs without --no-resume return byte-identical numbers, and the only signal is the yellow `cached` note cell; the reporter burned a first comparison round before realizing the rows were served from cache. "Same binary + same config reuses stored results" is intended, but its visibility is too weak for a trap this easy to fall into.
 

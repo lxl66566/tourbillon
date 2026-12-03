@@ -75,6 +75,12 @@ Benchmark harness options:
   --confirm-draws <n>       Confirmation draws settling a change verdict
                             (default: 1, 0 disables, max 16)
   --max-time <dur>          Hard wall-time cap per bench (default: 10s)
+  --max-suite-time <dur>    Hard wall-time budget for the whole run:
+                            once exceeded, every remaining bench and
+                            pair is skipped and reported as skipped
+                            (never part of the cache key — it changes
+                            which benches run, never what a number
+                            means)
 
   -h, --help                Print this help";
 
@@ -173,6 +179,12 @@ pub struct Cli {
     pub confirm_draws: usize,
     /// `--max-time`: hard wall-time cap per bench (default 10 s).
     pub max_time: Duration,
+    /// `--max-suite-time`: hard wall-time budget for the whole run.
+    /// Once exceeded, every remaining bench and pair is skipped and
+    /// reported as skipped. Analysis-only: never hashed into
+    /// `config_hash` — it changes which benches a run measures, never
+    /// what a measured number means.
+    pub max_suite_time: Option<Duration>,
 }
 
 impl Default for Cli {
@@ -203,6 +215,7 @@ impl Default for Cli {
             layout_copies: 4,
             confirm_draws: 1,
             max_time: Duration::from_secs(10),
+            max_suite_time: None,
         }
     }
 }
@@ -322,6 +335,12 @@ where
             },
             Long("max-time") => {
                 cli.max_time = parse_duration("--max-time", &value(&mut parser, "--max-time")?)?;
+            },
+            Long("max-suite-time") => {
+                cli.max_suite_time = Some(parse_duration(
+                    "--max-suite-time",
+                    &value(&mut parser, "--max-suite-time")?,
+                )?);
             },
             Value(raw) => {
                 let raw = raw.to_string_lossy().into_owned();
@@ -680,6 +699,18 @@ mod tests {
         assert_eq!(cli.compare_bin.as_deref(), Some("/builds/old/bench"));
         let msg = usage_error(&["--compare", "latest", "--compare-bin", "/x"]);
         assert!(msg.contains("only one of them"), "{msg}");
+    }
+
+    #[test]
+    fn max_suite_time_forms() {
+        assert_eq!(Cli::default().max_suite_time, None);
+        let cli = parse(&["--max-suite-time", "90s"]).expect("90s parses");
+        assert_eq!(cli.max_suite_time, Some(Duration::from_secs(90)));
+        let cli = parse(&["--max-suite-time", "2m"]).expect("2m parses");
+        assert_eq!(cli.max_suite_time, Some(Duration::from_secs(120)));
+        for raw in ["0", "-1s", "nan", "inf", "abc"] {
+            assert!(parse(&["--max-suite-time", raw]).is_err(), "{raw}");
+        }
     }
 
     #[test]

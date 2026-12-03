@@ -1,12 +1,14 @@
 ---
 id: compare-config-mismatch-surface
 description: --compare pairs baselines measured under a different MeasureConfig (e.g. --max-time) with no annotation; surface the config_hash mismatch
-status: open
+status: done
 priority: 2
 type: task
 tags: [compare, honesty]
+assignee: lane-cli
 created_at: 2026-12-02T19:48:48.677403226Z
-updated_at: 2026-12-02T19:48:48.677403226Z
+updated_at: 2026-12-03T05:12:50.141455673Z
+done_at: 2026-12-03T05:12:50.141455673Z
 ---
 Field feedback (AbsoluteX, 2026-12-03): --compare pairs a historical baseline against the current run even when the baseline was measured under a different budget (--max-time), so the reported delta mixes two configs and misleads. max_time and precision ARE part of config_hash (history/fingerprint.rs config_hash covers all MeasureConfig fields) — the hash prevents *resume* across configs, but the compare path never checks the two hashes against each other.
 

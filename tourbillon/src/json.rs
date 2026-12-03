@@ -12,9 +12,10 @@
 //!   (array, present only when the run-start census found something, DESIGN 3.1). Compare runs
 //!   carry `compare_baseline_label` (the user-facing `--compare` spec or `--compare-bin` path) and,
 //!   when the baseline held benches absent from the current plan, a `removed` array of
-//!   baseline-only bench ids. Run metadata mirrors `meta.json`; unlike the per-run file the
-//!   document is the CI archive, so results and comparisons carry their raw sample arrays (DESIGN
-//!   7.2).
+//!   baseline-only bench ids. A run cut short by the `--max-suite-time` budget carries a `skipped`
+//!   array of the bench and pair ids that never ran. Run metadata mirrors `meta.json`; unlike the
+//!   per-run file the document is the CI archive, so results and comparisons carry their raw sample
+//!   arrays (DESIGN 7.2).
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
 //!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
 //!   DESIGN 4.1).
@@ -104,6 +105,11 @@ pub struct RunInfo {
     /// 3.1). The field appears only when the census found something, so
     /// quiet-machine documents keep their exact shape.
     pub environment_warnings: Vec<String>,
+    /// Ids of the benches and A/B pairs the `--max-suite-time` budget
+    /// skipped; empty (and the field absent) when nothing was skipped.
+    /// The budget is analysis-only: it changes which benches ran,
+    /// never what a measured number means.
+    pub skipped: Vec<String>,
 }
 
 /// One result entry: a bench identity with its outcome and, for compare
@@ -174,6 +180,9 @@ pub fn run_document_with_ab(
     }
     if !info.environment_warnings.is_empty() {
         doc["environment_warnings"] = json!(&info.environment_warnings);
+    }
+    if !info.skipped.is_empty() {
+        doc["skipped"] = json!(&info.skipped);
     }
     if !ab.is_empty() {
         doc["ab"] = Value::Array(
@@ -627,6 +636,7 @@ mod tests {
             config: config(),
             compare_baseline: Some("deadbe".to_owned()),
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let text =
             serde_json::to_string(&run_document(&info, &entries)).expect("test precondition");
@@ -729,6 +739,7 @@ mod tests {
             removed: vec!["ghost/bench".to_owned()],
             config: config(),
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         assert_eq!(doc["compare_baseline"], "deadbeef");
@@ -791,6 +802,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document_with_ab(&info, &entries, &rows);
         let ab = &doc["ab"];
@@ -881,6 +893,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: vec![],
+            skipped: Vec::new(),
         };
         let rows = [(
             meta.clone(),
@@ -942,6 +955,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let confirmation = &doc["results"][0]["comparison"]["confirmation"];
@@ -1083,6 +1097,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let mut mixed = comparison(CompareMode::LoadedCrossSession);
         mixed.baseline_config_differs = true;
@@ -1142,6 +1157,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
@@ -1186,6 +1202,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
@@ -1255,6 +1272,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         write(&path, &doc).expect("test precondition");
@@ -1347,6 +1365,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
@@ -1395,6 +1414,7 @@ mod tests {
                 "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".to_owned(),
                 "intel_pstate turbo enabled: CPU frequency will fluctuate".to_owned(),
             ],
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         assert_eq!(
@@ -1406,6 +1426,7 @@ mod tests {
         );
         let quiet = RunInfo {
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
             ..info
         };
         let doc = run_document(&quiet, &entries);

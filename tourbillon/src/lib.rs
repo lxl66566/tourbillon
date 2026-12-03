@@ -950,6 +950,7 @@ fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
         removed: inputs.removed,
         config: inputs.config,
         environment_warnings: inputs.environment_warnings,
+        skipped: inputs.skipped,
     }
 }
 
@@ -964,6 +965,12 @@ fn report_fatal(err: &Error, color: cli::ColorMode) -> i32 {
 /// when `--compare` is requested, then report the TUI table and/or the
 /// JSON run document.
 fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbPair>) -> i32 {
+    // Whole-suite wall clock: the `--max-suite-time` budget bounds this
+    // run from dispatch on, and the `--progress` ETA reuses the same
+    // running mean. The budget is analysis-only (never hashed into
+    // `config_hash`): it changes which benches a run measures, never
+    // what a measured number means.
+    let mut suite = SuiteClock::new(cli.max_suite_time);
     // The plan, not the filtered selection, is the run's identity: it is
     // what `meta.json` records (so run summaries describe the full plan)
     // and what baseline-only benches are resolved against, so a
@@ -1128,11 +1135,32 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     let stdout_guard = measurement_stdout_guard();
     let total = selected.len() + selected_pairs.len();
     let mut done = 0usize;
+    // Benches and pairs the suite budget skipped, in dispatch order;
+    // they render in no table, persist nothing, and are named here, on
+    // the `--progress` lines, and in the JSON `skipped` array.
+    let mut skipped: Vec<String> = Vec::new();
     for bench in selected {
+        done += 1;
+        let cap = suite.cap_fired();
         if cli.progress {
-            done += 1;
-            eprintln!("[{done}/{total}] {}", bench.meta.id);
+            if cap {
+                eprintln!(
+                    "[{done}/{total}] {} (skipped: suite time budget)",
+                    bench.meta.id
+                );
+            } else {
+                eprintln!(
+                    "[{done}/{total}] {}{}",
+                    bench.meta.id,
+                    suite.eta_suffix(total + 1 - done)
+                );
+            }
         }
+        if cap {
+            skipped.push(bench.meta.id);
+            continue;
+        }
+        let item_started = Instant::now();
         let row = match measure_bench(
             bench,
             cli,
@@ -1146,6 +1174,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             Ok(row) => row,
             Err(err) => return report_fatal(&err, cli.color),
         };
+        suite.record_item(item_started.elapsed());
         rows.push(row);
     }
 
@@ -1171,7 +1200,16 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // for it. The pair record goes to the run document only: the arms
     // persist their solo results like any bench, and the ratio itself is
     // meaningless to resume (always re-measured).
-    let mut ab_rows = run_ab_pairs(cli, selected_pairs, &cfg, &mut layout_pad, total, &mut done);
+    let mut ab_rows = run_ab_pairs(
+        cli,
+        selected_pairs,
+        &cfg,
+        &mut layout_pad,
+        total,
+        &mut done,
+        &mut suite,
+        &mut skipped,
+    );
 
     order_for_report(&mut rows, &mut ab_rows);
 
@@ -1257,6 +1295,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 bench_ids: plan_ids_for_json,
                 config: cfg,
                 environment_warnings: env_warnings,
+                skipped: skipped.clone(),
             },
             cli,
         );
@@ -1288,6 +1327,18 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             rows.len()
         );
     }
+    // The suite-budget counterpart of the resume summary: a truncated
+    // run must stay distinguishable from a finished one at run
+    // granularity, and the skipped ids are the record of what the run
+    // did not do.
+    if !skipped.is_empty() {
+        eprintln!(
+            "--max-suite-time skipped {} of {} benches and pairs: {}",
+            skipped.len(),
+            total,
+            skipped.join(", ")
+        );
+    }
 
     exit
 }
@@ -1312,6 +1363,99 @@ fn run_measure_config(cli: &cli::Cli, resolution_ns: u64) -> MeasureConfig {
 /// invalidates cached results.
 fn run_cache_hash(cli: &cli::Cli) -> history::ConfigHash {
     history::config_hash(&cli.measure_config())
+}
+
+/// Compact wall-time text for the `--progress` ETA and the suite-budget
+/// lines: `250ms`, `4.2s`, `2m10s`, `1h05m`. Rounded, not exact — these
+/// lines inform, they never key anything.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn approx_wall(secs: f64) -> String {
+    if !(0.0..60.0).contains(&secs) {
+        let whole = secs.floor() as u64;
+        if whole < 3600 {
+            format!("{}m{}s", whole / 60, whole % 60)
+        } else {
+            format!("{}h{:02}m", whole / 3600, whole % 3600 / 60)
+        }
+    } else if secs < 1.0 {
+        format!("{}ms", (secs * 1000.0).round() as u64)
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+/// Whole-suite wall clock of one run: the `--max-suite-time` budget
+/// and the `--progress` ETA. The clock starts at run dispatch, before
+/// selection, history work, and comparisons, so the budget bounds the
+/// run's wall time as the user experiences it. Stopping semantics: the
+/// cap is checked between items, the item running when it fires always
+/// finishes, and every later item is skipped whole — resume loads and
+/// comparisons included — keeping the bound simple and predictable.
+struct SuiteClock {
+    started: Instant,
+    /// `--max-suite-time`; `None` runs without a budget (ETA only).
+    limit: Option<Duration>,
+    /// Whether the exhausted warning already printed; it fires once.
+    warned: bool,
+    /// Wall cost of every completed item, cached and measured alike —
+    /// both are real suite time and both predict future items roughly.
+    items: u64,
+    cost_ns_total: u64,
+}
+
+impl SuiteClock {
+    fn new(limit: Option<Duration>) -> Self {
+        Self {
+            started: Instant::now(),
+            limit,
+            warned: false,
+            items: 0,
+            cost_ns_total: 0,
+        }
+    }
+
+    /// Whether the suite budget is exhausted; false without one. The
+    /// first exhausted check announces the skip rule once, so a silent
+    /// tail is never mistaken for finished work.
+    fn cap_fired(&mut self) -> bool {
+        let Some(limit) = self.limit else {
+            return false;
+        };
+        let elapsed = self.started.elapsed();
+        let fired = elapsed >= limit;
+        if fired && !self.warned {
+            self.warned = true;
+            eprintln!(
+                "warning: --max-suite-time {} exhausted after {}; the remaining benches and pairs \
+                 skip measurement",
+                approx_wall(limit.as_secs_f64()),
+                approx_wall(elapsed.as_secs_f64())
+            );
+        }
+        fired
+    }
+
+    /// Fold one completed item's wall cost into the ETA running mean.
+    fn record_item(&mut self, elapsed: Duration) {
+        self.cost_ns_total = self.cost_ns_total.saturating_add(nanos_saturated(elapsed));
+        self.items += 1;
+    }
+
+    /// Progress-line ETA for `remaining` items counting the one about to
+    /// run: the running mean over completed items, projected onto the
+    /// rest of the suite. The mean is a rough predictor — cached rows
+    /// skew it down, pairs up — so the text is marked `est.`. Empty
+    /// until the first item completes.
+    fn eta_suffix(&self, remaining: usize) -> String {
+        if self.items == 0 {
+            return String::new();
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let mean_ns = self.cost_ns_total as f64 / self.items as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let left_secs = mean_ns * remaining as f64 / 1e9;
+        format!(" (est. ~{} left)", approx_wall(left_secs))
+    }
 }
 
 /// Resume-and-compare identity of the current run: the measurement-knob
@@ -1498,6 +1642,8 @@ struct RunInfoInputs<'a> {
     bench_ids: Vec<String>,
     config: MeasureConfig,
     environment_warnings: Vec<String>,
+    /// Benches and pairs skipped by the `--max-suite-time` budget.
+    skipped: Vec<String>,
 }
 
 /// Resolve the run's comparison target from whichever flag named a
@@ -1761,7 +1907,11 @@ fn compare_bench(
 /// independent of the build-vs-build comparison, and cached arm results
 /// never stand in for it. The pair record goes to the run document only:
 /// the arms persist their solo results like any bench, and the ratio
-/// itself is meaningless to resume (always re-measured).
+/// itself is meaningless to resume (always re-measured). Pairs are
+/// whole-suite-budget items like benches: once the `--max-suite-time`
+/// cap fires, a not-yet-started pair is skipped and named, because its
+/// fresh interleaved measurement is exactly the kind of work the budget
+/// bounds.
 fn run_ab_pairs(
     cli: &cli::Cli,
     pairs: Vec<PlannedAbPair>,
@@ -1769,13 +1919,32 @@ fn run_ab_pairs(
     layout_pad: &mut engine::LayoutPadRng,
     total: usize,
     done: &mut usize,
+    suite: &mut SuiteClock,
+    skipped: &mut Vec<String>,
 ) -> Vec<(BenchMeta, AbOutcome)> {
     let mut ab_rows: Vec<(BenchMeta, AbOutcome)> = Vec::with_capacity(pairs.len());
     for pair in pairs {
+        *done += 1;
+        let cap = suite.cap_fired();
         if cli.progress {
-            *done += 1;
-            eprintln!("[{done}/{total}] pair {}", pair.meta.id);
+            if cap {
+                eprintln!(
+                    "[{done}/{total}] pair {} (skipped: suite time budget)",
+                    pair.meta.id
+                );
+            } else {
+                eprintln!(
+                    "[{done}/{total}] pair {}{}",
+                    pair.meta.id,
+                    suite.eta_suffix(total + 1 - *done)
+                );
+            }
         }
+        if cap {
+            skipped.push(pair.meta.id);
+            continue;
+        }
+        let item_started = Instant::now();
         // Resolved copy count (DESIGN section 5.3): the pair's explicit
         // setting, else the CLI default; 0 and 1 both run the pair
         // unduplicated.
@@ -1808,6 +1977,7 @@ fn run_ab_pairs(
         outcome.id.clone_from(&pair.meta.id);
         outcome.candidate.clone_from(&pair.candidate.id);
         outcome.baseline.clone_from(&pair.baseline.id);
+        suite.record_item(item_started.elapsed());
         ab_rows.push((pair.meta, outcome));
     }
     ab_rows
@@ -2834,5 +3004,42 @@ mod tests {
         let mut no_plan = target();
         no_plan.bench_ids.clear();
         assert_eq!(no_plan.base_index("c", 7), Some(7));
+    }
+
+    #[test]
+    fn suite_clock_cap_and_eta() {
+        // No budget: the clock serves the ETA only.
+        let mut free = SuiteClock::new(None);
+        assert!(!free.cap_fired());
+        assert_eq!(free.eta_suffix(3), "", "no item completed yet");
+        free.record_item(Duration::from_millis(100));
+        free.record_item(Duration::from_millis(300));
+        // Mean 200ms over 2 remaining items (counting the current one).
+        assert_eq!(free.eta_suffix(2), " (est. ~400ms left)");
+        assert_eq!(free.eta_suffix(0), " (est. ~0ms left)");
+        // The mean scales into seconds and minutes units.
+        free.record_item(Duration::from_secs(3));
+        assert_eq!(free.eta_suffix(1), " (est. ~1.1s left)");
+        // A spent budget fires; the warning prints once.
+        let mut spent = SuiteClock::new(Some(Duration::from_nanos(1)));
+        spent.started = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("now is past the epoch start by a wide margin");
+        assert!(spent.cap_fired());
+        assert!(spent.cap_fired(), "still fired");
+        assert!(spent.warned, "the exhausted warning printed once");
+        let mut unspent = SuiteClock::new(Some(Duration::from_secs(3600)));
+        assert!(!unspent.cap_fired());
+        assert!(!unspent.warned);
+    }
+
+    #[test]
+    fn approx_wall_uses_adaptive_units() {
+        assert_eq!(approx_wall(0.25), "250ms");
+        assert_eq!(approx_wall(0.0), "0ms");
+        assert_eq!(approx_wall(4.16), "4.2s");
+        assert_eq!(approx_wall(59.99), "60.0s");
+        assert_eq!(approx_wall(130.0), "2m10s");
+        assert_eq!(approx_wall(3660.0), "1h01m");
     }
 }
