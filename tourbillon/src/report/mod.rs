@@ -1088,8 +1088,23 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
     table
 }
 
-/// Render the `--list` listing: a grouped tree, one line per benchmark.
-/// `Auto` colors resolve against stdout.
+/// Tag suffix for a `--list` line: ` [a, b]` after the id when the bench
+/// declares tags, empty otherwise; dimmed so the id stays the primary
+/// text.
+fn tags_suffix(meta: &BenchMeta, color: bool) -> String {
+    if meta.tags.is_empty() {
+        return String::new();
+    }
+    paint(
+        &format!(" [{}]", meta.tags.join(", ")),
+        Some(Style::Dim),
+        color,
+    )
+}
+
+/// Render the `--list` listing: a grouped tree, one line per benchmark,
+/// declared tags appended in brackets. `Auto` colors resolve against
+/// stdout.
 pub fn report_list(out: &mut dyn Write, entries: &[BenchMeta], color: ColorMode) -> io::Result<()> {
     let color = resolve_color(color, io::stdout().is_terminal());
     let entries = sort_by_group(
@@ -1106,7 +1121,7 @@ pub fn report_list(out: &mut dyn Write, entries: &[BenchMeta], color: ColorMode)
         }
         if group.is_empty() {
             for meta in &entries[idx..end] {
-                writeln!(out, "{}", meta.id)?;
+                writeln!(out, "{}{}", meta.id, tags_suffix(meta, color))?;
             }
         } else {
             let path = group.join("/");
@@ -1116,7 +1131,12 @@ pub fn report_list(out: &mut dyn Write, entries: &[BenchMeta], color: ColorMode)
             for (i, meta) in entries[idx..end].iter().enumerate() {
                 let leaf = meta.id.strip_prefix(&prefix).unwrap_or(meta.id.as_str());
                 let branch = if i + 1 == count { "└─" } else { "├─" };
-                writeln!(out, "{} {leaf}", paint(branch, Some(Style::Dim), color))?;
+                writeln!(
+                    out,
+                    "{} {leaf}{}",
+                    paint(branch, Some(Style::Dim), color),
+                    tags_suffix(meta, color)
+                )?;
             }
         }
         idx = end;
@@ -2060,6 +2080,24 @@ bench_top
 sort
 ├─ insertion/n=10
 └─ quick/n=1000
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn list_appends_declared_tags() {
+        // Benches with tags list ` [a, b]` after the id; tag-less lines
+        // keep the exact old shape.
+        let mut tagged = meta("sort/quick", &["sort"]);
+        tagged.tags = vec!["core".to_owned(), "slow".to_owned()];
+        let entries = [meta("plain", &[]), tagged];
+        let mut buf = Vec::new();
+        report_list(&mut buf, &entries, ColorMode::Auto).expect("test precondition");
+        let text = String::from_utf8(buf).expect("test precondition");
+        let expected = "\
+plain
+sort
+└─ quick [core, slow]
 ";
         assert_eq!(text, expected);
     }

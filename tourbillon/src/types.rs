@@ -464,8 +464,9 @@ pub struct BenchMeta {
     /// Group path derived from `#[bench_group]` nesting.
     pub group: Vec<String>,
     /// Tags declared on the bench and its enclosing groups (attribute
-    /// and programmatic entries alike); stored, reserved for filtering,
-    /// no CLI effect in v1.
+    /// and programmatic entries alike); listed by `--list` and carried
+    /// as a `tags` array in the JSON run document, reserved for
+    /// filtering (no CLI filtering effect in v1).
     pub tags: Vec<String>,
     /// Registration order within the binary.
     pub index: usize,

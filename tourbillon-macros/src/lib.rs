@@ -20,11 +20,12 @@ use syn::{
     punctuated::Punctuated, token::Comma,
 };
 
-/// Register a function as a benchmark (DESIGN section 10).
+/// Register a function as a benchmark.
 ///
 /// Options:
 /// - `name = "x"`: bench name (default: the fn name)
-/// - `tags = ["a", "b"]`: stored, reserved for filtering (no v1 CLI effect)
+/// - `tags = ["a", "b"]`: listed by `--list` and carried in the JSON run document; no CLI filtering
+///   effect in v1
 /// - `bytes = <u64 expr>`: IEC bytes processed per iteration (B/s, KiB/s, MiB/s, ...) for
 ///   throughput reporting
 /// - `bytes_decimal = <u64 expr>`: SI bytes processed per iteration (B/s, KB/s, MB/s, ...)
@@ -58,7 +59,7 @@ pub fn bench(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Attach a group name (and tags, and throughput) to all benchmarks
-/// inside a module (DESIGN section 10). Nested `bench_group` modules
+/// inside a module. Nested `bench_group` modules
 /// compose. A group-level throughput option applies to every bench in
 /// the group that does not declare its own; the innermost group wins
 /// among nested groups.

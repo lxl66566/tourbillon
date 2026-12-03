@@ -38,7 +38,7 @@ fn takes_n(n: u64) {
     black_box(acc);
 }
 
-#[tourbillon::bench_group(name = "grp")]
+#[tourbillon::bench_group(name = "grp", tags = ["unit"])]
 mod grp {
     use std::{hint::black_box, sync::LazyLock};
 
@@ -895,11 +895,12 @@ fn list_lists_all_benches() {
     let out = ws.run(&["--list"]);
     assert_success(&out);
     let text = stdout(&out);
-    // Tree listing (DESIGN 7.1): group headers plus leaf lines.
+    // Tree listing (DESIGN 7.1): group headers plus leaf lines, with
+    // declared tags appended in brackets.
     for token in [
         "takes_n/4096",
         "grp",
-        "inner",
+        "inner [unit]",
         "generic/u32",
         "prog",
         "setup_bench",
@@ -991,6 +992,18 @@ fn json_document_covers_all_results() {
         assert_eq!(result["provenance"], "measured", "{result}");
         assert!(result["estimate"]["mean_ns"].as_f64().is_some(), "{result}");
     }
+    // Tags surface per result: declared tags list in the entry, tag-less
+    // benches carry no field.
+    let inner = results
+        .iter()
+        .find(|result| result["id"] == "grp/inner")
+        .expect("grp/inner measured");
+    assert_eq!(inner["tags"], serde_json::json!(["unit"]), "{inner}");
+    let plain = results
+        .iter()
+        .find(|result| result["id"] == "prog")
+        .expect("prog measured");
+    assert!(plain.get("tags").is_none(), "{plain}");
 }
 
 /// The run document is the CI archive: run metadata mirrors `meta.json`

@@ -19,16 +19,17 @@
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
 //!   `min_samples`, `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock
 //!   granularity, DESIGN 4.1).
-//! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `estimate` (`mean_ns`,
-//!   `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`, `fenced_hi_ns`, `ci` as `[lo, hi]`,
-//!   `confidence`, `trimmed`), `samples` (`iters`, `count`, and the raw untrimmed sample array
-//!   `ns`, wall times in ns — the document is the re-analysis archive, so the raw data travels with
-//!   it), `note` (`"none"` | `"imprecise"` | `"too_fast"` | `"cached"`), `throughput` (optional;
-//!   `unit` (`"bytes"` IEC 1024 | `"bytes_decimal"` SI | `"bits"` SI | `"elements"` SI), `count`,
-//!   `per_sec`, plus the rate CI `per_sec_lo`/`per_sec_hi` mapped monotonically from the time CI
-//!   when it is positive-finite), `clone_share_pct` (optional; percent of the per-iteration
-//!   estimate spent cloning the shared input, present only on cloning shared-input entries, DESIGN
-//!   4.4), and for compare runs `comparison`.
+//! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `tags` (optional; the tags
+//!   declared on the bench and its enclosing groups, present only when the bench declares any),
+//!   `estimate` (`mean_ns`, `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`,
+//!   `fenced_hi_ns`, `ci` as `[lo, hi]`, `confidence`, `trimmed`), `samples` (`iters`, `count`, and
+//!   the raw untrimmed sample array `ns`, wall times in ns — the document is the re-analysis
+//!   archive, so the raw data travels with it), `note` (`"none"` | `"imprecise"` | `"too_fast"` |
+//!   `"cached"`), `throughput` (optional; `unit` (`"bytes"` IEC 1024 | `"bytes_decimal"` SI |
+//!   `"bits"` SI | `"elements"` SI), `count`, `per_sec`, plus the rate CI `per_sec_lo`/`per_sec_hi`
+//!   mapped monotonically from the time CI when it is positive-finite), `clone_share_pct`
+//!   (optional; percent of the per-iteration estimate spent cloning the shared input, present only
+//!   on cloning shared-input entries, DESIGN 4.4), and for compare runs `comparison`.
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
@@ -119,6 +120,8 @@ pub struct RunInfo {
 pub struct ReportEntry<'a> {
     /// Canonical bench id.
     pub id: &'a str,
+    /// Tags declared on the bench and its enclosing groups.
+    pub tags: &'a [String],
     pub outcome: &'a BenchOutcome,
     pub comparison: Option<&'a ComparisonOutcome>,
     /// Optional per-iteration work volume for throughput reporting.
@@ -226,6 +229,11 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
         },
         "note": note_value(outcome.note),
     });
+    if !entry.tags.is_empty() {
+        // Additive field: tag-less benches keep the exact old record
+        // shape.
+        value["tags"] = json!(entry.tags);
+    }
     if let Some(tp) = entry.throughput {
         // A degenerate (`too_fast`) estimate reports no rate, point or CI;
         // the time CI maps to a rate CI whenever it is positive-finite.
@@ -615,12 +623,14 @@ mod tests {
         let comparison = comparison(CompareMode::LoadedCrossSession);
         let entries = [
             ReportEntry {
+                tags: &[],
                 id: "sort/quick",
                 outcome: &outcome(Note::Imprecise),
                 comparison: None,
                 throughput: None,
             },
             ReportEntry {
+                tags: &[],
                 id: "sort/insertion",
                 outcome: &cached_outcome(Note::Imprecise),
                 comparison: Some(&comparison),
@@ -725,6 +735,7 @@ mod tests {
         // fields, and baseline-only ids list in `removed`, so an archived
         // compare document maps every table row to the actual baseline.
         let entries = [ReportEntry {
+            tags: &[],
             id: "bench",
             outcome: &outcome(Note::None),
             comparison: None,
@@ -788,6 +799,7 @@ mod tests {
             ab,
         )];
         let entries = [ReportEntry {
+            tags: &[],
             id: "bench",
             outcome: &outcome(Note::None),
             comparison: None,
@@ -941,6 +953,7 @@ mod tests {
             draws: Vec::new(),
         });
         let entries = [ReportEntry {
+            tags: &[],
             id: "sort/quick",
             outcome: &outcome(Note::None),
             comparison: Some(&confirmed),
@@ -987,6 +1000,7 @@ mod tests {
             draws: Vec::new(),
         });
         let doc = run_document(&info, &[ReportEntry {
+            tags: &[],
             id: "sort/quick",
             outcome: &outcome(Note::None),
             comparison: Some(&downgraded),
@@ -1020,6 +1034,7 @@ mod tests {
             ],
         });
         let doc = run_document(&info, &[ReportEntry {
+            tags: &[],
             id: "sort/quick",
             outcome: &outcome(Note::None),
             comparison: Some(&multi),
@@ -1030,6 +1045,7 @@ mod tests {
         assert_eq!(confirmation["draws"][0]["verdict"], "regressed");
         assert_eq!(confirmation["draws"][1]["pct"], 1.2);
         let doc = run_document(&info, &[ReportEntry {
+            tags: &[],
             id: "sort/quick",
             outcome: &outcome(Note::None),
             comparison: Some(&confirmed),
@@ -1131,17 +1147,64 @@ mod tests {
     }
 
     #[test]
+    fn tags_are_optional_per_result() {
+        // Declared tags list as an array; tag-less benches keep the exact
+        // old record shape with no field.
+        let entries = [
+            ReportEntry {
+                tags: &["core".to_owned(), "slow".to_owned()],
+                id: "sort/quick",
+                outcome: &outcome(Note::None),
+                comparison: None,
+                throughput: None,
+            },
+            ReportEntry {
+                tags: &[],
+                id: "plain",
+                outcome: &outcome(Note::None),
+                comparison: None,
+                throughput: None,
+            },
+        ];
+        let info = RunInfo {
+            session_start: None,
+            session_end: None,
+            fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let doc = run_document(&info, &entries);
+        let results = doc["results"].as_array().expect("results");
+        assert_eq!(results[0]["tags"], json!(["core", "slow"]));
+        assert!(
+            results[1].get("tags").is_none(),
+            "tag-less benches carry no tags field"
+        );
+    }
+
+    #[test]
     fn clone_share_pct_is_optional_and_in_percent() {
         let mut shared = outcome(Note::None);
         shared.clone_share = Some(0.624);
         let entries = [
             ReportEntry {
+                tags: &[],
                 id: "setup/heavy",
                 outcome: &shared,
                 comparison: None,
                 throughput: None,
             },
             ReportEntry {
+                tags: &[],
                 id: "plain",
                 outcome: &outcome(Note::None),
                 comparison: None,
@@ -1181,12 +1244,14 @@ mod tests {
         heavy.kernel_share = Some(0.0625);
         let entries = [
             ReportEntry {
+                tags: &[],
                 id: "setup/heavy",
                 outcome: &heavy,
                 comparison: None,
                 throughput: None,
             },
             ReportEntry {
+                tags: &[],
                 id: "plain",
                 outcome: &outcome(Note::None),
                 comparison: None,
@@ -1258,6 +1323,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("test precondition");
         let path = dir.join("doc.json");
         let entries = [ReportEntry {
+            tags: &[],
             id: "bench",
             outcome: &outcome(Note::None),
             comparison: None,
@@ -1320,36 +1386,42 @@ mod tests {
         degenerate.estimate.mean = 1000.0;
         let entries = [
             ReportEntry {
+                tags: &[],
                 id: "hash/bytes",
                 outcome: &out,
                 comparison: None,
                 throughput: Some(Throughput::Bytes(4096)),
             },
             ReportEntry {
+                tags: &[],
                 id: "net/decimal",
                 outcome: &out,
                 comparison: None,
                 throughput: Some(Throughput::BytesDecimal(1500)),
             },
             ReportEntry {
+                tags: &[],
                 id: "net/bits",
                 outcome: &out,
                 comparison: None,
                 throughput: Some(Throughput::Bits(1500)),
             },
             ReportEntry {
+                tags: &[],
                 id: "hash/elems",
                 outcome: &out,
                 comparison: None,
                 throughput: Some(Throughput::Elements(100)),
             },
             ReportEntry {
+                tags: &[],
                 id: "plain",
                 outcome: &out,
                 comparison: None,
                 throughput: None,
             },
             ReportEntry {
+                tags: &[],
                 id: "degenerate",
                 outcome: &degenerate,
                 comparison: None,
@@ -1397,6 +1469,7 @@ mod tests {
         // The census field is additive: present with the run-start
         // warnings, absent on a quiet machine.
         let entries = [ReportEntry {
+            tags: &[],
             id: "bench",
             outcome: &outcome(Note::None),
             comparison: None,

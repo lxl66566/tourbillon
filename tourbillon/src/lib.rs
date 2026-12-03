@@ -137,7 +137,8 @@ pub struct BenchSpec {
     pub id: String,
     /// Group path; v1 sets this directly on the spec.
     pub group: Vec<String>,
-    /// Tags reserved for filtering (no v1 CLI effect).
+    /// Tags listed by `--list` and carried in the JSON run document;
+    /// reserved for filtering (no CLI filtering effect in v1).
     pub tags: Vec<String>,
     /// Optional per-iteration work volume for throughput reporting.
     pub throughput: Option<Throughput>,
@@ -1564,6 +1565,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             .iter()
             .map(|row| json::ReportEntry {
                 id: row.meta.id.as_str(),
+                tags: row.meta.tags.as_slice(),
                 outcome: &row.outcome,
                 comparison: row.comparison.as_ref(),
                 throughput: row.meta.throughput,
