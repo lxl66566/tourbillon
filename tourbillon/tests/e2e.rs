@@ -671,6 +671,14 @@ fn run_tests() -> i32 {
         ),
         ("solo_run_reports_table", solo_run_reports_table),
         (
+            "width_flag_overrides_the_probe_and_announces_drops",
+            width_flag_overrides_the_probe_and_announces_drops,
+        ),
+        (
+            "wide_flag_adds_estimate_columns",
+            wide_flag_adds_estimate_columns,
+        ),
+        (
             "json_document_covers_all_results",
             json_document_covers_all_results,
         ),
@@ -925,6 +933,40 @@ fn solo_run_reports_table() {
         assert!(text.contains(token), "`{token}` missing from:\n{text}");
     }
     assert!(!text.contains('\u{1b}'), "--color never must not emit ANSI");
+}
+
+/// `--width <cols>` overrides the terminal probe, and the stderr notice
+/// names what the width policy removed.
+fn width_flag_overrides_the_probe_and_announces_drops() {
+    let ws = TempWorkspace::new("width");
+    let out = ws.run(&["--width", "40", "--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(!text.contains("samples"), "samples column kept:\n{text}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("note: table narrowed to 40 columns; dropped:"),
+        "drop notice missing:\n{err}"
+    );
+}
+
+/// `--wide` adds the min/median/trimmed% estimate columns to the table.
+fn wide_flag_adds_estimate_columns() {
+    let ws = TempWorkspace::new("wide");
+    let out = ws.run(&["--wide", "--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    for token in ["min", "median", "trimmed%"] {
+        assert!(text.contains(token), "`{token}` missing from:\n{text}");
+    }
+    // Without the flag the columns stay absent.
+    let out = ws.run(&["--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        !text.contains("trimmed%"),
+        "wide column without --wide:\n{text}"
+    );
 }
 
 fn json_document_covers_all_results() {

@@ -33,6 +33,10 @@ Benchmark harness options:
   --progress                Print one progress line per bench to stderr
   --color <auto|always|never>
                             ANSI colors (default: auto)
+  --width <cols>            Rendered table width; the default is the
+                            terminal size, then $COLUMNS, then 80
+  --wide                    Add the min/median/trimmed% columns to the
+                            solo and comparison tables
   --quiet                   Suppress the report table (JSON is unaffected)
 
   --compare <fp-prefix|latest>
@@ -147,6 +151,14 @@ pub struct Cli {
     pub json: Option<String>,
     /// `--color`.
     pub color: ColorMode,
+    /// `--width <cols>`: rendered table width, overriding the terminal
+    /// probe (terminal size, then `$COLUMNS`, then 80). Output-only:
+    /// never hashed into `config_hash`.
+    pub width: Option<usize>,
+    /// `--wide`: render the min/median/trimmed% estimate columns in the
+    /// solo and comparison tables. Output-only: never hashed into
+    /// `config_hash`.
+    pub wide: bool,
     /// `--quiet`.
     pub quiet: bool,
     /// `--compare <fp-prefix|latest>`.
@@ -235,6 +247,8 @@ impl Default for Cli {
             progress: false,
             json: None,
             color: ColorMode::Auto,
+            width: None,
+            wide: false,
             quiet: false,
             compare: None,
             compare_bin: None,
@@ -308,6 +322,17 @@ where
                 let raw = value(&mut parser, "--color")?;
                 cli.color = parse_color(&raw)?;
             },
+            Long("width") => {
+                let raw = value(&mut parser, "--width")?;
+                let cols = parse_count("--width", &raw)?;
+                if cols == 0 {
+                    return Err(Error::Usage(format!(
+                        "--width must be at least 1 column, got `{raw}`"
+                    )));
+                }
+                cli.width = Some(cols);
+            },
+            Long("wide") => cli.wide = true,
             Long("quiet") => cli.quiet = true,
             Long("compare") => cli.compare = Some(value(&mut parser, "--compare")?),
             Long("compare-bin") => {
@@ -598,6 +623,7 @@ mod tests {
         assert_eq!(cli.confirm_draws, None);
         assert_eq!(cli.max_time, Duration::from_secs(10));
         assert_eq!(cli.color, ColorMode::Auto);
+        assert!(cli.width.is_none() && !cli.wide);
         assert!(cli.filter.is_none() && !cli.help && !cli.list && !cli.quiet && !cli.no_ab);
     }
 
@@ -703,6 +729,17 @@ mod tests {
         let msg = usage_error(&["--confirm-draws", "17"]);
         assert!(msg.contains("--confirm-draws must be at most 16"), "{msg}");
         let msg = usage_error(&["--confirm-draws", "x"]);
+        assert!(msg.contains("non-negative integer"), "{msg}");
+    }
+
+    #[test]
+    fn width_and_wide_forms() {
+        let cli = parse(&["--width", "120", "--wide"]).expect("flags parse");
+        assert_eq!(cli.width, Some(120));
+        assert!(cli.wide);
+        let msg = usage_error(&["--width", "0"]);
+        assert!(msg.contains("--width must be at least 1 column"), "{msg}");
+        let msg = usage_error(&["--width", "x"]);
         assert!(msg.contains("non-negative integer"), "{msg}");
     }
 

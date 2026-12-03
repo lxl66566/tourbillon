@@ -16,6 +16,8 @@ sort
 
 Compare runs insert `Δ vs <spec> (fp-prefix)` — the user-facing `--compare` argument or `--compare-bin` path plus a fingerprint prefix, so an archived table row maps back to the baseline run — and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (declaration syntax: [writing-benches.md](writing-benches.md)). The throughput cell prints the point rate, or a CI bracket when the rate's relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); `too_fast` entries print a dash, and entries without a declaration leave the column empty.
 
+`--wide` adds three estimate columns after the CI of the solo and comparison tables: `min` (lowest raw sample), `median`, and `trimmed%` (the share of the raw samples the Tukey trim removed). They are the spread fields the JSON document always carries; without the flag they stay JSON-only.
+
 ### Note column
 
 The note column appears only when at least one bench has one, and carries:
@@ -50,7 +52,9 @@ Green `improved`, red `regressed`, yellow `inconclusive`/`cached`; `--color neve
 
 ### Narrow terminals
 
-The table sheds width in value order: the `note` column drops first, then `samples`, then `throughput`, then the CI column. Next the footnoted annotations shorten — verdict parentheticals (`inconclusive (cap)` becomes `inconclusive`, `regressed (confirm failed)` becomes `regressed`) and the A/B copy range in the delta cell — because the dim footnote lines under the table explain each one. Only then do long ids truncate with `…`, clamped to whatever width budget remains so the table never exceeds the terminal: ids are the only row-identifying data, so they never truncate while anything else can go first.
+The table sheds width in value order: the `note` column drops first, then `samples`, then `throughput`, then the `--wide` columns, then the CI column. Next the footnoted annotations shorten — verdict parentheticals (`inconclusive (cap)` becomes `inconclusive`, `regressed (confirm failed)` becomes `regressed`) and the A/B copy range in the delta cell — because the dim footnote lines under the table explain each one. Only then do long ids truncate with `…`, clamped to whatever width budget remains so the table never exceeds the terminal: ids are the only row-identifying data, so they never truncate while anything else can go first. When columns drop, one stderr notice names them: `note: table narrowed to 80 columns; dropped: throughput, samples`.
+
+The rendered width comes from the terminal size, then `$COLUMNS`, then 80 — so piped output (CI logs, files) renders at 80 columns unless `COLUMNS` is exported. `--width <cols>` overrides the probe for every table of the run.
 
 ## Verdicts
 

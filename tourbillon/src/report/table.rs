@@ -294,24 +294,40 @@ impl Table {
         self.rows.push(Row::Data(cells));
     }
 
-    /// Render sized to content. Under width pressure the table sheds
-    /// width in value order: `Squeeze::Drop` columns are removed whole,
-    /// rightmost first, while even the full id column cannot fit; then
-    /// droppable spans shorten (a cell annotation a footnote already
-    /// explains); only then does column 0 truncate with `…`, clamped to
-    /// the remaining budget even below 8 columns so a rendered table
-    /// never exceeds the terminal width. At extreme narrowness the id
-    /// column collapses entirely before a fixed stat column ever
-    /// truncates mid-number.
+    /// Render sized to content, discarding the dropped-column report;
+    /// test shorthand for [`Table::render_with_drops`].
+    #[cfg(test)]
     pub(super) fn render(&self, term_width: usize, color: bool) -> String {
+        self.render_with_drops(term_width, color).0
+    }
+
+    /// Render sized to content, also reporting the headers of the
+    /// `Squeeze::Drop` columns the width policy removed, in left-to-right
+    /// table order, so the caller can announce the loss instead of
+    /// dropping registered data silently. Under width pressure the
+    /// table sheds width in value order: `Squeeze::Drop` columns are
+    /// removed whole, rightmost first, while even the full id column
+    /// cannot fit; then droppable spans shorten (a cell annotation a
+    /// footnote already explains); only then does column 0 truncate
+    /// with `…`, clamped to the remaining budget even below 8 columns so
+    /// a rendered table never exceeds the terminal width. At extreme
+    /// narrowness the id column collapses entirely before a fixed stat
+    /// column ever truncates mid-number.
+    pub(super) fn render_with_drops(
+        &self,
+        term_width: usize,
+        color: bool,
+    ) -> (String, Vec<String>) {
         let mut rows = self.rows.clone();
         let mut live: Vec<usize> = (0..self.columns.len()).collect();
+        let mut dropped: Vec<String> = Vec::new();
         let mut widths = size(&self.columns, &rows, &live);
         while sep_overhead(&self.columns, &live) + widths.iter().sum::<usize>() > term_width
             && let Some(pos) = (0..live.len())
                 .rev()
                 .find(|&j| self.columns[live[j]].squeeze == Squeeze::Drop)
         {
+            dropped.push(self.columns[live[pos]].header.clone());
             live.remove(pos);
             widths = size(&self.columns, &rows, &live);
         }
@@ -368,7 +384,9 @@ impl Table {
             }
         }
 
-        out
+        // Removal is rightmost-first; report in table order instead.
+        dropped.reverse();
+        (out, dropped)
     }
 }
 
@@ -587,6 +605,32 @@ sorting
         );
         assert!(!out.contains("imprecise"), "note column kept:\n{out}");
         assert!(out.contains("insertion"), "name truncated:\n{out}");
+    }
+
+    #[test]
+    fn render_with_drops_names_the_removed_columns_in_table_order() {
+        // Removal is rightmost-first (note before samples); the report
+        // names them in table order so the reader can scan the header.
+        let mut t = Table::new(vec![
+            Column::new("name", Align::Left, Sep::Rule, Squeeze::Keep),
+            Column::new("time", Align::Right, Sep::Rule, Squeeze::Keep),
+            Column::new("samples", Align::Right, Sep::Rule, Squeeze::Drop),
+            Column::new("note", Align::Left, Sep::Rule, Squeeze::Drop),
+        ]);
+        t.push(vec![
+            Cell::new("insertion", Align::Left),
+            Cell::new("890.1 ns", Align::Right),
+            Cell::new("60", Align::Right),
+            Cell::new("imprecise", Align::Left),
+        ]);
+        // Full table is 42 wide; at 29 both droppable columns are gone,
+        // named in table order (samples left of note).
+        let (out, dropped) = t.render_with_drops(29, false);
+        assert_eq!(dropped, vec!["samples".to_owned(), "note".to_owned()]);
+        assert!(out.contains("insertion"), "name truncated:\n{out}");
+        // No pressure: nothing is reported dropped.
+        let (_, dropped) = t.render_with_drops(160, false);
+        assert!(dropped.is_empty(), "columns dropped on a wide terminal");
     }
 
     #[test]

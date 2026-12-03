@@ -1513,22 +1513,32 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     if !cli.quiet && cli.json.as_deref() != Some("-") {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
+        let table_opts = report::TableOpts {
+            width: cli.width,
+            wide: cli.wide,
+        };
         let reported = if let Some(target) = &compare {
             // The header names what was compared against: the user-facing
             // spec (`--compare` spec or `--compare-bin` path) plus a
             // fingerprint prefix, so an archived table row can be mapped
             // back to the exact baseline run.
             let label = format!("{} ({})", compare_label(cli), &target.fp.to_hex()[..8]);
-            report::report_compare(&mut out, &report_rows(&rows, &removed), &label, cli.color)
+            report::report_compare(
+                &mut out,
+                &report_rows(&rows, &removed),
+                &label,
+                table_opts,
+                cli.color,
+            )
         } else {
-            report::report_solo(&mut out, &rows, cli.color)
+            report::report_solo(&mut out, &rows, table_opts, cli.color)
         };
         if let Err(err) = reported {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
             return exit;
         }
         if !ab_rows.is_empty()
-            && let Err(err) = report::report_ab(&mut out, &ab_rows, cli.color)
+            && let Err(err) = report::report_ab(&mut out, &ab_rows, table_opts, cli.color)
         {
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
             return exit;

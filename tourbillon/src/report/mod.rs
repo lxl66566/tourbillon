@@ -56,6 +56,46 @@ fn terminal_width() -> usize {
     80
 }
 
+/// Table-shaping options carried from the CLI: the rendered width and
+/// the `--wide` estimate columns. `width` is `--width <cols>`; `None`
+/// probes the terminal. `wide` applies to the solo and comparison
+/// tables only — A/B pair records carry no estimate spread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TableOpts {
+    /// `--width <cols>`: explicit render width overriding the probe.
+    pub width: Option<usize>,
+    /// `--wide`: render the min/median/trimmed% estimate columns.
+    pub wide: bool,
+}
+
+impl TableOpts {
+    /// Effective render width: the explicit override, else the probe
+    /// (terminal size, then `$COLUMNS`, then 80).
+    fn render_width(self) -> usize {
+        self.width.unwrap_or_else(terminal_width)
+    }
+}
+
+/// The stderr notice naming the columns the width policy removed: a
+/// silent drop of registered data (throughput included) sends the
+/// reader hunting for the wrong cause, so the shed announces itself
+/// with the effective width — the probe (or the `--width` override)
+/// behind the drop.
+fn drop_notice(width: usize, dropped: &[String]) -> String {
+    format!(
+        "note: table narrowed to {width} columns; dropped: {}",
+        dropped.join(", ")
+    )
+}
+
+/// Emit [`drop_notice`] on stderr when the width policy removed any
+/// column.
+fn announce_dropped(width: usize, dropped: &[String]) {
+    if !dropped.is_empty() {
+        eprintln!("{}", drop_notice(width, dropped));
+    }
+}
+
 /// Rows sorted by group path, then id (stable).
 fn sort_by_group<T>(
     rows: Vec<&T>,
@@ -291,16 +331,66 @@ fn ci_header(confidence: f64) -> String {
     format!("{}% CI", format::three_sig_figs(confidence * 100.0))
 }
 
+/// The `--wide` estimate columns (min, median, trimmed%): spread
+/// fields the JSON document always carries, rendered in the solo and
+/// comparison tables on request. `Drop` squeeze: they shed before the
+/// CI column under width pressure.
+fn wide_columns() -> [Column; 3] {
+    [
+        Column::new("min", Align::Right, Sep::Rule, Squeeze::Drop),
+        Column::new("median", Align::Right, Sep::Rule, Squeeze::Drop),
+        Column::new("trimmed%", Align::Right, Sep::Rule, Squeeze::Drop),
+    ]
+}
+
+/// `--wide` cells of one outcome: raw min, median, and the share of the
+/// raw samples the Tukey trim removed.
+#[allow(clippy::cast_precision_loss)] // sample counts sit far below f64's exact-integer range
+fn wide_cells(outcome: &BenchOutcome) -> [Cell; 3] {
+    let est = &outcome.estimate;
+    let trimmed_pct = est.trimmed as f64 / outcome.samples.ns.len().max(1) as f64 * 100.0;
+    [
+        Cell::new(
+            format::format_duration(format::ns_round(est.min)),
+            Align::Right,
+        ),
+        Cell::new(
+            format::format_duration(format::ns_round(est.median)),
+            Align::Right,
+        ),
+        Cell::new(
+            format!("{}%", format::three_sig_figs(trimmed_pct)),
+            Align::Right,
+        ),
+    ]
+}
+
+/// `--wide` cells of a baseline-only row: no candidate measurement
+/// exists.
+fn wide_empty_cells() -> [Cell; 3] {
+    std::array::from_fn(|_| Cell::styled("—", Align::Right, Style::Dim))
+}
+
 /// Render the solo-run table: benchmark, time/iter, CI, samples, and
-/// (when non-empty) note. `Auto` colors resolve against stdout.
-pub fn report_solo(out: &mut dyn Write, rows: &[BenchRow], color: ColorMode) -> io::Result<()> {
-    let width = terminal_width();
+/// (when non-empty) note; `--wide` adds min/median/trimmed% after the
+/// CI. `Auto` colors resolve against stdout. Dropped columns are
+/// announced on stderr.
+pub fn report_solo(
+    out: &mut dyn Write,
+    rows: &[BenchRow],
+    opts: TableOpts,
+    color: ColorMode,
+) -> io::Result<()> {
+    let width = opts.render_width();
     let color = resolve_color(color, io::stdout().is_terminal());
-    writeln!(out, "{}", solo_table(rows).render(width, color))
+    let (text, dropped) = solo_table(rows, opts.wide).render_with_drops(width, color);
+    writeln!(out, "{text}")?;
+    announce_dropped(width, &dropped);
+    Ok(())
 }
 
 /// Solo table builder (private width/color seam for tests).
-fn solo_table(rows: &[BenchRow]) -> Table {
+fn solo_table(rows: &[BenchRow], wide: bool) -> Table {
     let conf = rows
         .first()
         .map_or(0.95, |row| row.outcome.estimate.confidence);
@@ -311,6 +401,9 @@ fn solo_table(rows: &[BenchRow]) -> Table {
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
+    if wide {
+        cols.extend(wide_columns());
+    }
     if has_throughput {
         cols.push(Column::new(
             "throughput",
@@ -357,6 +450,9 @@ fn solo_table(rows: &[BenchRow]) -> Table {
                 time,
                 ci,
             ];
+            if wide {
+                cells.extend(wide_cells(outcome));
+            }
             if has_throughput {
                 cells.push(throughput_cell(
                     meta.throughput,
@@ -539,12 +635,15 @@ pub fn report_compare(
     out: &mut dyn Write,
     rows: &[CompareRow],
     baseline_label: &str,
+    opts: TableOpts,
     color: ColorMode,
 ) -> io::Result<()> {
-    let width = terminal_width();
+    let width = opts.render_width();
     let color = resolve_color(color, io::stdout().is_terminal());
-    let (table, cross_session) = compare_table(rows, baseline_label);
-    writeln!(out, "{}", table.render(width, color))?;
+    let (table, cross_session) = compare_table(rows, baseline_label, opts.wide);
+    let (text, dropped) = table.render_with_drops(width, color);
+    writeln!(out, "{text}")?;
+    announce_dropped(width, &dropped);
     let mut footnotes = verdict_footnotes(
         rows.iter().filter_map(|row| match row {
             CompareRow::Compared { comparison, .. } => Some((
@@ -580,7 +679,7 @@ pub fn report_compare(
 
 /// Comparison table builder; also reports whether any row is a loaded
 /// cross-session comparison (private seam for tests).
-fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
+fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Table, bool) {
     let conf = rows
         .iter()
         .find_map(|row| match row {
@@ -627,12 +726,16 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
     }
 
     // Drop order under width pressure is rightmost-first: note →
-    // samples → throughput → CI, so the id column truncates last.
+    // samples → throughput → the --wide columns → CI, so the id column
+    // truncates last.
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
+    if wide {
+        cols.extend(wide_columns());
+    }
     if has_throughput {
         cols.push(Column::new(
             "throughput",
@@ -705,6 +808,9 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     let (time, ci) = time_cells(outcome);
                     let mut row_cells =
                         vec![name_cell(&meta.id, prefix.as_deref(), is_last), time, ci];
+                    if wide {
+                        row_cells.extend(wide_cells(outcome));
+                    }
                     if has_throughput {
                         row_cells.push(throughput_cell(
                             meta.throughput,
@@ -743,6 +849,9 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                     let (time, ci) = time_cells(outcome);
                     let mut row_cells =
                         vec![name_cell(&meta.id, prefix.as_deref(), is_last), time, ci];
+                    if wide {
+                        row_cells.extend(wide_cells(outcome));
+                    }
                     if has_throughput {
                         row_cells.push(throughput_cell(
                             meta.throughput,
@@ -773,6 +882,9 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                         Cell::styled("—", Align::Right, Style::Dim),
                         Cell::empty(),
                     ];
+                    if wide {
+                        row_cells.extend(wide_empty_cells());
+                    }
                     if has_throughput {
                         row_cells.push(Cell::styled("—", Align::Right, Style::Dim));
                     }
@@ -790,7 +902,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
             // Ensure note-less rows always match the column count.
             debug_assert_eq!(
                 cells.len(),
-                6 + usize::from(has_throughput) + usize::from(has_notes)
+                6 + 3 * usize::from(wide) + usize::from(has_throughput) + usize::from(has_notes)
             );
             table.push(std::mem::take(&mut cells));
         }
@@ -804,14 +916,16 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
 /// against the baseline arm with a CI bracket, the verdict, and the pair
 /// count. Pairs are their own table below the solo or comparison table
 /// because they answer a different question (arm vs arm within one
-/// build) and never mix into the per-bench columns. `Auto` colors
-/// resolve against stdout.
+/// build) and never mix into the per-bench columns. `opts.wide` is a
+/// no-op here: pair records carry no estimate spread. `Auto` colors
+/// resolve against stdout; dropped columns are announced on stderr.
 pub fn report_ab(
     out: &mut dyn Write,
     rows: &[(BenchMeta, AbOutcome)],
+    opts: TableOpts,
     color: ColorMode,
 ) -> io::Result<()> {
-    let width = terminal_width();
+    let width = opts.render_width();
     let color = resolve_color(color, io::stdout().is_terminal());
     writeln!(out)?;
     writeln!(
@@ -823,7 +937,9 @@ pub fn report_ab(
             color,
         )
     )?;
-    writeln!(out, "{}", ab_table(rows).render(width, color))?;
+    let (text, dropped) = ab_table(rows).render_with_drops(width, color);
+    writeln!(out, "{text}")?;
+    announce_dropped(width, &dropped);
     let has_copy_spread = rows.iter().any(|(_, outcome)| {
         outcome
             .copy_pcts
@@ -1115,7 +1231,7 @@ mod tests {
                 cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
         ];
-        let out = solo_table(&rows).render(100, false);
+        let out = solo_table(&rows, false).render(100, false);
         let expected = "\
 benchmark           │ time/iter  95% CI         │ samples │ note
 ────────────────────┼───────────────────────────┼─────────┼──────────
@@ -1138,7 +1254,7 @@ sort
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
         ];
-        let out = solo_table(&rows).render(100, false);
+        let out = solo_table(&rows, false).render(100, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ samples
 ────────────┼───────────────────────┼────────
@@ -1163,7 +1279,7 @@ sort
                 cached_outcome(0.0, 0.0, 0.0, 4, Note::TooFast),
             ),
         ];
-        let out = solo_table(&rows).render(120, false);
+        let out = solo_table(&rows, false).render(120, false);
         assert!(out.contains("cached, imprecise"), "{out}");
         assert!(out.contains("cached, too fast"), "{out}");
     }
@@ -1185,7 +1301,7 @@ sort
             ),
         ];
         // 60 columns: the note column drops, everything else stays.
-        let out = solo_table(&rows).render(60, false);
+        let out = solo_table(&rows, false).render(60, false);
         assert!(
             out.contains("samples"),
             "samples dropped before note:\n{out}"
@@ -1196,11 +1312,11 @@ sort
         );
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         // 50 columns: samples drop too, ids still intact.
-        let out = solo_table(&rows).render(50, false);
+        let out = solo_table(&rows, false).render(50, false);
         assert!(!out.contains("samples"), "samples kept:\n{out}");
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         // 40 columns: the CI column drops next, ids still intact.
-        let out = solo_table(&rows).render(40, false);
+        let out = solo_table(&rows, false).render(40, false);
         assert!(!out.contains("95% CI"), "CI column kept:\n{out}");
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         assert!(out.contains("benchmark"), "id header truncated:\n{out}");
@@ -1214,7 +1330,7 @@ sort
         // 30 columns: no droppable column is left, ids truncate last,
         // clamped to the budget — the rendered table never exceeds the
         // terminal even below the old 8-column id floor.
-        let out = solo_table(&rows).render(30, false);
+        let out = solo_table(&rows, false).render(30, false);
         assert!(out.contains('…'), "id column not truncated:\n{out}");
         assert!(
             !out.contains("insertion/n=1000"),
@@ -1268,7 +1384,7 @@ sort
                 comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
             },
         ];
-        let out = compare_table(&rows, "abc123").0.render(100, false);
+        let out = compare_table(&rows, "abc123", false).0.render(100, false);
         let added = out
             .lines()
             .find(|line| line.contains("new"))
@@ -1293,7 +1409,7 @@ sort
                 comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123");
+        let (table, cross) = compare_table(&rows, "abc123", false);
         let out = table.render(100, false);
         let expected = "\
 benchmark    │ time/iter  95% CI         │ Δ vs abc123    │ verdict   │ samples │ note
@@ -1319,7 +1435,7 @@ sort
                 comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123");
+        let (table, cross) = compare_table(&rows, "abc123", false);
         // Content width is 97 with the note column: at 80 the note column
         // drops instead of the id header collapsing to `benchma…`.
         let out = table.render(80, false);
@@ -1354,7 +1470,7 @@ sort
                 comparison: comparison(0.0, Verdict::Unchanged, CompareMode::ReplayInterleave),
             },
         ];
-        let (table, cross) = compare_table(&rows, "ab12");
+        let (table, cross) = compare_table(&rows, "ab12", false);
         let out = table.render(100, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ Δ vs ab12     │ verdict   │ samples
@@ -1432,7 +1548,13 @@ sort
             draws: Vec::new(),
         });
         let mut out = Vec::new();
-        report_ab(&mut out, &[downgraded, failed], ColorMode::Never).expect("render");
+        report_ab(
+            &mut out,
+            &[downgraded, failed],
+            TableOpts::default(),
+            ColorMode::Never,
+        )
+        .expect("render");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
             text.contains("inconclusive (unconfirmed): the fresh-process re-measurement disagreed"),
@@ -1449,7 +1571,7 @@ sort
 
         let clean = ab_table_rows(1.2, Verdict::Regressed);
         let mut out = Vec::new();
-        report_ab(&mut out, &[clean], ColorMode::Never).expect("render");
+        report_ab(&mut out, &[clean], TableOpts::default(), ColorMode::Never).expect("render");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
             !text.contains(':') || !text.lines().any(|l| l.starts_with("inconclusive (")),
@@ -1469,7 +1591,14 @@ sort
             comparison: cap,
         }];
         let mut out = Vec::new();
-        report_compare(&mut out, &rows, "abc123", ColorMode::Never).expect("render");
+        report_compare(
+            &mut out,
+            &rows,
+            "abc123",
+            TableOpts::default(),
+            ColorMode::Never,
+        )
+        .expect("render");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
             text.contains("inconclusive (cap): sampling hit the --max-time cap"),
@@ -1486,7 +1615,14 @@ sort
             },
         }];
         let mut out = Vec::new();
-        report_compare(&mut out, &rows, "abc123", ColorMode::Never).expect("render");
+        report_compare(
+            &mut out,
+            &rows,
+            "abc123",
+            TableOpts::default(),
+            ColorMode::Never,
+        )
+        .expect("render");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
             text.contains("†cross-session: the baseline binary is not cached"),
@@ -1590,7 +1726,7 @@ sort
                 comparison: comparison(1.0, Verdict::Regressed, CompareMode::ReplayInterleave),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123");
+        let (table, cross) = compare_table(&rows, "abc123", false);
         assert!(!cross, "no cross-session rows");
         let out = table.render(140, false);
         assert!(out.contains("inconclusive (cap)"), "{out}");
@@ -1741,7 +1877,7 @@ sort
             ),
             solo_row(meta("edge/boundary", &["edge"]), boundary),
         ];
-        let out = solo_table(&rows).render(120, false);
+        let out = solo_table(&rows, false).render(120, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ samples │ note
 ────────────┼───────────────────────┼─────────┼─────────────────
@@ -1771,7 +1907,7 @@ setup
             solo_row(meta("light", &["setup"]), light),
             solo_row(meta("boundary", &["edge"]), boundary),
         ];
-        let out = solo_table(&rows).render(120, false);
+        let out = solo_table(&rows, false).render(120, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ samples │ note
 ────────────┼───────────────────────┼─────────┼────────────────────────────
@@ -1790,7 +1926,7 @@ setup
         let mut shared = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
         shared.clone_share = Some(0.04);
         let rows = [solo_row(meta("setup/cheap", &["setup"]), shared)];
-        let out = solo_table(&rows).render(100, false);
+        let out = solo_table(&rows, false).render(100, false);
         assert!(!out.contains("note"), "note column visible:\n{out}");
         assert!(!out.contains("clone"), "annotation below threshold:\n{out}");
     }
@@ -1811,7 +1947,7 @@ setup
                 comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123");
+        let (table, cross) = compare_table(&rows, "abc123", false);
         let out = table.render(140, false);
         let insertion = out
             .lines()
@@ -1822,6 +1958,91 @@ setup
             "{out}"
         );
         assert!(cross, "footer requested");
+    }
+
+    #[test]
+    fn wide_columns_render_min_median_and_trimmed_share() {
+        // --wide adds min/median/trimmed% after the CI; the trimmed share
+        // is percent of the raw sample count the Tukey trim removed.
+        let mut spread = outcome(890.0, 885.0, 896.0, 60, Note::None);
+        spread.estimate.min = 880.0;
+        spread.estimate.median = 891.5;
+        spread.estimate.trimmed = 6;
+        let rows = [
+            solo_row(meta("sort/quick", &["sort"]), spread),
+            solo_row(
+                meta("plain", &[]),
+                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
+            ),
+        ];
+        let out = solo_table(&rows, true).render(120, false);
+        assert!(out.contains("min") && out.contains("median"), "{out}");
+        assert!(out.contains("trimmed%"), "{out}");
+        assert!(out.contains("880 ns") && out.contains("892 ns"), "{out}");
+        assert!(out.contains("10%"), "6 of 60 samples trimmed: {out}");
+        // Without the flag the columns stay absent.
+        let out = solo_table(&rows, false).render(120, false);
+        assert!(!out.contains("trimmed%"), "{out}");
+    }
+
+    #[test]
+    fn compare_wide_columns_cover_all_row_kinds() {
+        // Compared and added rows carry their estimates; removed rows
+        // have no candidate measurement and dash the wide columns.
+        let rows = vec![
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+            },
+            CompareRow::Added {
+                meta: meta("fresh_bench", &[]),
+                outcome: outcome(2_000.0, 1_900.0, 2_100.0, 12, Note::None),
+            },
+            CompareRow::Removed("sort/gone".to_owned()),
+        ];
+        let out = compare_table(&rows, "ab12", true).0.render(160, false);
+        assert!(out.contains("trimmed%"), "{out}");
+        let gone = out
+            .lines()
+            .find(|line| line.contains("sort/gone"))
+            .expect("removed row rendered");
+        // time, the three wide columns, delta, samples dash; the CI cell
+        // stays empty.
+        assert_eq!(gone.matches('—').count(), 6, "{gone}");
+        // A compared row renders its spread instead of dashes.
+        let quick = out
+            .lines()
+            .find(|line| line.contains("quick"))
+            .expect("compared row rendered");
+        assert!(quick.contains("890 ns"), "{quick}");
+    }
+
+    #[test]
+    fn dropped_columns_are_reported_for_the_notice() {
+        // At 40 columns the width policy sheds note, samples, and
+        // throughput; render_with_drops names them in table order for
+        // the stderr notice.
+        let rows = [
+            solo_row(
+                meta_tp("hash/sha256", &["hash"], Throughput::Bytes(65_536)),
+                outcome(100_000.0, 99_000.0, 101_000.0, 20, Note::Imprecise),
+            ),
+            solo_row(
+                meta("plain", &[]),
+                outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
+            ),
+        ];
+        let (_, dropped) = solo_table(&rows, false).render_with_drops(40, false);
+        assert_eq!(dropped, vec![
+            "throughput".to_owned(),
+            "samples".to_owned(),
+            "note".to_owned()
+        ]);
+        assert_eq!(
+            drop_notice(80, &["throughput".to_owned(), "samples".to_owned()]),
+            "note: table narrowed to 80 columns; dropped: throughput, samples"
+        );
     }
 
     #[test]
@@ -1880,7 +2101,7 @@ sort
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
         ];
-        let out = solo_table(&rows).render(120, false);
+        let out = solo_table(&rows, false).render(120, false);
         let expected = "\
 benchmark │ time/iter  95% CI        │               throughput │ samples │ note\n──────────┼──────────────────────────┼──────────────────────────┼─────────┼─────────\nplain     │    890 ns  [885..896]    │                        — │      60 │\nhash\n├─ elems  │     10 µs  [9.99..10.01] │              100 Melem/s │      20 │\n├─ sha256 │    100 µs  [99..101]     │ 625 MiB/s [618.8..631.3] │      20 │\n└─ tiny   │      0 ns  [0..0]        │                        — │       4 │ too fast";
         assert_eq!(out, expected);
@@ -1900,7 +2121,7 @@ benchmark │ time/iter  95% CI        │               throughput │ samples 
             },
             CompareRow::Removed("sort/gone".to_owned()),
         ];
-        let (table, cross) = compare_table(&rows, "ab12");
+        let (table, cross) = compare_table(&rows, "ab12", false);
         assert!(!cross, "no cross-session rows");
         let out = table.render(140, false);
         assert!(
