@@ -672,6 +672,22 @@ fn run_tests() -> i32 {
             "compare_annotates_baseline_config_mismatch",
             compare_annotates_baseline_config_mismatch,
         ),
+        (
+            "compare_bin_replays_from_the_given_path",
+            compare_bin_replays_from_the_given_path,
+        ),
+        (
+            "compare_bin_without_a_record_measures_solo",
+            compare_bin_without_a_record_measures_solo,
+        ),
+        (
+            "compare_bin_replays_positionally_when_the_baseline_plan_is_unreadable",
+            compare_bin_replays_positionally_when_the_baseline_plan_is_unreadable,
+        ),
+        (
+            "compare_and_compare_bin_conflict_is_a_usage_error",
+            compare_and_compare_bin_conflict_is_a_usage_error,
+        ),
         ("log_lists_the_recorded_runs", log_lists_the_recorded_runs),
         (
             "progress_lines_cover_every_bench_and_pair",
@@ -1491,6 +1507,109 @@ fn compare_annotates_baseline_config_mismatch() {
         "a same-config pair keeps the old shape: {comparison}"
     );
     assert!(!stdout(&out).contains("baseline config differs"));
+}
+
+/// `--compare-bin <path>`: an arbitrary binary by path. The warm run
+/// records this binary; the compare-bin run reaches the same bytes by
+/// path, so the fingerprint lookup pairs and the baseline replay
+/// workers spawn from the given path.
+fn compare_bin_replays_from_the_given_path() {
+    let ws = TempWorkspace::new("compare-bin");
+    assert_success(&ws.run(&["takes_n"]));
+    let exe = std::env::current_exe()
+        .expect("current exe")
+        .to_string_lossy()
+        .into_owned();
+    let out = ws.run(&["takes_n", "--compare-bin", &exe, "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(
+        doc["compare_baseline"].as_str().map(str::len),
+        Some(32),
+        "resolved baseline fingerprint: {doc}"
+    );
+    assert_eq!(doc["compare_baseline_label"], exe.as_str(), "{doc}");
+    let results = results_of(&doc);
+    assert_eq!(results.len(), 1, "positional filter selected one bench");
+    let comparison = &results[0]["comparison"];
+    assert_eq!(comparison["mode"], "replay_interleave", "{doc}");
+    // Side labels are the two fingerprint hexes; here both binaries are
+    // the same bytes, so the comparison is the no-op verdict.
+    assert_eq!(
+        comparison["baseline"].as_str().map(str::len),
+        Some(32),
+        "{doc}"
+    );
+    assert!(
+        comparison["verdict"] == "unchanged" || comparison["verdict"] == "inconclusive",
+        "{doc}"
+    );
+}
+
+/// A `--compare-bin` path whose fingerprint has no recorded run in this
+/// workspace cannot pair: the loaded fallback needs stored baseline
+/// samples, so the run warns and measures solo.
+fn compare_bin_without_a_record_measures_solo() {
+    let ws = TempWorkspace::new("compare-bin-cold");
+    std::fs::write(
+        ws.0.join("stranger.bin"),
+        b"not a bench binary this workspace ever ran",
+    )
+    .expect("write stranger");
+    let out = ws.run(&["takes_n", "--compare-bin", "stranger.bin", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert!(doc["compare_baseline"].is_null(), "solo run: {doc}");
+    let results = results_of(&doc);
+    assert_eq!(results.len(), 1, "positional filter selected one bench");
+    assert!(
+        results[0].get("comparison").is_none(),
+        "no baseline paired: {doc}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("measuring solo"), "{err}");
+    assert!(
+        err.contains("stranger.bin"),
+        "the warning names the path: {err}"
+    );
+}
+
+/// The baseline worker's plan index without a recorded plan: the
+/// candidate's index is the positional guess, and the hello handshake
+/// verifies the served id. A corrupt baseline `meta.json` therefore
+/// still replays (same binary, agreeing plan) instead of degrading.
+fn compare_bin_replays_positionally_when_the_baseline_plan_is_unreadable() {
+    let ws = TempWorkspace::new("compare-bin-noplan");
+    assert_success(&ws.run(&["takes_n"]));
+    std::fs::write(ws.run_dir().join("meta.json"), "corrupt meta")
+        .expect("corrupt the baseline meta");
+    let exe = std::env::current_exe()
+        .expect("current exe")
+        .to_string_lossy()
+        .into_owned();
+    let out = ws.run(&["takes_n", "--compare-bin", &exe, "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    let results = results_of(&doc);
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["comparison"]["mode"], "replay_interleave",
+        "the positional guess replayed: {doc}"
+    );
+    assert!(
+        doc.get("removed").is_none(),
+        "no baseline plan was readable, so no removed rows: {doc}"
+    );
+}
+
+/// `--compare` and `--compare-bin` name one baseline; both is a usage
+/// error.
+fn compare_and_compare_bin_conflict_is_a_usage_error() {
+    let ws = TempWorkspace::new("compare-bin-clash");
+    let out = ws.run(&["--compare", "latest", "--compare-bin", "whatever"]);
+    assert_eq!(out.status.code(), Some(2), "usage error exits 2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("only one of them"), "{err}");
 }
 
 fn log_lists_the_recorded_runs() {

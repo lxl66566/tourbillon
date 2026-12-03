@@ -37,6 +37,14 @@ Benchmark harness options:
 
   --compare <fp-prefix|latest>
                             Compare against a stored fingerprint
+  --compare-bin <path>      Compare against an arbitrary bench binary
+                            by path: the path is hashed to its
+                            fingerprint, the baseline's meta/results
+                            are read from history, and the baseline
+                            replay workers spawn from the path
+                            itself; with no recorded run of that
+                            fingerprint the run measures solo with
+                            a warning
   --no-replay               Force the cross-session loaded comparison even
                             when the baseline executable is cached
                             (restricted CI: no spawning cached binaries)
@@ -116,6 +124,13 @@ pub struct Cli {
     pub quiet: bool,
     /// `--compare <fp-prefix|latest>`.
     pub compare: Option<String>,
+    /// `--compare-bin <path>`: compare against an arbitrary bench
+    /// binary (a colleague's build, a released artifact). The path is
+    /// hashed to its fingerprint, the baseline's plan and results are
+    /// read from history under that fingerprint, and the baseline
+    /// replay workers spawn from the path itself. Implies compare
+    /// mode; mutually exclusive with `--compare`.
+    pub compare_bin: Option<String>,
     /// `--no-replay`: force the loaded cross-session comparison even when
     /// the baseline executable is cached.
     pub no_replay: bool,
@@ -173,6 +188,7 @@ impl Default for Cli {
             color: ColorMode::Auto,
             quiet: false,
             compare: None,
+            compare_bin: None,
             no_replay: false,
             no_fail_on_regressed: false,
             worker_env: Vec::new(),
@@ -241,6 +257,9 @@ where
             },
             Long("quiet") => cli.quiet = true,
             Long("compare") => cli.compare = Some(value(&mut parser, "--compare")?),
+            Long("compare-bin") => {
+                cli.compare_bin = Some(value(&mut parser, "--compare-bin")?);
+            },
             Long("no-replay") => cli.no_replay = true,
             Long("no-fail-on-regressed") => cli.no_fail_on_regressed = true,
             Long("worker-env") => {
@@ -320,6 +339,11 @@ where
         return Err(Error::Usage(
             "--list prints the registered ids and exits; it cannot write a JSON run document"
                 .to_owned(),
+        ));
+    }
+    if cli.compare.is_some() && cli.compare_bin.is_some() {
+        return Err(Error::Usage(
+            "--compare and --compare-bin name one baseline; pass only one of them".to_owned(),
         ));
     }
     Ok(cli)
@@ -647,6 +671,15 @@ mod tests {
         assert!(!Cli::default().no_fail_on_regressed);
         let cli = parse(&["--no-fail-on-regressed"]).expect("flag parses");
         assert!(cli.no_fail_on_regressed);
+    }
+
+    #[test]
+    fn compare_bin_parses_and_conflicts_with_compare() {
+        assert_eq!(Cli::default().compare_bin, None);
+        let cli = parse(&["--compare-bin", "/builds/old/bench"]).expect("path parses");
+        assert_eq!(cli.compare_bin.as_deref(), Some("/builds/old/bench"));
+        let msg = usage_error(&["--compare", "latest", "--compare-bin", "/x"]);
+        assert!(msg.contains("only one of them"), "{msg}");
     }
 
     #[test]

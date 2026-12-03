@@ -10,10 +10,11 @@
 //!   in dispatch order, independent of any run filter), `config_hash` (hex of the measurement
 //!   knobs), `compare_baseline` (label or `null`), `config`, `results`, and `environment_warnings`
 //!   (array, present only when the run-start census found something, DESIGN 3.1). Compare runs
-//!   carry `compare_baseline_label` (the user-facing `--compare` spec) and, when the baseline held
-//!   benches absent from the current plan, a `removed` array of baseline-only bench ids. Run
-//!   metadata mirrors `meta.json`; unlike the per-run file the document is the CI archive, so
-//!   results and comparisons carry their raw sample arrays (DESIGN 7.2).
+//!   carry `compare_baseline_label` (the user-facing `--compare` spec or `--compare-bin` path) and,
+//!   when the baseline held benches absent from the current plan, a `removed` array of
+//!   baseline-only bench ids. Run metadata mirrors `meta.json`; unlike the per-run file the
+//!   document is the CI archive, so results and comparisons carry their raw sample arrays (DESIGN
+//!   7.2).
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
 //!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
 //!   DESIGN 4.1).

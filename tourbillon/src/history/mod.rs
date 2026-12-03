@@ -515,6 +515,20 @@ impl History {
             .unwrap_or_default()
     }
 
+    /// Whether any run record exists under `fp`: a `meta.json` or a
+    /// stored result file in the run directory. `--compare-bin` uses
+    /// this to tell a binary the workspace never ran (warn and measure
+    /// solo — the loaded fallback needs the recorded samples) from a
+    /// recorded run whose plan and results can pair.
+    #[must_use]
+    pub fn has_run(&self, fp: &Fingerprint) -> bool {
+        if self.run_dir(fp).join("meta.json").is_file() {
+            return true;
+        }
+        std::fs::read_dir(self.run_dir(fp).join("results"))
+            .is_ok_and(|mut entries| entries.next().is_some())
+    }
+
     /// Resolve `--compare <fp-prefix|latest>` (DESIGN section 6.6).
     /// `latest` picks the run with the newest session end among runs that
     /// have a `meta.json`; a hex prefix must match exactly one run or the
@@ -1041,6 +1055,28 @@ mod tests {
             tracked_env: std::collections::BTreeMap::new(),
             git: None,
         }
+    }
+
+    #[test]
+    fn has_run_detects_a_recorded_run() {
+        let tree = TempTree::new();
+        let history = open_history(&tree);
+        let fp = Fingerprint(0x1111);
+        assert!(
+            !history.has_run(&fp),
+            "an unrecorded fingerprint has no run"
+        );
+        history.save_meta(&fp, &meta_for(fp, 1)).expect("save meta");
+        assert!(history.has_run(&fp), "a meta.json alone records the run");
+        // A meta.json can be lost while results survive: the results are
+        // the comparison substance, so they record the run too.
+        std::fs::remove_file(history.run_dir(&fp).join("meta.json")).expect("remove meta");
+        assert!(!history.has_run(&fp));
+        let key = bench_key("sort/quick");
+        history
+            .save_result(&fp, &key, &sample_result("sort/quick"))
+            .expect("save result");
+        assert!(history.has_run(&fp));
     }
 
     #[test]

@@ -943,7 +943,10 @@ fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
         bench_ids: inputs.bench_ids,
         config_hash: inputs.config_hash.to_hex(),
         compare_baseline: inputs.compare.map(|target| target.fp.to_hex()),
-        compare_baseline_label: cli.compare.clone(),
+        // Only a resolved comparison carries a label: a --compare-bin run
+        // that fell back to solo (no recorded run) must not name a
+        // baseline it is not comparing against.
+        compare_baseline_label: inputs.compare.map(|_| compare_label(cli).to_owned()),
         removed: inputs.removed,
         config: inputs.config,
         environment_warnings: inputs.environment_warnings,
@@ -1042,23 +1045,12 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // is a normal cold start — the run measures solo with a warning —
     // while an unmatched or ambiguous fingerprint prefix is a usage
     // error the user must fix.
-    let mut compare = match cli.compare.as_deref() {
-        Some(spec) => {
-            match compare_target(history.as_ref(), fp, exe.as_deref(), spec, cli.no_replay) {
-                Ok(target) => Some(target),
-                Err(err) if spec.eq_ignore_ascii_case("latest") => {
-                    eprintln!(
-                        "warning: no previous run to compare against ({err}); measuring solo"
-                    );
-                    None
-                },
-                Err(err) => {
-                    let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
-                    return 2;
-                },
-            }
+    let mut compare = match resolve_comparison(cli, history.as_ref(), fp, exe.as_deref()) {
+        Ok(target) => target,
+        Err(err) => {
+            let _ = report::report_error(&mut std::io::stderr(), &err, cli.color);
+            return 2;
         },
-        None => None,
     };
 
     // Run-start persistence (DESIGN sections 6.3-6.5): the in-progress
@@ -1234,13 +1226,10 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         let mut out = stdout.lock();
         let reported = if let Some(target) = &compare {
             // The header names what was compared against: the user-facing
-            // spec plus a fingerprint prefix, so an archived table row can
-            // be mapped back to the exact baseline run.
-            let label = format!(
-                "{} ({})",
-                cli.compare.as_deref().unwrap_or_default(),
-                &target.fp.to_hex()[..8]
-            );
+            // spec (`--compare` spec or `--compare-bin` path) plus a
+            // fingerprint prefix, so an archived table row can be mapped
+            // back to the exact baseline run.
+            let label = format!("{} ({})", compare_label(cli), &target.fp.to_hex()[..8]);
             report::report_compare(&mut out, &report_rows(&rows, &removed), &label, cli.color)
         } else {
             report::report_solo(&mut out, &rows, cli.color)
@@ -1482,8 +1471,18 @@ struct CompareTarget {
 
 impl CompareTarget {
     /// Baseline-side plan index for `id`, resolved against the recorded
-    /// baseline plan.
-    fn base_index(&self, id: &str) -> Option<usize> {
+    /// baseline plan. When the baseline recorded no plan at all (a
+    /// missing or unreadable `meta.json`), the candidate's own index
+    /// is returned as a positional guess: the worker `hello` handshake
+    /// names the bench each side serves, so a plan disagreement aborts
+    /// the pairing and downgrades to the loaded comparison instead of
+    /// mispairing two bodies — the guess can never pair wrong work.
+    /// A recorded plan that does not list `id` stays `None`, so an
+    /// edited plan falls back loudly instead of silently guessing.
+    fn base_index(&self, id: &str, cand_index: usize) -> Option<usize> {
+        if self.bench_ids.is_empty() {
+            return Some(cand_index);
+        }
         self.bench_ids.iter().position(|bench| bench == id)
     }
 }
@@ -1501,9 +1500,36 @@ struct RunInfoInputs<'a> {
     environment_warnings: Vec<String>,
 }
 
-/// Resolve `--compare <fp-prefix|latest>` into a [`CompareTarget`].
-/// Comparison needs the candidate's own identity, so a stateless run (no
-/// history or fingerprint) cannot compare.
+/// Resolve the run's comparison target from whichever flag named a
+/// baseline: `--compare-bin <path>` (an arbitrary binary by path) or
+/// `--compare <fp-prefix|latest>` (a stored run). `Ok(None)` measures
+/// solo — no flag, a cold-start `latest`, or a `--compare-bin` path with
+/// no recorded run; `Err` is reported by the caller with exit 2.
+fn resolve_comparison(
+    cli: &cli::Cli,
+    history: Option<&history::History>,
+    fp: Option<history::Fingerprint>,
+    exe: Option<&std::path::Path>,
+) -> Result<Option<CompareTarget>, Error> {
+    if let Some(bin) = cli.compare_bin.as_deref() {
+        return compare_bin_target(history, fp, exe, bin, cli.no_replay);
+    }
+    let Some(spec) = cli.compare.as_deref() else {
+        return Ok(None);
+    };
+    match compare_target(history, fp, exe, spec, cli.no_replay) {
+        Ok(target) => Ok(Some(target)),
+        Err(err) if spec.eq_ignore_ascii_case("latest") => {
+            eprintln!("warning: no previous run to compare against ({err}); measuring solo");
+            Ok(None)
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolve `--compare <fp-prefix|latest>` into a [`CompareTarget`]
+/// (DESIGN section 6.6). Comparison needs the candidate's own identity,
+/// so a stateless run (no history or fingerprint) cannot compare.
 fn compare_target(
     history: Option<&history::History>,
     fp: Option<history::Fingerprint>,
@@ -1531,6 +1557,73 @@ fn compare_target(
         cand_exe: cand_exe.to_owned(),
         cand_fp,
     })
+}
+
+/// Resolve `--compare-bin <path>`: compare against an arbitrary bench
+/// binary — a colleague's build, a released artifact — without
+/// hand-copying it into the cache. The path is hashed with the same
+/// volatile masking as the running executable, so the binary's own
+/// fingerprint names its recorded run; the baseline's plan and
+/// results are read from history under that fingerprint, and the
+/// baseline replay workers spawn from the path itself. Without a
+/// recorded run under that fingerprint the run measures solo with a
+/// warning: the loaded fallback pairs stored baseline samples against
+/// a fresh run, and only a recorded run has the samples. `--no-replay`
+/// downgrades to that loaded comparison exactly like with `--compare`.
+fn compare_bin_target(
+    history: Option<&history::History>,
+    fp: Option<history::Fingerprint>,
+    exe: Option<&std::path::Path>,
+    path: &str,
+    no_replay: bool,
+) -> Result<Option<CompareTarget>, Error> {
+    let Some((history, cand_fp)) = history.zip(fp) else {
+        return Err(Error::Compare(
+            "comparison requires a readable history and an executable fingerprint".into(),
+        ));
+    };
+    let Some(cand_exe) = exe else {
+        return Err(Error::Compare(
+            "comparison requires the running executable's path".into(),
+        ));
+    };
+    let path = std::path::Path::new(path);
+    let base_fp = history::hash_executable(path).map_err(|err| {
+        Error::Compare(format!(
+            "cannot fingerprint --compare-bin `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    if !history.has_run(&base_fp) {
+        eprintln!(
+            "warning: --compare-bin `{}` (fingerprint {}) has no recorded run in this workspace; \
+             measuring solo — run that binary here once to record its results, or name a stored \
+             run with --compare",
+            path.display(),
+            base_fp.to_hex()
+        );
+        return Ok(None);
+    }
+    Ok(Some(CompareTarget {
+        // The whole point of the flag: the baseline workers replay from
+        // the user's path, never from a cache copy the user would have
+        // to assemble by hand. The candidate side still measures this
+        // run's own binary.
+        exe: if no_replay { None } else { Some(path.to_owned()) },
+        bench_ids: history.run_bench_ids(&base_fp),
+        fp: base_fp,
+        cand_exe: cand_exe.to_owned(),
+        cand_fp,
+    }))
+}
+
+/// User-facing baseline label: the `--compare` spec or the
+/// `--compare-bin` path, whichever named the baseline.
+fn compare_label(cli: &cli::Cli) -> &str {
+    cli.compare
+        .as_deref()
+        .or(cli.compare_bin.as_deref())
+        .unwrap_or("")
 }
 
 /// Compare one bench against its stored baseline entry (DESIGN sections 5
@@ -1594,7 +1687,7 @@ fn compare_bench(
     let Some(base_exe) = &target.exe else {
         return Ok(loaded());
     };
-    let Some(base_index) = target.base_index(&meta.id) else {
+    let Some(base_index) = target.base_index(&meta.id, meta.index) else {
         eprintln!(
             "warning: baseline run does not list `{}` in its plan; falling back to a \
              cross-session comparison",
@@ -1759,8 +1852,9 @@ fn measure_bench(
     // stored baseline; a resumed outcome would pair two stored
     // records, so such a bench re-measures (DESIGN section 6.6).
     let loaded_compare = baseline.is_some()
-        && compare
-            .is_some_and(|target| target.exe.is_none() || target.base_index(&meta.id).is_none());
+        && compare.is_some_and(|target| {
+            target.exe.is_none() || target.base_index(&meta.id, meta.index).is_none()
+        });
     let mut stored_result: Option<history::StoredResult> = None;
     // Resume (DESIGN section 6.4): a stored result under the same
     // fingerprint and measurement config renders as cached;
@@ -2719,5 +2813,26 @@ mod tests {
         assert!(baseline_or_skip(Some(misfiled), &meta).is_none());
         // No stored record means no comparison, without warnings.
         assert!(baseline_or_skip(None, &meta).is_none());
+    }
+
+    #[test]
+    fn base_index_resolves_by_id_and_guesses_positionally_without_a_plan() {
+        let target = || CompareTarget {
+            fp: history::Fingerprint(0),
+            exe: None,
+            bench_ids: vec!["a".to_owned(), "b".to_owned()],
+            cand_exe: std::path::PathBuf::new(),
+            cand_fp: history::Fingerprint(0),
+        };
+        let recorded = target();
+        assert_eq!(recorded.base_index("a", 7), Some(0));
+        assert_eq!(recorded.base_index("b", 7), Some(1));
+        // A recorded plan that does not list the id falls back loudly.
+        assert_eq!(recorded.base_index("c", 7), None);
+        // Without a recorded plan the candidate's index is the positional
+        // guess, and the worker hello handshake guards it.
+        let mut no_plan = target();
+        no_plan.bench_ids.clear();
+        assert_eq!(no_plan.base_index("c", 7), Some(7));
     }
 }

@@ -14,7 +14,7 @@ sort
 └─ insertion   │    611 ns  [610..612]     │       4
 ```
 
-Compare runs insert `Δ vs <spec> (fp-prefix)` — the user-facing `--compare` argument plus a fingerprint prefix, so an archived table row maps back to the baseline run — and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (declaration syntax: [writing-benches.md](writing-benches.md)). The throughput cell prints the point rate, or a CI bracket when the rate's relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); `too_fast` entries print a dash, and entries without a declaration leave the column empty.
+Compare runs insert `Δ vs <spec> (fp-prefix)` — the user-facing `--compare` argument or `--compare-bin` path plus a fingerprint prefix, so an archived table row maps back to the baseline run — and a verdict column after time/iter, and a `throughput` column appears right after the CI when any bench declares work volume (declaration syntax: [writing-benches.md](writing-benches.md)). The throughput cell prints the point rate, or a CI bracket when the rate's relative half-width reaches 0.5% (`625 MiB/s [618.8..631.3]`); `too_fast` entries print a dash, and entries without a declaration leave the column empty.
 
 ### Note column
 
@@ -64,11 +64,12 @@ The confirmation machinery behind `unconfirmed` and `placement` is covered in [f
 
 Besides per-row warnings, a run that resumed at least one row ends with one stderr line after the reports — `N of M rows served from cache; --no-resume re-measures, --rerun <substr> picks rows` — so a fully-resumed run stays distinguishable from a fresh one even under `--quiet`, where the table and its per-row `cached` notes are suppressed. `meta.json` records the same count as `cached_rows` once the run completes.
 
+
 ## JSON document
 
 Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries:
 
-- Run metadata: fingerprint, `session_start`/`session_end`, `harness_version`, `toolchain` (null when not observable), `host` (`os`/`arch`), `argv` (with `--worker-env` values redacted like `meta.json`), `bench_ids` (the binary's full plan), `config` (including the measured `timer_resolution_ns`), `config_hash`, the resolved baseline fingerprint `compare_baseline` with the user-facing `compare_baseline_label` on compare runs, `removed` (baseline-only ids) when a compare run has them, and `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management.
+- Run metadata: fingerprint, `session_start`/`session_end`, `harness_version`, `toolchain` (null when not observable), `host` (`os`/`arch`), `argv` (with `--worker-env` values redacted like `meta.json`), `bench_ids` (the binary's full plan), `config` (including the measured `timer_resolution_ns`), `config_hash`, the resolved baseline fingerprint `compare_baseline` with the user-facing `compare_baseline_label` on compare runs (the `--compare` spec or `--compare-bin` path), `removed` (baseline-only ids) when a compare run has them, `environment_warnings` when the run-start environment census on Linux found unstable CPU frequency management.
 - Per-bench results with raw samples (`samples`: `iters`, `count`, and the raw untrimmed array `ns`) and provenance (`measured`/`cached`), each estimate's spread fields (`median_ns`, `mad_ns`, the raw extremes `min_ns`/`max_ns`, the Tukey-fenced extremes `fenced_lo_ns`/`fenced_hi_ns` — pytest-benchmark's `ld15iqr`/`hd15iqr`; the table keeps only time/CI, the extremes are JSON-only).
 - An optional `throughput` object per result: `unit` (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, and the rate CI `per_sec_lo`/`per_sec_hi`.
 - An optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries).
