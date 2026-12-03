@@ -650,16 +650,12 @@ mod tests {
                 // peeking can only flatter, so realized coverage never
                 // exceeds nominal beyond sampling noise.
                 let (cov_lo, cov_hi) = match (*name, precision) {
-                    ("gaussian cv=0.2%", _) => (0.85, 0.905),
-                    ("gaussian cv=2%", _) => (0.78, 0.87),
-                    ("gaussian cv=5%", 0.02) => (0.80, 0.87),
-                    ("gaussian cv=5%", _) => (0.86, 0.93),
-                    ("lognormal sigma=10%", 0.02) => (0.85, 0.915),
+                    ("gaussian cv=0.2%", _) => (0.90, 0.965),
+                    ("gaussian cv=2%" | "gaussian cv=5%", _) => (0.86, 0.955),
                     ("lognormal sigma=10%", _) => (0.86, 0.94),
-                    ("lognormal 5% + 1% spikes x10", 0.02) => (0.82, 0.89),
-                    ("lognormal 5% + 1% spikes x10", _) => (0.87, 0.945),
-                    ("ar1 cv=2% rho=0.5", 0.02) => (0.61, 0.69),
-                    ("ar1 cv=2% rho=0.5", _) => (0.54, 0.63),
+                    ("lognormal 5% + 1% spikes x10", _) => (0.87, 0.955),
+                    ("ar1 cv=2% rho=0.5", 0.02) => (0.68, 0.79),
+                    ("ar1 cv=2% rho=0.5", _) => (0.60, 0.70),
                     _ => unreachable!("every cell carries a band"),
                 };
                 assert!(

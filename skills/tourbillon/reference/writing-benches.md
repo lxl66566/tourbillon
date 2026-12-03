@@ -79,14 +79,14 @@ One entry per listed type, ids suffixed with the rendered type (`accumulate/u32`
 
 ## Sample floors: `min_samples`
 
-A body whose draws can land in distinct modes (bimodal channels, allocator warm-up) otherwise stops on whichever mode the first draws hit — that mode is itself stable, so 4-8 samples meet the precision target and the loop ends with a misleadingly tight CI naming one mode. A floor keeps the loop sampling toward the other modes; it costs wall time on every well-behaved run, so it is the author's opt-in:
+A body whose draws can land in distinct modes (bimodal channels, allocator warm-up) otherwise stops on whichever mode the first draws hit — that mode is itself stable, so 4-8 samples meet the precision target and the loop ends with a misleadingly tight CI naming one mode. A floor keeps the loop sampling toward the other modes; the solo default floor is 16, and a larger floor is the author's opt-in:
 
 ```rust
 #[tourbillon::bench(min_samples = 32)]
 fn bimodal_channel() { /* ... */ }
 ```
 
-- Attribute: `min_samples = <n>` on `#[bench]`. Programmatic: chain `.min_samples(n)` on a `BenchSpec`.
+- Attribute: `min_samples = <n>` on `#[bench]`. Programmatic: chain `.min_samples(n)` on a `BenchSpec`. A per-bench floor only raises the effective floor: `min_samples = 0` leaves it at the CLI's value, so disabling entirely is `--min-samples 0`'s job.
 - A/B pairs: chain `.min_pairs(n)` on the `AbPairSpec` — the same floor for the pair loop. There is no `--min-pairs` CLI flag.
 - The floor rides the binary fingerprint: changing it rebuilds and re-fingerprints the binary, so it re-measures without churning the stored `config_hash`. The CLI's `--min-samples N` combines with it by maximum and hashes into `config_hash` instead.
 - A floor is honest, not magic: on a bimodal body it may end `imprecise` (or `inconclusive (cap)`) at the budget rather than guessing one mode — that is the correct failure mode. The machinery: [fine-control.md](fine-control.md).

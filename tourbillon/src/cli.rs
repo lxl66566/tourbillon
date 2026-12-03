@@ -88,8 +88,11 @@ Benchmark harness options:
   --min-samples <n>         Floor on collected samples (solo) or pairs
                             (comparisons, A/B pairs) before the stopping
                             rules may stop; keeps sampling a multimodal
-                            body past a misleadingly tight CI
-                            (default 0, no floor)
+                            body past a misleadingly tight CI. The solo
+                            floor defaults to 16; an explicit 0 disables
+                            it, a larger value raises it. The pair floor
+                            follows an explicit flag only, so the solo
+                            default leaves pair stops untouched
   --share-threshold <pct>   Note-annotation threshold for the clone and kernel
                             share fields (default: 5%, 0 annotates every
                             measured share); analysis-only, never hashed into
@@ -144,6 +147,13 @@ pub const DEFAULT_CONFIRM_DRAWS: usize = 1;
 /// Upper bound on `--confirm-draws`: each draw costs about the first
 /// measurement plus two process spawns, so the count stays bounded.
 pub const MAX_CONFIRM_DRAWS: usize = 16;
+
+/// Default solo sample floor when `--min-samples` was not passed. A
+/// whole draw landing in one mode of a multimodal body meets the
+/// precision target on that mode alone; the floor holds the stop until
+/// 16 samples cover more than one batch. The pair loops keep their own
+/// stop semantics and adopt an explicit flag only.
+pub const DEFAULT_MIN_SAMPLES: usize = 16;
 
 /// Parsed command line: filters, measurement knobs, output options.
 ///
@@ -229,13 +239,16 @@ pub struct Cli {
     pub confidence: f64,
     /// `--noise-threshold <pct>` as a fraction (default 1%).
     pub noise_threshold: f64,
-    /// `--min-samples <n>`: global floor on collected samples (solo) or
-    /// pairs (comparisons, A/B pairs) before the stopping rules may
-    /// stop. Per-bench and per-pair floors ride the binary fingerprint;
-    /// the CLI floor combines with them by maximum. Measurement-
-    /// affecting: hashed into `config_hash` like the other knobs. 0
-    /// disables the floor.
-    pub min_samples: usize,
+    /// `--min-samples <n>`: floor on collected samples (solo) or pairs
+    /// (comparisons, A/B pairs) before the stopping rules may stop.
+    /// `None` when the flag was not passed: the solo floor then resolves
+    /// to `DEFAULT_MIN_SAMPLES`, while the pair loops keep their own stop
+    /// semantics. An explicit value applies to both paths, and an
+    /// explicit 0 disables the floor. Per-bench and per-pair floors ride
+    /// the binary fingerprint; the CLI floor combines with them by
+    /// maximum. Measurement-affecting: the resolved floor is hashed into
+    /// `config_hash` like the other knobs.
+    pub min_samples: Option<usize>,
     /// `--share-threshold <pct>` as a fraction (default 5%): the minimum
     /// clone/kernel share at which the note column annotates a row; the
     /// JSON document always carries the exact shares, and its header
@@ -302,7 +315,7 @@ impl Default for Cli {
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
-            min_samples: 0,
+            min_samples: None,
             share_threshold: crate::report::DEFAULT_SHARE_THRESHOLD,
             layout_copies: None,
             confirm_draws: None,
@@ -327,7 +340,7 @@ impl Cli {
             confidence: self.confidence,
             max_time_ns: crate::nanos_saturated(self.max_time),
             noise_threshold: self.noise_threshold,
-            min_samples: self.min_samples,
+            min_samples: self.min_samples.unwrap_or(DEFAULT_MIN_SAMPLES),
             timer: self.timer,
             timer_resolution_ns: 0,
         }
@@ -431,8 +444,10 @@ where
                 )?;
             },
             Long("min-samples") => {
-                cli.min_samples =
-                    parse_count("--min-samples", &value(&mut parser, "--min-samples")?)?;
+                cli.min_samples = Some(parse_count(
+                    "--min-samples",
+                    &value(&mut parser, "--min-samples")?,
+                )?);
             },
             Long("layout-copies") => {
                 let raw = value(&mut parser, "--layout-copies")?;
@@ -707,7 +722,10 @@ mod tests {
         assert_eq!(cli.precision, 0.02);
         assert_eq!(cli.confidence, 0.95);
         assert_eq!(cli.noise_threshold, 0.01);
-        assert_eq!(cli.min_samples, 0);
+        // Unset `--min-samples` leaves the Option empty; the solo floor
+        // default of 16 resolves inside measure_config.
+        assert_eq!(cli.min_samples, None);
+        assert_eq!(cli.measure_config().min_samples, 16);
         // The pair knobs resolve cost-adaptively when unset.
         assert_eq!(cli.share_threshold, crate::report::DEFAULT_SHARE_THRESHOLD);
         assert_eq!(cli.layout_copies, None);
@@ -837,14 +855,15 @@ mod tests {
     #[test]
     fn min_samples_forms() {
         let cli = parse(&["--min-samples", "32"]).expect("floor parses");
-        assert_eq!(cli.min_samples, 32);
+        assert_eq!(cli.min_samples, Some(32));
         assert_eq!(
             cli.measure_config().min_samples,
             32,
-            "the CLI floor rides MeasureConfig like the other measurement knobs"
+            "an explicit floor rides MeasureConfig like the other measurement knobs"
         );
         let cli = parse(&["--min-samples", "0"]).expect("0 disables");
-        assert_eq!(cli.min_samples, 0);
+        assert_eq!(cli.min_samples, Some(0));
+        assert_eq!(cli.measure_config().min_samples, 0);
         let msg = usage_error(&["--min-samples", "x"]);
         assert!(msg.contains("non-negative integer"), "{msg}");
     }

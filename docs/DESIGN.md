@@ -116,49 +116,49 @@ Accumulator: Welford mean/variance of per-iteration times `x_i = sample_ns[i] / 
 Stopping rules, checked after each batch (batch_len = 4 pairs minimum, chosen so the t-distribution is defined):
 
 1. Degenerate: all samples within one measured timer tick → report `too_fast` (suggest `--slice` smaller, larger `iters` handled automatically by the probe). Checked before the precision rule: a quantized constant sample set carries zero variance, and its zero-width CI would otherwise pass the precision rule as false confidence.
-2. Precision reached: CI half-width / mean < target precision (default 2%, `--precision`), evaluated on the doubling schedule. A zero half-width (zero sample variance) never satisfies the rule — the clock cannot resolve the body's noise — so the loop samples on to the cap.
+2. Precision reached: CI half-width / mean < target precision (default 2%, `--precision`), evaluated on the doubling schedule. The solo stop waits until at least 16 samples are collected — the default floor, raised by `--min-samples N` or a bench's `min_samples` attribute, disabled by an explicit `--min-samples 0` — because a whole draw landing in one mode of a multimodal body meets the precision target on that mode alone; the comparison loops keep their own stop semantics and adopt an explicit `--min-samples` only. A zero half-width (zero sample variance) never satisfies the rule — the clock cannot resolve the body's noise — so the loop samples on to the cap.
 3. Hard cap: wall time > `--max-time` (default 10 s per benchmark) or samples > 100_000 → report as `imprecise` with whatever CI was achieved. The budget counts the samples plus the stopping checks' own analysis time, so the cap bounds the whole loop. Under `--timer cpu` the samples carry CPU time, so a parallel wall window spanning the whole run — probe included, whose rounds size by CPU cost and can stretch far in wall time — keeps the cap a wall bound on wait-dominated bodies. Never silently pretend confidence.
 
-Confidence level default 95% (`--confidence`), used by all CIs. The CI is a t-interval over the trimmed sample set (Tukey 1.5×IQR fences, symmetric trim, floor of IQR ≥ one measured timer tick scaled to per-iteration units, tick / iters, against resolution degeneracy — tango's guard; the per-sample tick is what the clock quantizes a whole sample batch by, so at large iteration counts the floor shrinks with it and outlier trimming stays active). Outlier trimming is on by default; raw untrimmed samples are always persisted, and the estimate records how many samples were trimmed, the raw extremes (min/max, hyperfine's honesty signal: the minimum is the least-contaminated single wall-clock number), and the Tukey-fenced extremes (pytest-benchmark's ld15iqr/hd15iqr: the lowest/highest sample inside the fences, robust against the outliers the mean discards).
+Confidence level default 95% (`--confidence`), used by all CIs. The CI is a t-interval over the trimmed sample set (Tukey 1.5×IQR fences, symmetric trim, floor of IQR ≥ one measured timer tick scaled to per-iteration units, tick / iters, against resolution degeneracy — tango's guard; the per-sample tick is what the clock quantizes a whole sample batch by, so at large iteration counts the floor shrinks with it and outlier trimming stays active). Outlier trimming is on by default and engages only above 16 samples: fences on a handful of values are unstable, so short runs keep every sample in the kept set, mirroring the pair path's 16-pair trim minimum. Raw untrimmed samples are always persisted, and the estimate records how many samples were trimmed, the raw extremes (min/max, hyperfine's honesty signal: the minimum is the least-contaminated single wall-clock number), and the Tukey-fenced extremes (pytest-benchmark's ld15iqr/hd15iqr: the lowest/highest sample inside the fences, robust against the outliers the mean discards, and reported from the fences at every sample count).
 
 For sub-microsecond functions the per-iteration estimate uses the mean over samples (batch means are already per-iter normalized), and the reported estimate is the trimmed mean; median and MAD are reported alongside as robustness signals.
 
-What the interval covers under sequential stopping. The precision rule peeks at the growing sample at every doubling checkpoint (4, 8, 16, ... samples), so the reported CI is conditional on the stopping rule: a rule that watches one growing sample stops preferentially on samples that happen to look tight, and the interval then covers less often than its nominal level. tourbillon's own fixed-seed Monte-Carlo simulation measures the effect against the production stopping logic (the harness is test-gated in `src/engine/sim.rs`, its replays parity-pinned to the production loops); every number below is a 95%-nominal CI over 1500 trials of a 1 µs body with 1 ms slices on a 20 ns-tick clock.
+What the interval covers under sequential stopping. The precision rule peeks at the growing sample at every doubling checkpoint (4, 8, 16, ... samples), so the reported CI is conditional on the stopping rule: a rule that watches one growing sample stops preferentially on samples that happen to look tight, and the interval then covers less often than its nominal level. tourbillon's own fixed-seed Monte-Carlo simulation measures the effect against the production stopping logic (the harness is test-gated in `src/engine/sim.rs`, its replays parity-pinned to the production loops); every number below is a 95%-nominal CI over 1500 trials of a 1 µs body with 1 ms slices on a 20 ns-tick clock, replayed with the sample floor off (`--min-samples 0`) so the floor itself stays a separate decision below.
 
 | noise model (per-sample, multiplicative) | precision | CI coverage of stopped runs | mean samples | stops with trimmed samples | coverage among untrimmed stops |
 |---|---|---|---|---|---|
-| gaussian cv 0.2% (quiet bench) | 2% and 1% (identical) | 87.7% | 4 | 21% | 95.2% |
-| gaussian cv 2% | 2% | 83.3% | 8 | 32% | 92.6% |
-| gaussian cv 2% | 1% | 81.5% | 20 | 41% | 90.5% |
-| gaussian cv 5% | 2% | 83.2% | 29 | 43% | 92.0% |
-| gaussian cv 5% | 1% | 89.6% | 121 | 62% | 92.8% |
-| lognormal sigma 10% | 2% | 88.1% | 120 | 70% | 91.4% |
-| lognormal sigma 10% | 1% | 89.9% | 509 | 98% | 95.8% |
-| lognormal 5% + 1% spikes x10 | 2% | 85.0% | 30 | 60% | 91.4% |
-| lognormal 5% + 1% spikes x10 | 1% | 90.7% | 122 | 90% | 95.5% |
-| AR(1) cv 2%, rho 0.5 (drift) | 2% | 64.7% | 6 | 29% | 72.5% |
-| AR(1) cv 2%, rho 0.5 (drift) | 1% | 58.5% | 17 | 36% | 65.2% |
+| gaussian cv 0.2% (quiet bench) | 2% and 1% (identical) | 95.3% | 4 | 0% | 95.3% |
+| gaussian cv 2% | 2% | 93.0% | 8 | 0% | 93.0% |
+| gaussian cv 2% | 1% | 89.2% | 24 | 19% | 90.1% |
+| gaussian cv 5% | 2% | 89.9% | 33 | 31% | 91.2% |
+| gaussian cv 5% | 1% | 92.2% | 125 | 61% | 93.1% |
+| lognormal sigma 10% | 2% | 90.5% | 124 | 69% | 91.7% |
+| lognormal sigma 10% | 1% | 90.3% | 512 | 98% | 95.8% |
+| lognormal 5% + 1% spikes x10 | 2% | 91.2% | 34 | 50% | 90.5% |
+| lognormal 5% + 1% spikes x10 | 1% | 92.9% | 126 | 89% | 95.0% |
+| AR(1) cv 2%, rho 0.5 (drift) | 2% | 73.5% | 7 | 0% | 73.5% |
+| AR(1) cv 2%, rho 0.5 (drift) | 1% | 65.9% | 20 | 11% | 65.6% |
 
 Findings:
 
-- Two mechanisms eat the nominal level. The peeking stops on variance flukes (among untrimmed stops the interval still falls a little short of nominal on iid models), and the Tukey trim on small stops carries more: at a 4-sample stop a sample outside the fences leaves a two- or three-sample kept set whose mean is biased toward the cluster — on the quiet bench, which always stops on the first batch, the untrimmed stops cover at 95.2% while the 21% of runs that trimmed cover far less. The comparison path already guards this with its 16-pair trim minimum; the solo path trims at every size, a decision candidate below.
-- Tightening `--precision` alone does not repair coverage (gaussian cv 2%: 83.3% at 2% versus 81.5% at 1%): what a tighter target buys is a smaller error on the mean, never a more honest interval.
-- Drift dominates everything else: the AR(1) cell covers 65% at 2% and 59% at 1% even though its stationary cv matches the quiet cases — the process wanders away from any single mean, and no interval over one run can chase it. `halves_ratio` is the visible signal for exactly this, and the drift-cancelling comparison interleave is the mitigation.
-- Wall-time cost on well-behaved benches is untouched by the pathology: the quiet bench stops on the first batch, and cv 2% stops at 8 samples at the default precision and 20 at the publish-grade one — the sequential rule keeps its core speed advantage in every cell above.
+- The peeking is the remaining coverage-eating mechanism: the rule stops preferentially on samples that happen to look tight, and among untrimmed stops the interval still falls a little short of nominal on iid models. The trim no longer contributes: a stop at or below 16 samples keeps every sample in the kept set (the small-n trim guard, shared with the pair path), so a short stop's mean is unbiased — the quiet bench, which always stops on the first batch, holds nominal coverage exactly.
+- Tightening `--precision` alone does not repair coverage (gaussian cv 2%: 93.0% at 2% versus 89.2% at 1%): what a tighter target buys is a smaller error on the mean, never a more honest interval.
+- Drift dominates everything else: the AR(1) cell covers 74% at 2% and 66% at 1% even though its stationary cv matches the quiet cases — the process wanders away from any single mean, and no interval over one run can chase it. `halves_ratio` is the visible signal for exactly this, and the drift-cancelling comparison interleave is the mitigation.
+- Wall-time cost on well-behaved benches stays cheap: the default floor of 16 holds only the earliest stops (the quiet bench collects 16 instead of 4; cv 2% at 1% keeps its 24), and the sequential rule keeps its core speed advantage in every cell above.
 
 Decisions weighed by the same simulation at the publish-grade precision (1%):
 
 | rule (cv 2% / lognormal 10% cells) | coverage | mean samples (cv 2%) | mean samples (lognormal) |
 |---|---|---|---|
-| shipped (checks from 4 samples) | 81.5% / 89.9% | 20 | 509 |
-| + floor 8 | 85.9% / 90.3% | 22 | 512 |
-| + floor 16 | 89.2% / 90.3% | 23 | 512 |
+| no floor (checks from 4 samples, `--min-samples 0`) | 89.2% / 90.3% | 24 | 512 |
+| + floor 8 | 90.3% / 90.3% | 25 | 512 |
+| + floor 16 (the shipped solo default) | 91.7% / 90.3% | 26 | 512 |
 | empirical-Bernstein bound (Maurer-Pontil form, plug-in variance and range, checked at every checkpoint) | 99.9% / 99.9% | 149 | 2048 |
-| pilot-then-discard (8-sample pilot sizes a fresh t-interval) | 91.5% / 89.5% | 31 | 569 |
+| pilot-then-discard (8-sample pilot sizes a fresh t-interval) | 93.4% / 89.5% | 31 | 569 |
 
-- A minimum-sample floor on the shipped doubling schedule (the checkpoint schedule is unchanged; the floor gates the stop itself) is the cheap repair: floor 16 buys +7.7 points on the cv 2% bench for 3 extra mean samples (23 versus 20) and floor 8 buys +4.4 for 2, and it is inert where runs already stop late (lognormal: +0.4). It is recorded as a follow-up decision, not shipped with this round.
-- The empirical-Bernstein confidence sequence restores nominal coverage (conservatively, 99.9%) but its sample bill is 7.4x on cv 2% and 4x on the lognormal bench — rejected at `--precision <= 1`: the floor delivers most of the coverage at almost none of the cost.
-- Pilot-then-discard lands between (91.5% at 1.5x samples): better than shipped, still under nominal because the pilot's own 8-sample variance estimate sizes the second stage noisily. The earlier rejection stands: it forfeits early stopping on obvious answers, and the floor now dominates it on both axes.
+- A minimum-sample floor on the shipped doubling schedule (the checkpoint schedule is unchanged; the floor gates the stop itself) is the cheap repair: floor 16 buys +2.5 points on the cv 2% bench over the unfloored rule for 2 extra mean samples (26 versus 24) and is inert where runs already stop late (lognormal: +0.0). It ships as the solo default; `--min-samples 0` opts out, and the comparison loops keep their own stop semantics.
+- The empirical-Bernstein confidence sequence restores nominal coverage (conservatively, 99.9%) but its sample bill is 6.2x on cv 2% and 4x on the lognormal bench — rejected at `--precision <= 1`: the floor delivers most of the coverage at almost none of the cost.
+- Pilot-then-discard lands between (93.4% on the cv 2% bench at 31 samples, 1.2x the floored rule, but 89.5% on the lognormal): the pilot's own 8-sample variance estimate sizes the second stage noisily, and it forfeits early stopping on obvious answers — the quiet bench pays a pilot plus a fresh batch on every run. The earlier rejection stands.
 
 For publish-grade work the recommended discipline stays `--precision 1` — for the smaller error on the mean — plus, for comparisons, the confirmation draw (5.3), which settles change verdicts on a second, stopping-independent measurement, and a drifting solo bench (`halves_ratio` far from 1) is treated as unmeasured until the machine settles.
 
@@ -283,7 +283,7 @@ Hash choice rationale: false-hit prevention is structural (identical bytes ⇒ i
 ### 6.2 Keys
 
 - `fingerprint`: identity of the executable (section 6.1).
-- `config_hash`: xxh3-128 of the measurement-affecting knobs the user requested (slice, precision, confidence, max-time, noise threshold, and the timer choice — wall versus CPU time changes what the numbers mean, so switching it re-measures instead of resuming the other clock's records). Analysis-only knobs (color, verbosity, output paths) are excluded, and so are all host facts: the measured `timer_resolution_ns` and the default slice a coarse clock raises are recorded in `meta.json` instead, so re-measuring the clock never invalidates cached results. Changing a requested measurement knob ⇒ re-measure; changing an analysis knob ⇒ recompute from stored raw samples.
+- `config_hash`: xxh3-128 of the measurement-affecting knobs the user requested (slice, precision, confidence, max-time, noise threshold, sample floor, and the timer choice — wall versus CPU time changes what the numbers mean, so switching it re-measures instead of resuming the other clock's records). Analysis-only knobs (color, verbosity, output paths) are excluded, and so are all host facts: the measured `timer_resolution_ns` and the default slice a coarse clock raises are recorded in `meta.json` instead, so re-measuring the clock never invalidates cached results. Changing a requested measurement knob ⇒ re-measure; changing an analysis knob ⇒ recompute from stored raw samples.
 - `bench_key`: xxh3-128 hex of the canonical bench id (`group/subgroup/.../function/value`), used as a filename so user strings never touch the filesystem (criterion's sanitization bugs are structurally impossible).
 
 ### 6.3 Storage layout

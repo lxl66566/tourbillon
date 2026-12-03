@@ -200,9 +200,11 @@ impl BenchSpec {
     /// is itself stable, so 4-8 samples meet the precision target and
     /// the loop ends with a misleadingly tight CI before the other modes
     /// are ever sampled. The floor keeps the loop sampling toward them;
-    /// it costs wall time on every well-behaved run, so it is the
-    /// author's opt-in, not a default. Combines with the CLI
-    /// `--min-samples` floor by maximum, and rides the binary
+    /// it costs wall time on every well-behaved run, so raising it above
+    /// the CLI's default floor is the author's opt-in. The floor only
+    /// raises the effective floor: 0 leaves it at the CLI's value, so
+    /// disabling entirely is the CLI's `--min-samples 0`. Combines with
+    /// the CLI `--min-samples` floor by maximum, and rides the binary
     /// fingerprint: changing it rebuilds and re-fingerprints the binary,
     /// so no `config_hash` churn. The cap is not floored — the loop
     /// still exits `imprecise` when the budget runs out under the floor.
@@ -2321,10 +2323,13 @@ fn run_ab_pairs(
             continue;
         }
         let item_started = Instant::now();
-        // Effective pair floor: the CLI's global floor raised by the
-        // pair's own opt-in (which rides the binary fingerprint).
+        // Effective pair floor: an explicit `--min-samples` value raised
+        // by the pair's own opt-in (which rides the binary fingerprint).
+        // The CLI default solo floor resolves inside measure_config and
+        // stops at the solo loop: the pair path keeps its own stop
+        // semantics, so only a flag the user passed reaches it.
         let mut pair_cfg = *cfg;
-        pair_cfg.min_samples = pair_cfg.min_samples.max(min_pairs.unwrap_or(0));
+        pair_cfg.min_samples = cli.min_samples.unwrap_or(0).max(min_pairs.unwrap_or(0));
         // Requested copy count and whether an explicit knob set it:
         // the adaptive resolution never adjusts an explicit value.
         let request = layout_copies
@@ -2412,11 +2417,12 @@ fn measure_bench(
     compare: Option<&CompareTarget>,
     layout_pad: &mut engine::LayoutPadRng,
 ) -> Result<BenchRow, Error> {
-    // Effective sample floor of this bench: the CLI's global floor raised
+    // Effective sample floor of this bench: the CLI's resolved floor raised
     // by the bench's own opt-in, which rides the binary fingerprint and
-    // never enters the config hash. The raised floor covers the row's
-    // comparison too — the comparison pair loop samples the same body,
-    // so a multimodal body needs the floor on both sides.
+    // never enters the config hash. The pair loop below builds its own
+    // floor from the explicit flag and the bench opt-in: the CLI default
+    // resolves for the solo loop only.
+    let bench_min_samples = bench.min_samples;
     let cfg = bench_measure_config(cfg, bench.min_samples);
     // Selection is past, so the deferred throughput can resolve
     // safely: only measured or reported benches evaluate their
@@ -2493,6 +2499,18 @@ fn measure_bench(
     let mut baseline_iters = 0;
     if let (Some(target), Some(stored)) = (compare, baseline.as_ref()) {
         baseline_iters = stored.outcome.samples.iters;
+        // Comparison pair-loop floor: an explicit `--min-samples` value
+        // raised by the bench's own opt-in (the comparison samples the
+        // same body). The CLI default solo floor resolves inside
+        // measure_config and stops at the solo loop, so the pair path
+        // keeps its own stop semantics.
+        let pair_cfg = MeasureConfig {
+            min_samples: cli
+                .min_samples
+                .unwrap_or(0)
+                .max(bench_min_samples.unwrap_or(0)),
+            ..cfg
+        };
         // A tracking run comparing against a baseline recorded under
         // different tracked values: the pairing still happens (the
         // user asked for this baseline), but the crossing is named.
@@ -2515,7 +2533,7 @@ fn measure_bench(
             &meta,
             &outcome,
             stored,
-            &cfg,
+            &pair_cfg,
             &cli.worker_env,
             layout_pad,
             cli.confirm_draws.unwrap_or(cli::DEFAULT_CONFIRM_DRAWS),

@@ -42,10 +42,12 @@ use syn::{
 /// - `min_samples = <n>`: floor on collected samples before the sequential precision rule may stop
 ///   the sampling loop. A multimodal body (bimodal channels, allocator warm-up) otherwise stops on
 ///   whichever mode the first draws land in, reporting a misleadingly tight CI; the floor keeps the
-///   loop sampling toward the other modes at the cost of wall time on every well-behaved run, so it
-///   is the author's opt-in. Combines with the CLI `--min-samples` floor by maximum and rides the
-///   binary fingerprint: changing it re-measures, without config-hash churn. The cap is not floored
-///   — the loop still exits `imprecise` when the budget runs out under the floor
+///   loop sampling toward the other modes at the cost of wall time on every well-behaved run, so
+///   raising it above the CLI default is the author's opt-in. The floor only raises the effective
+///   floor — `min_samples = 0` leaves it at the CLI's value, so disabling entirely is the CLI's
+///   `--min-samples 0`. Combines with the CLI `--min-samples` floor by maximum and rides the binary
+///   fingerprint: changing it re-measures, without config-hash churn. The cap is not floored — the
+///   loop still exits `imprecise` when the budget runs out under the floor
 ///
 /// A throughput expression may reference the parameter of an `args` bench (`bytes = 4 * n`) or
 /// the type parameter of a `types` bench (`bytes = size_of::<T>() as u64`): it is evaluated per

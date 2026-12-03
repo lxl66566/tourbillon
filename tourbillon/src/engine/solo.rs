@@ -21,6 +21,13 @@ pub(super) const BATCH_LEN: usize = 4;
 /// Hard cap on sample count (DESIGN section 4.2).
 const MAX_SAMPLES: usize = 100_000;
 
+/// Tukey trimming on the per-iteration samples engages only above this
+/// many samples: fences on a handful of values are unstable, so short
+/// runs keep every sample. The gate is strictly greater-than, mirroring
+/// the pair path's trim minimum, so a stop at exactly this many samples
+/// uses the raw samples.
+const TRIM_MIN_SAMPLES: usize = 16;
+
 /// Iteration-count ceiling for the clone-cost probe (DESIGN section 4.4):
 /// a clone below timer resolution drives the doubling search to its own
 /// saturation point, and one capped batch still resolves per-clone
@@ -173,12 +180,15 @@ pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> B
     }
 }
 
-/// Trimmed point estimate and t-interval over per-iteration times (DESIGN
-/// section 4.2), plus the raw and Tukey-fenced sample extremes. Returns
-/// the estimate and the kept (post-trim) sample count; raw untrimmed
-/// samples stay with the caller. `iqr_floor_ns` is the measured timer
-/// tick scaled to per-iteration units (tick / iters), so sub-resolution
-/// noise on constant samples cannot collapse the Tukey fences.
+/// Trimmed point estimate and t-interval over per-iteration times, plus
+/// the raw and Tukey-fenced sample extremes. Returns the estimate and
+/// the kept (post-trim) sample count; raw untrimmed samples stay with
+/// the caller. `iqr_floor_ns` is the measured timer tick scaled to
+/// per-iteration units (tick / iters), so sub-resolution noise on
+/// constant samples cannot collapse the Tukey fences. The trim engages
+/// only above `TRIM_MIN_SAMPLES` samples; below that every sample stays
+/// in the kept set, while the fenced extremes still follow the fences
+/// at every size.
 pub(super) fn estimate(
     ns: &[u64],
     iters: u64,
@@ -187,7 +197,11 @@ pub(super) fn estimate(
 ) -> (Estimate, usize) {
     let mut per_iter: Vec<f64> = ns.iter().map(|&t| t as f64 / iters as f64).collect();
     per_iter.sort_by(f64::total_cmp);
-    let (lo, hi) = stats::tukey_trim(&per_iter, iqr_floor_ns);
+    let (lo, hi) = if per_iter.len() > TRIM_MIN_SAMPLES {
+        stats::tukey_trim(&per_iter, iqr_floor_ns)
+    } else {
+        (0, per_iter.len())
+    };
     let kept = &per_iter[lo..hi];
     // Raw and fenced extremes (ld15iqr/hd15iqr): computed from the
     // already-sorted full set, so trimming and extremes share the fences.
@@ -430,25 +444,55 @@ mod tests {
     #[test]
     fn iqr_floor_scales_down_by_the_iteration_count() {
         // 5000 executions per sample on a 20 ns-tick clock: one sample
-        // tick is 0.004 ns/iter. Eight constant 15000 ns samples plus
-        // one 4x outlier: the scaled floor keeps the fences tight and
-        // the outlier is trimmed.
-        let ns: Vec<u64> = [15_000; 8]
+        // tick is 0.004 ns/iter. Seventeen constant 15000 ns samples
+        // plus one 4x outlier (a set above the trim guard so the fences
+        // run): the scaled floor keeps the fences tight and the outlier
+        // is trimmed.
+        let ns: Vec<u64> = [15_000; 17]
             .iter()
             .copied()
             .chain(std::iter::once(60_000))
             .collect();
         let (est, kept) = estimate(&ns, 5_000, 0.95, 20.0 / 5_000.0);
-        assert_eq!(kept, 8);
+        assert_eq!(kept, 17);
         assert_eq!(est.trimmed, 1);
         assert_close(est.mean, 3.0, 1e-12);
         assert_eq!(est.fenced_hi, 3.0);
         // The unscaled per-sample tick widens the fences to +-30 ns/iter
         // and keeps the outlier.
         let (est, kept) = estimate(&ns, 5_000, 0.95, 20.0);
-        assert_eq!(kept, 9);
+        assert_eq!(kept, 18);
         assert_eq!(est.trimmed, 0);
         assert_eq!(est.fenced_hi, 12.0);
+    }
+
+    #[test]
+    fn trim_waits_for_the_sample_count() {
+        // Fences on a handful of values are unstable, so the trim
+        // engages only above 16 samples: at exactly 16 the outlier
+        // stays in the kept set (and the estimate), at 17 the fences
+        // remove it. The fenced extremes follow the fences at every
+        // size.
+        let below: Vec<u64> = [1_000; 15]
+            .iter()
+            .copied()
+            .chain(std::iter::once(5_000))
+            .collect();
+        let (est, kept) = estimate(&below, 1, 0.95, 0.0);
+        assert_eq!(kept, 16);
+        assert_eq!(est.trimmed, 0);
+        assert_eq!(est.mean, 1_250.0);
+        assert_eq!(est.fenced_hi, 1_000.0);
+        let above: Vec<u64> = [1_000; 16]
+            .iter()
+            .copied()
+            .chain(std::iter::once(5_000))
+            .collect();
+        let (est, kept) = estimate(&above, 1, 0.95, 0.0);
+        assert_eq!(kept, 16);
+        assert_eq!(est.trimmed, 1);
+        assert_close(est.mean, 1_000.0, 1e-12);
+        assert_eq!(est.fenced_hi, 1_000.0);
     }
 
     #[test]

@@ -2916,9 +2916,10 @@ fn confirm_draws_knob_runs_and_lists_every_requested_draw() {
 }
 
 /// The `--min-samples` floor through the full CLI-to-JSON path: the
-/// global floor covers the solo sampling loop (a bench's raw sample
-/// count) and the pair loop (the record's pair count) — both loops
-/// otherwise stop at the first batch of four on a tight body.
+/// explicit floor covers the solo sampling loop (a bench's raw sample
+/// count) and the pair loop (the record's pair count) — an explicit 8
+/// replaces the solo default floor of 16, and both loops otherwise
+/// stop early on a tight body.
 fn min_samples_floor_covers_solo_and_pair_loops() {
     let ws = TempWorkspace::new("min-samples");
     let out = ws.run(&["ab/asym", "--min-samples", "8", "--json", "-"]);
@@ -2932,8 +2933,8 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
         asym["pairs"].as_u64().expect("pairs") >= 8,
         "the pair floor holds the verdict stops: {asym}"
     );
-    // The solo sampling loop of the same run keeps sampling too: the
-    // arms' tight bodies would otherwise stop at four samples.
+    // The solo sampling loop of the same run keeps sampling past the
+    // first batch too: the floor of 8 gates the arms' precision stop.
     for id in ["ab/asym/candidate", "ab/asym/baseline"] {
         let result = result_by_id(&doc, id);
         assert!(
@@ -2941,7 +2942,8 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
             "the solo floor holds the precision stop: {result}"
         );
     }
-    // Without the flag both loops keep their one-batch stops.
+    // Without the flag the pair loop keeps its one-batch stop: the solo
+    // default floor of 16 leaves the pair stop semantics untouched.
     let out = ws.run(&["ab/asym", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
@@ -2949,7 +2951,7 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
     assert_eq!(
         asym["pairs"].as_u64().expect("pairs"),
         4,
-        "the default floor stays unset (first check at the batch of four): {asym}"
+        "the default solo floor leaves the pair stops at the batch of four: {asym}"
     );
 }
 
