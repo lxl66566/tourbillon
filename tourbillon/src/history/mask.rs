@@ -1,4 +1,4 @@
-//! PE/ELF/Mach-O volatile-field masking (DESIGN section 6.1).
+//! PE/ELF/Mach-O volatile-field masking.
 //!
 //! Masked fields are outside executed code, so masking can only produce
 //! false misses (re-measure), never false hits. Truncated or malformed
@@ -9,9 +9,9 @@
 ///
 /// PE: COFF `TimeDateStamp` (file offset `e_lfanew + 8`), every
 /// debug-directory entry `TimeDateStamp`, and the CodeView `RSDS` GUID
-/// (research-verified; `docs/research/cache-identity.md` section 1.2).
-/// ELF: nothing (`.note.gnu.build-id` is content-derived). Mach-O: the
-/// 16-byte `LC_UUID` payload, in every architecture slice of a
+/// (research-verified). ELF: nothing (`.note.gnu.build-id` is
+/// content-derived). Mach-O: the 16-byte `LC_UUID` payload and the
+/// `LC_CODE_SIGNATURE` blob, in every architecture slice of a
 /// fat/universal image.
 pub fn mask_volatile(bytes: &mut [u8]) {
     match detect_format(bytes) {
@@ -139,6 +139,13 @@ fn rva_to_offset(b: &[u8], lfanew: usize, opt: usize, opt_size: u16, rva: u32) -
 /// `LC_UUID`.
 const LC_UUID: u32 = 0x1b;
 
+/// `LC_CODE_SIGNATURE`. Ad-hoc signing is linker-mandatory on arm64
+/// macOS, and the blob's code directory hashes the pages it covers
+/// (the `LC_UUID` payload included), so every link of the same code
+/// produces a different blob; the whole `dataoff`/`datasize` region is
+/// volatile, exactly like the `LC_UUID` payload it covers.
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+
 /// Fat (universal) Mach-O: the big-endian `fat_header` names one
 /// `fat_arch` entry per architecture slice; every slice masks like a
 /// thin image. Entries are 20 bytes for the 32-bit offsets of the
@@ -213,14 +220,25 @@ fn mask_macho(b: &mut [u8]) {
         if cmd == LC_UUID {
             zero(b, off + 8, 16);
         }
+        if cmd == LC_CODE_SIGNATURE {
+            let (Some(dataoff), Some(datasize)) =
+                (read_u32(b, off + 8, little), read_u32(b, off + 12, little))
+            else {
+                return;
+            };
+            zero(b, dataoff as usize, datasize as usize);
+        }
         off += cmdsize as usize;
     }
 }
 
-/// Zero `len` bytes at `off`. Out-of-range requests are ignored, so a
-/// truncated file never panics or masks past its end.
+/// Zero `len` bytes at `off`. Out-of-range or overflowing requests are
+/// ignored, so a truncated file or a hostile load command never panics
+/// or masks past the file's end.
 fn zero(b: &mut [u8], off: usize, len: usize) {
-    if let Some(range) = b.get_mut(off..off + len) {
+    if let Some(end) = off.checked_add(len)
+        && let Some(range) = b.get_mut(off..end)
+    {
         range.fill(0);
     }
 }
@@ -289,16 +307,19 @@ pub(crate) fn pe_fixture(coff_ts: u32, dbg_ts: u32, guid: [u8; 16], code: u8) ->
     b
 }
 
+/// Length of [`macho_thin_fixture`]'s image: header, two load commands,
+/// a signature blob, and one trailing code byte.
+#[cfg(test)]
+const THIN_LEN: usize = 64 + 24 + 16 + 32 + 1;
+
 /// Minimal fat (universal) Mach-O image for tests: a big-endian fat
 /// header naming the given slices, each a 64-bit little-endian thin
-/// image with one `LC_UUID` load command. `fat64` selects the 64-bit
-/// offset entries of the `0xcafebabf` magic.
+/// image with an `LC_UUID` and an `LC_CODE_SIGNATURE` load command.
+/// `fat64` selects the 64-bit offset entries of the `0xcafebabf` magic.
 #[cfg(test)]
 pub(crate) fn macho_fat_fixture(fat64: bool, slices: &[[u8; 16]], code: u8) -> Vec<u8> {
     let entsize = if fat64 { 32 } else { 20 };
     let header_len = 8 + entsize * slices.len();
-    // One thin image per slice: 64-byte header + 24-byte LC_UUID.
-    let thin_len = 64 + 24;
     let mut b = vec![0u8; header_len];
     b[0..4].copy_from_slice(if fat64 {
         &[0xca, 0xfe, 0xba, 0xbf]
@@ -319,33 +340,42 @@ pub(crate) fn macho_fat_fixture(fat64: bool, slices: &[[u8; 16]], code: u8) -> V
             b[entry + 8..entry + 16]
                 .copy_from_slice(&u64::try_from(offset).expect("offset").to_be_bytes());
             b[entry + 16..entry + 24]
-                .copy_from_slice(&u64::try_from(thin_len).expect("size").to_be_bytes());
+                .copy_from_slice(&u64::try_from(THIN_LEN).expect("size").to_be_bytes());
             b[entry + 24..entry + 28].copy_from_slice(&14u32.to_be_bytes()); // align
         } else {
             b[entry + 8..entry + 12]
                 .copy_from_slice(&u32::try_from(offset).expect("offset").to_be_bytes());
             b[entry + 12..entry + 16]
-                .copy_from_slice(&u32::try_from(thin_len).expect("size").to_be_bytes());
+                .copy_from_slice(&u32::try_from(THIN_LEN).expect("size").to_be_bytes());
             b[entry + 16..entry + 20].copy_from_slice(&14u32.to_be_bytes()); // align
         }
-        let thin = macho_thin_fixture(*uuid, code);
+        let thin = macho_thin_fixture(*uuid, [0x33; 32], code);
         b.extend_from_slice(&thin);
-        offset += thin_len;
+        offset += THIN_LEN;
     }
     b
 }
 
-/// One 64-bit little-endian thin Mach-O image with a single `LC_UUID`.
+/// One 64-bit little-endian thin Mach-O image with an `LC_UUID` and an
+/// `LC_CODE_SIGNATURE` pointing at a `sig`-filled blob: the two load
+/// commands a clean rebuild re-randomizes, a trailing code byte standing
+/// for the linked code.
 #[cfg(test)]
-fn macho_thin_fixture(uuid: [u8; 16], code: u8) -> Vec<u8> {
-    let mut b = vec![0u8; 64 + 24];
+fn macho_thin_fixture(uuid: [u8; 16], sig: [u8; 32], code: u8) -> Vec<u8> {
+    let sig_off = 64 + 24 + 16;
+    let mut b = vec![0u8; THIN_LEN];
     b[0..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
-    b[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
-    b[20..24].copy_from_slice(&24u32.to_le_bytes()); // sizeofcmds
+    b[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds
+    b[20..24].copy_from_slice(&40u32.to_le_bytes()); // sizeofcmds
     b[32..36].copy_from_slice(&LC_UUID.to_le_bytes());
     b[36..40].copy_from_slice(&24u32.to_le_bytes()); // cmdsize
     b[40..56].copy_from_slice(&uuid);
-    b[80] = code;
+    b[56..60].copy_from_slice(&LC_CODE_SIGNATURE.to_le_bytes());
+    b[60..64].copy_from_slice(&16u32.to_le_bytes()); // cmdsize
+    b[64..68].copy_from_slice(&u32::try_from(sig_off).expect("dataoff").to_le_bytes()); // dataoff
+    b[68..72].copy_from_slice(&32u32.to_le_bytes()); // datasize
+    b[sig_off..sig_off + 32].copy_from_slice(&sig);
+    b[THIN_LEN - 1] = code;
     b
 }
 
@@ -404,16 +434,19 @@ mod tests {
         for fat64 in [false, true] {
             let mut bytes = macho_fat_fixture(fat64, &[[0x11; 16], [0x22; 16]], 0x90);
             mask_volatile(&mut bytes);
-            // Both slices' LC_UUID payloads are zeroed.
-            let thin_len = 64 + 24;
+            // Both slices' LC_UUID payloads and signature blobs are zeroed.
             for slice in 0..2 {
-                let start = 8 + if fat64 { 32 } else { 20 } * 2 + slice * thin_len;
+                let start = 8 + if fat64 { 32 } else { 20 } * 2 + slice * THIN_LEN;
                 assert!(
                     bytes[start + 40..start + 56].iter().all(|&x| x == 0),
                     "slice {slice} uuid masked (fat64={fat64})"
                 );
+                assert!(
+                    bytes[start + 104..start + 136].iter().all(|&x| x == 0),
+                    "slice {slice} signature masked (fat64={fat64})"
+                );
                 // The code byte is intact.
-                assert_eq!(bytes[start + 80], 0x90);
+                assert_eq!(bytes[start + THIN_LEN - 1], 0x90);
             }
             // The fat header itself carries no volatile fields.
             assert_eq!(
@@ -421,6 +454,48 @@ mod tests {
                 if fat64 { &[0xca, 0xfe, 0xba, 0xbf] } else { &[0xca, 0xfe, 0xba, 0xbe] }
             );
         }
+    }
+
+    #[test]
+    fn macho_signature_blob_is_masked() {
+        let mut b = macho_thin_fixture([0x11; 16], [0x5a; 32], 0x90);
+        mask_volatile(&mut b);
+        // The blob region named by dataoff/datasize is fully zeroed.
+        assert!(b[104..136].iter().all(|&x| x == 0));
+        // The load commands themselves and the code stay intact.
+        assert_eq!(&b[32..36], &LC_UUID.to_le_bytes());
+        assert_eq!(&b[56..60], &LC_CODE_SIGNATURE.to_le_bytes());
+        assert_eq!(b[THIN_LEN - 1], 0x90);
+    }
+
+    #[test]
+    fn macho_signature_range_is_bounds_checked() {
+        // A signature command pointing past the file, with a size that
+        // overflows the offset on 32-bit hosts: the mask skips the
+        // out-of-range region instead of panicking or wrapping around.
+        let mut b = macho_thin_fixture([0x11; 16], [0x5a; 32], 0x90);
+        b[64..68].copy_from_slice(&0xffff_fff0_u32.to_le_bytes()); // dataoff
+        b[68..72].copy_from_slice(&0x20u32.to_le_bytes()); // datasize
+        mask_volatile(&mut b);
+        assert_eq!(b[THIN_LEN - 1], 0x90);
+    }
+
+    #[test]
+    fn macho_clean_rebuilds_hash_identically() {
+        // Two links of identical code differ exactly in the fields a
+        // rebuild re-randomizes: LC_UUID and the ad-hoc signature blob.
+        // Masked, they hash identically; a code difference still
+        // separates them.
+        let (mut a, mut b) = (
+            macho_thin_fixture([0x11; 16], [0xaa; 32], 0x90),
+            macho_thin_fixture([0xcd; 16], [0x5a; 32], 0x90),
+        );
+        mask_volatile(&mut a);
+        mask_volatile(&mut b);
+        assert_eq!(xxh3_128(&a), xxh3_128(&b));
+        let mut c = macho_thin_fixture([0x11; 16], [0xaa; 32], 0x91);
+        mask_volatile(&mut c);
+        assert_ne!(xxh3_128(&a), xxh3_128(&c));
     }
 
     #[test]
