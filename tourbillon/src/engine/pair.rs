@@ -130,7 +130,7 @@ impl<A: SampleClient, B: SampleClient> PairSource for AlternatingPairs<A, B> {
 
 /// Pairs collected between stopping checks; the smallest batch for which
 /// the t-distribution is defined (DESIGN section 5.3).
-const BATCH_PAIRS: usize = 4;
+pub(super) const BATCH_PAIRS: usize = 4;
 
 /// Hard cap on pair count, symmetric with solo's sample cap: bounds the
 /// loop even when every sample reports zero wall time.
@@ -613,7 +613,7 @@ pub(super) struct PairStats {
 /// 0: any CI entirely below or above zero is a verdict) and leaves the
 /// precision ratio undefined, so only the early-verdict rule can stop
 /// the loop.
-fn pair_loop(
+pub(super) fn pair_loop(
     src: &mut dyn PairSource,
     cand_iters: u64,
     base_iters: u64,
@@ -768,7 +768,7 @@ fn pair_loop(
 /// verdict implied by the CI position relative to the noise band.
 /// `iqr_floor_ns` is the measured timer tick scaled to per-iteration
 /// units (see [`pair_loop`]).
-fn assess(
+pub(super) fn assess(
     d: &[f64],
     base_acc: &stats::Welford,
     iqr_floor_ns: f64,

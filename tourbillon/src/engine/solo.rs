@@ -14,7 +14,7 @@ use crate::types::{BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, No
 
 /// Samples collected between stopping checks. Four is the smallest batch
 /// for which the t-distribution is meaningful.
-const BATCH_LEN: usize = 4;
+pub(super) const BATCH_LEN: usize = 4;
 
 /// Hard cap on sample count (DESIGN section 4.2).
 const MAX_SAMPLES: usize = 100_000;
@@ -76,7 +76,7 @@ fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f
 /// warm-up and stay excluded. `cfg.min_samples` floors the precision
 /// stop: the loop keeps sampling until the floor is covered, at the
 /// cost of wall time on every well-behaved body.
-fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome {
+pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome {
     let iters = probe::probe(
         &mut measure,
         cfg.slice_ns,
@@ -163,7 +163,12 @@ fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome
 /// samples stay with the caller. `iqr_floor_ns` is the measured timer
 /// tick scaled to per-iteration units (tick / iters), so sub-resolution
 /// noise on constant samples cannot collapse the Tukey fences.
-fn estimate(ns: &[u64], iters: u64, confidence: f64, iqr_floor_ns: f64) -> (Estimate, usize) {
+pub(super) fn estimate(
+    ns: &[u64],
+    iters: u64,
+    confidence: f64,
+    iqr_floor_ns: f64,
+) -> (Estimate, usize) {
     let mut per_iter: Vec<f64> = ns.iter().map(|&t| t as f64 / iters as f64).collect();
     per_iter.sort_by(f64::total_cmp);
     let (lo, hi) = stats::tukey_trim(&per_iter, iqr_floor_ns);

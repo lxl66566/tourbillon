@@ -26,6 +26,8 @@ mod confirm;
 mod pair;
 mod probe;
 mod rusage;
+#[cfg(test)]
+mod sim;
 mod solo;
 mod stats;
 mod worker;
