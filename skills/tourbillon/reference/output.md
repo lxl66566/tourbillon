@@ -59,6 +59,10 @@ The table sheds width in value order: the `note` column drops first, then `sampl
 
 The confirmation machinery behind `unconfirmed` and `placement` is covered in [fine-control.md](fine-control.md).
 
+## Run-level stderr lines
+
+Besides per-row warnings, a run that resumed at least one row ends with one stderr line after the reports — `N of M rows served from cache; --no-resume re-measures, --rerun <substr> picks rows` — so a fully-resumed run stays distinguishable from a fresh one even under `--quiet`, where the table and its per-row `cached` notes are suppressed. `meta.json` records the same count as `cached_rows` once the run completes.
+
 ## JSON document
 
 Machine output is one JSON document per run: `--json <path>` writes a file, `--json -` writes pure JSON to stdout with the table suppressed. The document carries:

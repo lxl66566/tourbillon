@@ -1085,6 +1085,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 timer_resolution_ns: cfg.timer_resolution_ns,
                 effective_slice_ns: cfg.slice_ns,
                 environment_warnings: env_warnings.clone(),
+                cached_rows: None,
                 git: git_annotation(&ws_root),
             };
             persist_run_start(history, fp, exe.as_deref(), &meta);
@@ -1160,7 +1161,6 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     // The plan ids feed the JSON run document, which records the full plan.
     let plan_ids_for_json = plan_ids.clone();
-
     // A/B pairs (DESIGN section 5.5): every selected pair measures fresh,
     // interleaved in this process, regardless of `--compare` — the pair
     // ratio is its own question (arm vs arm), independent of the
@@ -1172,6 +1172,11 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     order_for_report(&mut rows, &mut ab_rows);
 
+    // Rows that resumed this run: pairs never resume, so the solo rows
+    // are the whole count. Computed once for the run-end metadata and
+    // the summary line below.
+    let cached_rows = rows.iter().filter(|row| row.outcome.cached).count();
+
     // Run-end bookkeeping (DESIGN sections 6.3-6.5): the session end is
     // recorded after the A/B pairs — the pairs are part of the run —
     // and the opportunistic bin gc follows. Warnings only: cache
@@ -1180,6 +1185,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         let ended = SystemTime::now();
         meta.session_end = Some(unix_secs(ended));
         meta.session_end_ns = Some(unix_nanos(ended));
+        meta.cached_rows = Some(cached_rows);
         if let Err(err) = history.save_meta(&fp, &meta) {
             eprintln!("warning: cannot persist run metadata: {err}");
         }
@@ -1268,6 +1274,19 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             let _ = report::report_error(&mut std::io::stderr(), &Error::Io(err), cli.color);
             return exit;
         }
+    }
+
+    // Resume summary (stderr, after the reports): a fully-resumed run is
+    // otherwise indistinguishable from a fresh one at run granularity,
+    // and the per-row `cached` note is invisible under `--quiet` and
+    // dropped from narrow tables. Printed only when rows actually
+    // resumed, so fresh runs stay silent.
+    if cached_rows > 0 {
+        eprintln!(
+            "{cached_rows} of {} rows served from cache; --no-resume re-measures, --rerun \
+             <substr> picks rows",
+            rows.len()
+        );
     }
 
     exit

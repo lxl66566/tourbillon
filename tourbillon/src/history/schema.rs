@@ -107,6 +107,11 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
     if !meta.environment_warnings.is_empty() {
         value["environment_warnings"] = serde_json::json!(&meta.environment_warnings);
     }
+    // Additive: written at run end (`None` while the run is in
+    // progress), so an interrupted run keeps its open-session shape.
+    if let Some(cached) = meta.cached_rows {
+        value["cached_rows"] = serde_json::json!(cached);
+    }
     // Additive: the workspace's git checkout at run time, when one was
     // observable and it was not part of any key.
     if let Some(git) = &meta.git {
@@ -983,6 +988,7 @@ mod tests {
             environment_warnings: vec![
                 "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".into(),
             ],
+            cached_rows: Some(2),
             git: Some(crate::history::GitFacts {
                 branch: Some("feature".into()),
                 commit: "0123456789abcdef".into(),
@@ -1015,11 +1021,18 @@ mod tests {
             ..meta.clone()
         };
         assert!(meta_to_json(&unversioned).get("git").is_none());
+        // The cached count is additive: written once the run ended.
+        assert_eq!(meta_to_json(&unversioned)["cached_rows"], 2);
+        let unfinished = RunMeta {
+            cached_rows: None,
+            ..unversioned
+        };
+        assert!(meta_to_json(&unfinished).get("cached_rows").is_none());
         // The census field is additive: absent when there was nothing to
         // say, tolerated when reads never knew it.
         let quiet = RunMeta {
             environment_warnings: Vec::new(),
-            ..meta
+            ..unfinished
         };
         assert!(meta_to_json(&quiet).get("environment_warnings").is_none());
 
@@ -1061,6 +1074,7 @@ mod tests {
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
+            cached_rows: None,
             git: None,
         };
         let later = RunMeta {

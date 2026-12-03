@@ -612,6 +612,10 @@ fn run_tests() -> i32 {
             second_run_resumes_from_history,
         ),
         (
+            "resume_summary_announces_cached_rows",
+            resume_summary_announces_cached_rows,
+        ),
+        (
             "no_resume_remeasures_everything",
             no_resume_remeasures_everything,
         ),
@@ -926,6 +930,50 @@ fn second_run_resumes_from_history() {
     for result in &results {
         assert_eq!(result["provenance"], "cached", "{result}");
     }
+}
+
+/// Run-level resume visibility: a fresh run prints nothing, a resumed
+/// run announces how many rows came from cache on stderr — one line,
+/// after the reports, visible under `--quiet` — and names the recovery
+/// knobs. `meta.json` carries the same count for browsing after the
+/// fact.
+fn resume_summary_announces_cached_rows() {
+    let ws = TempWorkspace::new("resume-summary");
+    let first = ws.run(&[]);
+    assert_success(&first);
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("served from cache"));
+    let meta = read_meta(&ws);
+    assert_eq!(meta["cached_rows"], 0, "a fresh run caches nothing: {meta}");
+
+    // Fully resumed, table suppressed: the summary is still the last
+    // thing on stderr and names both recovery knobs.
+    let out = ws.run(&["--quiet"]);
+    assert_success(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let total = ALL_IDS.len();
+    assert!(
+        err.contains(&format!("{total} of {total} rows served from cache")),
+        "{err}"
+    );
+    assert!(err.contains("--no-resume"), "{err}");
+    assert!(err.contains("--rerun <substr>"), "{err}");
+    let meta = read_meta(&ws);
+    assert_eq!(meta["cached_rows"], total, "{meta}");
+
+    // `--rerun` re-measures one row: the summary counts the rest.
+    let out = ws.run(&["--rerun", "takes_n", "--quiet"]);
+    assert_success(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("{} of {total} rows served from cache", total - 1)),
+        "{err}"
+    );
+}
+
+/// The finalized `meta.json` of the workspace's sole recorded run.
+fn read_meta(ws: &TempWorkspace) -> serde_json::Value {
+    let text = std::fs::read_to_string(ws.run_dir().join("meta.json")).expect("read meta.json");
+    serde_json::from_str(&text).expect("parse meta.json")
 }
 
 fn no_resume_remeasures_everything() {

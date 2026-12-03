@@ -174,6 +174,9 @@ pub struct RunMeta {
     /// 3.1), e.g. an active CPU frequency scaling policy. Informational
     /// only: absent (empty) on a quiet machine and on non-Linux.
     pub environment_warnings: Vec<String>,
+    /// Rows served from cache this run; `None` while the run is in
+    /// progress (the field is filled at run end). Informational only.
+    pub cached_rows: Option<usize>,
     /// Best-effort git checkout annotation of the workspace (branch,
     /// commit); informational only, never part of any key.
     pub git: Option<GitFacts>,
@@ -1001,6 +1004,7 @@ mod tests {
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
+            cached_rows: None,
             git: None,
         }
     }
