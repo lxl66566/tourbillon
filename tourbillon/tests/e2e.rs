@@ -206,7 +206,7 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             static NOISED: AtomicBool = AtomicBool::new(false);
             if !NOISED.swap(true, Ordering::Relaxed) {
                 println!("noisy_bench says hello");
-                if std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG) {
+                if std::env::args().any(|a| a == tourbillon::WORKER_ARG) {
                     let mut line = String::new();
                     let _ = std::io::stdin().read_line(&mut line);
                 }
@@ -319,9 +319,8 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
                         .collect::<Vec<u64>>()
                 },
                 |data: &Vec<u64>| {
-                    static IS_WORKER: LazyLock<bool> = LazyLock::new(|| {
-                        std::env::args().any(|a| a == tourbillon::engine::WORKER_ARG)
-                    });
+                    static IS_WORKER: LazyLock<bool> =
+                        LazyLock::new(|| std::env::args().any(|a| a == tourbillon::WORKER_ARG));
                     let popcount = |data: &Vec<u64>| {
                         black_box(data.iter().map(|x| x.count_ones()).sum::<u32>())
                     };

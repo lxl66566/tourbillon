@@ -86,14 +86,21 @@ use layout::copy_dispatch;
 
 #[doc(hidden)]
 pub mod __private;
-pub mod cli;
+// The documented surface is `types`, `error`, and the top-level
+// registration functions; the remaining modules are internal machinery.
+// `engine` and `registry` stay `pub` (doc-hidden): the engine's worker
+// protocol and the registry's composition are the white-box surface the
+// harness's own integration tests read.
+pub(crate) mod cli;
+#[doc(hidden)]
 pub mod engine;
 pub mod error;
-pub mod history;
-pub mod json;
-pub mod layout;
+pub(crate) mod history;
+pub(crate) mod json;
+pub(crate) mod layout;
+#[doc(hidden)]
 pub mod registry;
-pub mod report;
+pub(crate) mod report;
 pub mod types;
 
 pub use tourbillon_macros::{bench, bench_group, main};
@@ -112,10 +119,11 @@ mod workspace;
 
 use workspace::{git_annotation, workspace_root};
 
-/// Hidden argv marker dispatching a subprocess of this binary into worker
-/// mode (DESIGN section 5.1): the parent passes the plan index of the bench
-/// to serve as the next argument. The parent/child protocol is owned by the
+/// Hidden argv marker dispatching a subprocess of this binary into
+/// worker mode: the parent passes the plan index of the bench to serve
+/// as the next argument. The parent/child protocol is owned by the
 /// engine; this crate only dispatches.
+#[doc(hidden)]
 pub use crate::engine::WORKER_ARG;
 use crate::types::Settleable;
 pub use crate::{
@@ -142,13 +150,15 @@ type StartPair = Box<dyn FnMut(usize) -> (Vec<Body>, Vec<Body>)>;
 /// One programmatically registered benchmark, produced by [`bench_fn`] or
 /// [`bench_with_setup`] and consumed by [`main_with`].
 pub struct BenchSpec {
-    /// Canonical bench id (`group/.../name`).
+    /// Canonical bench id (`group/.../name` for attribute benches; a
+    /// programmatic id is the caller's own composition, never rebuilt
+    /// from `group`).
     pub id: String,
-    /// Group path; v1 sets this directly on the spec.
-    pub group: Vec<String>,
+    /// Group path; set through the [`BenchSpec::group`] builder.
+    group: Vec<String>,
     /// Tags listed by `--list` and carried in the JSON run document;
     /// reserved for filtering (no CLI filtering effect in v1).
-    pub tags: Vec<String>,
+    tags: Vec<String>,
     /// Optional per-iteration work volume for throughput reporting.
     pub throughput: Option<Throughput>,
     runner: Box<dyn FnOnce() -> Body>,
@@ -199,6 +209,26 @@ impl BenchSpec {
     #[must_use]
     pub fn min_samples(mut self, samples: usize) -> Self {
         self.min_samples = Some(samples);
+        self
+    }
+
+    /// Set this bench's group path: `--list` nests the bench under the
+    /// group and the reports order rows by it. Attribute benches compose
+    /// the id from the group (`group/.../name`); programmatic ids and
+    /// groups are independent, so compose the id accordingly when the
+    /// canonical form matters.
+    #[must_use]
+    pub fn group(mut self, group: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.group = group.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set this bench's tags: listed by `--list` and carried in the JSON
+    /// run document; reserved for filtering (no CLI filtering effect in
+    /// v1).
+    #[must_use]
+    pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tags = tags.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -356,15 +386,19 @@ impl<I: Clone> SharedInput<I> {
 
 /// One programmatically registered A/B pair, produced by [`ab_pair`] and
 /// consumed by [`RegistryBuilder::ab_pair`]. Carries the start thunks of
-/// both arms and of the interleaved pair measurement; identity fields are
-/// public so callers can set `group` like on [`BenchSpec`].
+/// both arms and of the interleaved pair measurement; identity knobs are
+/// chain methods like on [`BenchSpec`].
 pub struct AbPairSpec {
     /// Canonical pair id; the arms report as `<id>/candidate` and
     /// `<id>/baseline`, or `<id>/<name>` under
     /// [`AbPairSpec::with_arm_names`].
     pub id: String,
-    /// Group path of the pair and both arms.
-    pub group: Vec<String>,
+    /// Group path of the pair and both arms; set through the
+    /// [`AbPairSpec::group`] builder.
+    group: Vec<String>,
+    /// Tags of the pair and both arms; set through the [`AbPairSpec::tags`]
+    /// builder.
+    tags: Vec<String>,
     /// Optional per-iteration work volume for throughput reporting (applies to
     /// the pair and both arms).
     pub throughput: Option<Throughput>,
@@ -393,6 +427,24 @@ pub struct AbPairSpec {
 }
 
 impl AbPairSpec {
+    /// Set the group path carried by the pair and both arm benches:
+    /// `--list` nests them under the group and the reports order them by
+    /// it.
+    #[must_use]
+    pub fn group(mut self, group: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.group = group.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the tags carried by the pair and both arm benches: listed by
+    /// `--list` and carried in the JSON run document; reserved for
+    /// filtering (no CLI filtering effect in v1).
+    #[must_use]
+    pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Attach per-iteration throughput volume to this A/B pair and both arms.
     #[must_use]
     pub fn throughput(mut self, throughput: Throughput) -> Self {
@@ -410,8 +462,8 @@ impl AbPairSpec {
     ///
     /// # Panics
     ///
-    /// When `copies` exceeds [`layout::MAX_LAYOUT_COPIES`]: the copies
-    /// are compile-time instantiations, so the count is capped.
+    /// When `copies` exceeds the layout copy cap (8): the copies are
+    /// compile-time instantiations, so the count is capped.
     #[must_use]
     pub fn layout_copies(mut self, copies: usize) -> Self {
         assert!(
@@ -725,6 +777,7 @@ where
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
+        tags: Vec::new(),
         throughput: None,
         candidate: arm_start(Arc::clone(&input), Arc::clone(&cand)),
         baseline: arm_start(Arc::clone(&input), Arc::clone(&base)),
@@ -764,6 +817,7 @@ where
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
+        tags: Vec::new(),
         throughput: None,
         candidate: arm_start_mut(Arc::clone(&input), Arc::clone(&cand)),
         baseline: arm_start_mut(Arc::clone(&input), Arc::clone(&base)),
@@ -825,6 +879,7 @@ where
     AbPairSpec {
         id: id.to_owned(),
         group: Vec::new(),
+        tags: Vec::new(),
         throughput: None,
         candidate: arm_start_state(Arc::clone(&input), Arc::clone(&cand)),
         baseline: arm_start_state(Arc::clone(&input), Arc::clone(&base)),
@@ -1140,7 +1195,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 let arm = |suffix: &str| BenchMeta {
                     id: format!("{}/{}", spec.id, suffix),
                     group: spec.group.clone(),
-                    tags: Vec::new(),
+                    tags: spec.tags.clone(),
                     index: __private::next_index(),
                     throughput: None,
                 };
@@ -1164,6 +1219,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                 let AbPairSpec {
                     id,
                     group,
+                    tags,
                     throughput,
                     candidate: _,
                     baseline: _,
@@ -1179,7 +1235,7 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
                     meta: BenchMeta {
                         id,
                         group,
-                        tags: Vec::new(),
+                        tags,
                         index: 0,
                         throughput,
                     },
@@ -1495,9 +1551,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             eprintln!("warning: cannot persist run metadata: {err}");
         }
         let keep = cli.gc.unwrap_or(history::DEFAULT_KEEP_BINS);
-        if let Err(err) = history.gc(keep) {
-            eprintln!("warning: history gc failed: {err}");
-        }
+        history.gc(keep);
     }
     // Measurement is over (and the bin gc ran): release the workspace
     // measurement lock before the reports.
@@ -1871,7 +1925,9 @@ fn baseline_or_skip(
     }
 }
 
-/// Resolved comparison target (DESIGN section 6.6).
+/// Resolved comparison target: the stored baseline run — fingerprint,
+/// cached executable, recorded plan — that the run's benches pair
+/// against.
 struct CompareTarget {
     /// Baseline fingerprint.
     fp: history::Fingerprint,
@@ -2698,9 +2754,8 @@ fn discover_run_state() -> (
     (exe, fp, ws_root, history)
 }
 
-/// The run's `meta.json` record at run start (DESIGN sections 6.3-6.5):
-/// session bookkeeping, the measurement knobs and environment census,
-/// the full plan, and the tracked-environment identity. Annotations
+/// The run's `meta.json` record at run start: session bookkeeping, the measurement knobs and
+/// environment census, the full plan, and the tracked-environment identity. Annotations
 /// are best-effort and never part of any key; the toolchain is not
 /// observable without spawning a compiler, so it is left null rather
 /// than guessed.
@@ -3620,14 +3675,46 @@ mod tests {
 
     #[test]
     fn programmatic_tags_reach_the_plan_meta() {
-        // Programmatic tags were silently discarded at plan time while
-        // attribute tags were stored; both now travel on the meta, so
-        // report and JSON surfaces can read either uniformly.
-        let mut spec = bench_fn("tagged", || {});
-        spec.tags = vec!["slow".to_owned()];
+        // Attribute tags and programmatic tags both travel on the meta,
+        // so report and JSON surfaces can read either uniformly.
+        let spec = bench_fn("tagged", || {}).tags(["slow"]);
         let builder = RegistryBuilder::new().bench(spec);
         let (benches, _) = own_plan(builder);
         assert_eq!(benches[0].meta.tags, vec!["slow".to_owned()]);
+    }
+
+    #[test]
+    fn group_and_tags_builders_set_the_bench_spec() {
+        let spec = bench_fn("prog", || {});
+        assert_eq!(spec.group, Vec::<String>::new());
+        assert_eq!(spec.tags, Vec::<String>::new());
+        let spec = spec.group(["codec", "decode"]).tags(["core", "slow"]);
+        assert_eq!(spec.group, vec!["codec".to_owned(), "decode".to_owned()]);
+        assert_eq!(spec.tags, vec!["core".to_owned(), "slow".to_owned()]);
+    }
+
+    #[test]
+    fn pair_group_and_tags_reach_the_pair_and_its_arms() {
+        let spec = ab_pair(
+            "pair",
+            || 0u64,
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+            |n: &u64| {
+                std::hint::black_box(n);
+            },
+        )
+        .group(["codec"])
+        .tags(["core"]);
+        let builder = RegistryBuilder::new().ab_pair(spec);
+        let (benches, pairs) = plan(Some(builder));
+        for bench in &benches {
+            assert_eq!(bench.meta.group, vec!["codec".to_owned()]);
+            assert_eq!(bench.meta.tags, vec!["core".to_owned()]);
+        }
+        assert_eq!(pairs[0].meta.group, vec!["codec".to_owned()]);
+        assert_eq!(pairs[0].meta.tags, vec!["core".to_owned()]);
     }
 
     #[test]

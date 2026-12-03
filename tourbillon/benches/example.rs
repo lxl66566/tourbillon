@@ -11,8 +11,7 @@
 //! measurement).
 //!
 //! Bench bodies must be deterministic: comparison pairs this binary
-//! against cached baselines, and fair pairing assumes identical work
-//! (DESIGN section 5.4).
+//! against cached baselines, and fair pairing assumes identical work.
 
 use std::{
     hint::black_box,

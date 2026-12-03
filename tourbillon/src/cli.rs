@@ -233,7 +233,7 @@ pub struct Cli {
     /// `config_hash`.
     pub share_threshold: f64,
     /// `--layout-copies <n>`: layout copies each A/B pair arm is
-    /// measured at (DESIGN section 5.3); 0 disables duplication.
+    /// measured at; 0 disables duplication.
     /// `None` when the flag was not passed: the pair's own spec wins
     /// over an explicit flag, and an unset pair resolves cost-adaptively
     /// (a cheap-and-micro pair drops the sweep). Analysis-only: never
@@ -241,7 +241,7 @@ pub struct Cli {
     /// knob never invalidates cached solo results.
     pub layout_copies: Option<usize>,
     /// `--confirm-draws <n>`: how many confirmation draws settle a
-    /// change verdict (DESIGN section 5.3); a false verdict whose
+    /// change verdict; a false verdict whose
     /// per-draw survival probability is `p` survives `K` draws with
     /// probability `p^K`. 0 disables the confirmation. `None` when the
     /// flag was not passed: the pair's own spec wins over an explicit

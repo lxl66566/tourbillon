@@ -679,7 +679,7 @@ mod tests {
     use super::{super::Fingerprint, *};
 
     fn fixture_result(with_comparison: bool) -> StoredResult {
-        let base = StoredResult::new(
+        let mut base = StoredResult::new(
             "sort/quick/n=1000",
             ConfigHash(0x0123),
             BenchOutcome {
@@ -714,7 +714,7 @@ mod tests {
             Timer::Wall,
         );
         if with_comparison {
-            base.with_comparison(StoredComparison {
+            base.comparison = Some(StoredComparison {
                 outcome: ComparisonOutcome {
                     a: "candidate".into(),
                     b: "baseline".into(),
@@ -742,7 +742,8 @@ mod tests {
                     iters: 8,
                     ns: vec![110, 111],
                 },
-            })
+            });
+            base
         } else {
             base
         }

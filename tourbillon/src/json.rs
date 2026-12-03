@@ -145,13 +145,6 @@ pub struct ReportEntry<'a> {
 
 /// Build the run document (DESIGN section 7.2).
 #[must_use]
-pub fn run_document(info: &RunInfo, entries: &[ReportEntry<'_>]) -> Value {
-    run_document_with_ab(info, entries, &[])
-}
-
-/// [`run_document`] with the A/B pair records of the run (DESIGN section
-/// 5.5). An empty `ab` list omits the field, so pair-less runs keep the
-/// exact document shape of previous versions.
 pub fn run_document_with_ab(
     info: &RunInfo,
     entries: &[ReportEntry<'_>],
@@ -210,7 +203,7 @@ pub fn run_document_with_ab(
     if !ab.is_empty() {
         doc["ab"] = Value::Array(
             ab.iter()
-                .map(|(meta, outcome)| ab_value(meta.throughput, outcome))
+                .map(|(meta, outcome)| ab_value(meta, outcome))
                 .collect(),
         );
     }
@@ -466,7 +459,7 @@ fn throughput_value(tp: Throughput, per_sec: Option<f64>, per_sec_ci: Option<(f6
 /// per-pair sample arrays are included — unlike comparison records, the
 /// pair's raw data persists nowhere else (the arms store their own solo
 /// samples; the ratio is always re-measured).
-fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
+fn ab_value(meta: &BenchMeta, outcome: &AbOutcome) -> Value {
     let mut value = json!({
         "id": outcome.id,
         "candidate": outcome.candidate,
@@ -484,6 +477,10 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         "cand_samples": outcome.cand_samples,
         "base_samples": outcome.base_samples,
     });
+    if !meta.tags.is_empty() {
+        // Additive field: tag-less pairs keep the exact old record shape.
+        value["tags"] = json!(meta.tags);
+    }
     confirm_fields(
         &mut value,
         outcome.inconclusive_reason,
@@ -507,7 +504,7 @@ fn ab_value(throughput: Option<Throughput>, outcome: &AbOutcome) -> Value {
         let (lo, hi) = crate::engine::copies_range(pcts);
         value["copy_pct_spread"] = json!(hi - lo);
     }
-    if let Some(tp) = throughput {
+    if let Some(tp) = meta.throughput {
         value["throughput"] = throughput_value(
             tp,
             tp.per_sec(outcome.cand_mean),
@@ -566,14 +563,6 @@ fn sibling_temp(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Read a JSON document. Corrupt input yields `None` so callers can skip
-/// it; a broken history never fails a run.
-#[must_use]
-pub fn read(path: &Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +570,20 @@ mod tests {
         AbOutcome, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation, Estimate,
         InconclusiveReason, MeasureConfig, Note, SampleSet, Timer, Verdict,
     };
+
+    /// Run document of a pair-less run: the shipped entry point with an
+    /// empty `ab` list, so pair-less documents keep the exact shape of
+    /// previous versions.
+    fn run_document(info: &RunInfo, entries: &[ReportEntry<'_>]) -> Value {
+        run_document_with_ab(info, entries, &[])
+    }
+
+    /// Read a JSON document. Corrupt input yields `None` so callers can
+    /// skip it; a broken history never fails a run.
+    fn read(path: &Path) -> Option<Value> {
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
 
     fn estimate() -> Estimate {
         Estimate {
@@ -1033,6 +1036,65 @@ mod tests {
         assert!(record.get("copy_pairs").is_none(), "{record}");
         assert!(record.get("copy_pct_spread").is_none(), "{record}");
         assert!(record.get("inconclusive_reason").is_none(), "{record}");
+    }
+
+    #[test]
+    fn ab_records_carry_declared_tags_additively() {
+        let meta = |tags: Vec<String>| BenchMeta {
+            id: "pair".to_owned(),
+            group: vec![],
+            tags,
+            index: 0,
+            throughput: None,
+        };
+        let ab = || AbOutcome {
+            id: "pair".to_owned(),
+            candidate: "pair/candidate".to_owned(),
+            baseline: "pair/baseline".to_owned(),
+            cand_iters: 8,
+            base_iters: 8,
+            cand_mean: 100.0,
+            cand_ci: (90.0, 110.0),
+            diff_mean: 50.0,
+            pct: 100.0,
+            ci: (40.0, 60.0),
+            confidence: 0.95,
+            verdict: Verdict::Improved,
+            inconclusive_reason: None,
+            confirmation: None,
+            layout_copies: None,
+            copy_pcts: None,
+            copy_pairs: None,
+            pairs: 4,
+            cand_samples: vec![800; 4],
+            base_samples: vec![400; 4],
+            kernel_share: None,
+        };
+        let info = RunInfo {
+            session_start: None,
+            session_end: None,
+            fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
+            share_threshold: 0.05,
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: vec![],
+            skipped: Vec::new(),
+        };
+        let doc = run_document_with_ab(&info, &[], &[(
+            meta(vec!["core".to_owned(), "slow".to_owned()]),
+            ab(),
+        )]);
+        assert_eq!(doc["ab"][0]["tags"], serde_json::json!(["core", "slow"]));
+        // Tag-less pairs keep the exact old record shape.
+        let doc = run_document_with_ab(&info, &[], &[(meta(Vec::new()), ab())]);
+        assert!(doc["ab"][0].get("tags").is_none(), "{}", doc["ab"][0]);
     }
 
     #[test]

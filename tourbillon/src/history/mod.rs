@@ -113,8 +113,8 @@ pub struct StoredResult {
 
 impl StoredResult {
     /// New stored result for a solo run, carrying the run's measured
-    /// timer resolution; attach a comparison with
-    /// [`StoredResult::with_comparison`] for compare runs.
+    /// timer resolution; attach a comparison record through the
+    /// `comparison` field for compare runs.
     pub fn new(
         id: impl Into<String>,
         config_hash: ConfigHash,
@@ -141,13 +141,6 @@ impl StoredResult {
     #[must_use]
     pub fn with_env_hash(mut self, env_hash: Option<EnvHash>) -> Self {
         self.env_hash = env_hash;
-        self
-    }
-
-    /// Attach the comparison record of a compare run.
-    #[must_use]
-    pub fn with_comparison(mut self, comparison: StoredComparison) -> Self {
-        self.comparison = Some(comparison);
         self
     }
 
@@ -196,8 +189,8 @@ pub struct RunMeta {
     pub session_end_ns: Option<u64>,
     /// Benchmark ids of this run.
     pub bench_ids: Vec<String>,
-    /// Clock the run measured with (`wall` or `cpu`, DESIGN section 4.1):
-    /// informational like every host fact, never part of any key — the
+    /// Clock the run measured with (`wall` or `cpu`): informational
+    /// like every host fact, never part of any key — the
     /// knob itself is hashed into `config_hash`, the annotation travels
     /// here so an archived run says what its numbers mean.
     pub timer: Timer,
@@ -639,10 +632,10 @@ impl History {
     /// concurrent run that already resolved the bin path sees either
     /// the full copy or nothing, never a half-deleted executable.
     /// Returns the number of pruned directories.
-    pub fn gc(&self, keep_bins: usize) -> io::Result<usize> {
+    pub fn gc(&self, keep_bins: usize) -> usize {
         let runs_dir = self.root.join("runs");
         let Ok(entries) = std::fs::read_dir(&runs_dir) else {
-            return Ok(0);
+            return 0;
         };
         let mut bins: Vec<(SystemTime, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
@@ -686,7 +679,7 @@ impl History {
                 pruned += 1;
             }
         }
-        Ok(pruned)
+        pruned
     }
 
     /// Acquire the workspace's measurement lock (DESIGN section 6.5): one
@@ -1182,11 +1175,7 @@ mod tests {
         let tomb = history.run_dir(&fp).join("bin.gc-4194304");
         std::fs::create_dir_all(&tomb).expect("create tombstone");
         std::fs::write(tomb.join("bench-exec"), b"exe").expect("write copy");
-        assert_eq!(
-            history.gc(0).expect("gc"),
-            0,
-            "the tombstone is not a kept bin"
-        );
+        assert_eq!(history.gc(0), 0, "the tombstone is not a kept bin");
         assert!(!tomb.exists(), "an interrupted gc's tombstone is removed");
     }
 
@@ -1295,7 +1284,8 @@ mod tests {
                 ns: comparison.b_samples.clone(),
             },
         };
-        let stored = sample_result("sort/quick/n=1000").with_comparison(record);
+        let mut stored = sample_result("sort/quick/n=1000");
+        stored.comparison = Some(record);
         history
             .save_result(&fp, &key, &stored)
             .expect("save result");
@@ -1466,8 +1456,8 @@ mod tests {
             // Distinct mtimes so newest-keeps ordering is observable.
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(history.gc(DEFAULT_KEEP_BINS).expect("gc"), 0);
-        assert_eq!(history.gc(2).expect("gc"), 1);
+        assert_eq!(history.gc(DEFAULT_KEEP_BINS), 0);
+        assert_eq!(history.gc(2), 1);
         assert!(!history.run_dir(&fps[0]).join("bin").exists());
         assert!(history.run_dir(&fps[1]).join("bin").exists());
         assert!(history.run_dir(&fps[2]).join("bin").exists());
@@ -1476,7 +1466,7 @@ mod tests {
         history
             .save_result(&Fingerprint(0xeeee), &bench_key("x"), &sample_result("x"))
             .expect("save result");
-        assert_eq!(history.gc(0).expect("gc"), 2);
+        assert_eq!(history.gc(0), 2);
     }
 
     #[test]
