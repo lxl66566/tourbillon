@@ -1191,6 +1191,7 @@ mod tests {
             mode: crate::types::CompareMode::ReplayInterleave,
             inconclusive_reason: None,
             confirmation: None,
+            baseline_config_differs: false,
             pairs: 4,
             iters: 8,
             a_samples: vec![820, 824, 821, 823],

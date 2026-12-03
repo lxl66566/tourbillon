@@ -352,6 +352,13 @@ fn parse_comparison(value: &serde_json::Value) -> FieldResult<StoredComparison> 
             .get("inconclusive_reason")
             .and_then(parse_inconclusive_reason),
         confirmation: value.get("confirmation").and_then(parse_confirmation),
+        // Optional since schema version 1: records written before the
+        // config-mismatch annotation carry no marker and read as
+        // matching; a non-boolean value reads the same way.
+        baseline_config_differs: value
+            .get("baseline_config_differs")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         pairs: get_usize(value, "pairs")?,
         iters: get_u64(value, "iters")?,
         // The raw per-side arrays persist through the sample sets; parse
@@ -394,6 +401,11 @@ fn comparison_to_json(stored: &StoredComparison) -> serde_json::Value {
     }
     if let Some(confirmation) = &outcome.confirmation {
         value["confirmation"] = confirmation_to_json(confirmation);
+    }
+    // Optional since schema version 1: written only when the baseline
+    // run's config differed, so matching records keep their old shape.
+    if outcome.baseline_config_differs {
+        value["baseline_config_differs"] = serde_json::json!(true);
     }
     value
 }
@@ -629,6 +641,7 @@ mod tests {
                     mode: CompareMode::ReplayInterleave,
                     inconclusive_reason: None,
                     confirmation: None,
+                    baseline_config_differs: false,
                     pairs: 30,
                     iters: 8,
                     a_samples: vec![100, 101],
@@ -917,6 +930,52 @@ mod tests {
             json!({"status": "skipped"})
         );
         assert_eq!(result_from_json(&value).expect("parse"), stored);
+    }
+
+    #[test]
+    fn baseline_config_differs_round_trips_and_stays_optional() {
+        // The marker persists only on mismatched comparisons; absent or
+        // non-boolean values read as a matching baseline.
+        let mut stored = fixture_result(true);
+        stored
+            .comparison
+            .as_mut()
+            .expect("comparison")
+            .outcome
+            .baseline_config_differs = true;
+        let value = result_to_json(&stored);
+        assert_eq!(value["comparison"]["baseline_config_differs"], true);
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        let mut value = result_to_json(&stored);
+        value["comparison"]
+            .as_object_mut()
+            .expect("object")
+            .remove("baseline_config_differs");
+        let parsed = result_from_json(&value).expect("parse");
+        assert!(
+            !parsed
+                .comparison
+                .expect("comparison")
+                .outcome
+                .baseline_config_differs
+        );
+        let mut value = result_to_json(&stored);
+        value["comparison"]["baseline_config_differs"] = json!("garbage");
+        let parsed = result_from_json(&value).expect("parse");
+        assert!(
+            !parsed
+                .comparison
+                .expect("comparison")
+                .outcome
+                .baseline_config_differs
+        );
+        // A matching pair writes no marker at all.
+        let clean = fixture_result(true);
+        assert!(
+            result_to_json(&clean)["comparison"]
+                .get("baseline_config_differs")
+                .is_none()
+        );
     }
 
     #[test]

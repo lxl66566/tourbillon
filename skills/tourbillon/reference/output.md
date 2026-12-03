@@ -24,6 +24,7 @@ The note column appears only when at least one bench has one, and carries:
 - `too fast` — all samples sit within one measured timer tick.
 - `cached` — loaded from the fingerprint history instead of measured; prefixes the original quality note when one exists (`cached, imprecise`).
 - `†cross-session` — loaded-fallback comparison; a footer explains the low-confidence caveat.
+- `baseline config differs` — the compared-against baseline run measured under different knobs (`--slice`, `--precision`, `--max-time`, `--noise-threshold`); a footer explains that a cross-session delta mixes two configs.
 - `clone N%` — the shared-input clone's share of the per-iteration estimate (cloning shared-input entries only), at or above 5%; a significant share styles yellow.
 - `kernel N%` — kernel-mode share of the sampled wall time (Unix), at or above 5%.
 
@@ -72,7 +73,7 @@ Machine output is one JSON document per run: `--json <path>` writes a file, `--j
 - An optional `throughput` object per result: `unit` (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, and the rate CI `per_sec_lo`/`per_sec_hi`.
 - An optional `clone_share_pct` per result (percent of the per-iteration estimate spent cloning the shared input, present only on cloning shared-input entries).
 - An optional `kernel_share_pct` per result (percent of the sampled wall time spent in kernel mode; Unix only, a `kernel N%` note annotates the row at or above 5%).
-- Full comparison records, including both sides' raw per-pair samples (`a_samples`/`b_samples` — the archive suffices for re-analysis without the local history) and the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw.
+- Full comparison records, including both sides' raw per-pair samples (`a_samples`/`b_samples` — the archive suffices for re-analysis without the local history) and the `confirmation` object (`status`: `confirmed` / `unconfirmed` / `failed` / `skipped`, with the second draw's numbers) and, when more than one confirmation draw ran, the `draws` array listing each draw. A comparison whose baseline run measured under a different `config_hash` carries `baseline_config_differs: true`.
 - An `ab` array for A/B pair records (absent when the run has no pairs):
 
 ```json

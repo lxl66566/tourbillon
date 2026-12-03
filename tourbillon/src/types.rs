@@ -107,6 +107,13 @@ pub struct ComparisonOutcome {
     /// `None` when no confirmation was attempted (the first verdict was
     /// not a change verdict).
     pub confirmation: Option<Confirmation>,
+    /// The baseline run's `config_hash` differs from the current run's:
+    /// the pairing crossed measurement configs (e.g. a different
+    /// `--max-time`). Informational — the verdict stands — but the
+    /// mixed-config fact must stay visible in the table, the run
+    /// document, and the persisted comparison record, so the delta is
+    /// not read as an apples-to-apples one.
+    pub baseline_config_differs: bool,
     /// Number of collected pairs.
     pub pairs: usize,
     /// Fixed iteration count shared by both sides.

@@ -664,6 +664,10 @@ fn run_tests() -> i32 {
             "no_replay_forces_the_loaded_comparison",
             no_replay_forces_the_loaded_comparison,
         ),
+        (
+            "compare_annotates_baseline_config_mismatch",
+            compare_annotates_baseline_config_mismatch,
+        ),
         ("log_lists_the_recorded_runs", log_lists_the_recorded_runs),
         (
             "progress_lines_cover_every_bench_and_pair",
@@ -1322,6 +1326,86 @@ fn no_replay_forces_the_loaded_comparison() {
             "a loaded comparison pairs fresh samples: {result}"
         );
     }
+}
+
+/// Pairing a baseline that was measured under different knobs: the
+/// row's note column carries `baseline config differs`, the footnote
+/// explains the mixed-config caveat, and the JSON comparison record
+/// keeps the annotation for CI consumers. A same-config pair stays
+/// clean on all three surfaces.
+fn compare_annotates_baseline_config_mismatch() {
+    let ws = TempWorkspace::new("cfg-mismatch");
+    assert_success(&ws.run(&["takes_n"]));
+    // The baseline measured under the KNOBS budget (--max-time 2s); this
+    // run requests 5s, so the two configs hash apart. --no-replay keeps
+    // the loaded path, where the stored baseline samples shape the
+    // delta the annotation warns about.
+    let out = ws.run(&[
+        "takes_n",
+        "--compare",
+        "latest",
+        "--no-replay",
+        "--max-time",
+        "5s",
+        "--json",
+        "run.json",
+    ]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("baseline config differs"), "{text}");
+    assert!(
+        text.contains("baseline config differs: the baseline run measured under different knobs"),
+        "the footnote explains the annotation:\n{text}"
+    );
+    let bytes = std::fs::read(ws.0.join("run.json")).expect("json file written");
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("run document parses");
+    let result = result_by_id(&doc, "takes_n/4096");
+    assert_eq!(
+        result["comparison"]["baseline_config_differs"], true,
+        "{result}"
+    );
+    // The annotation persists with the per-bench comparison record.
+    let results_dir = ws.run_dir().join("results");
+    let stored: Vec<_> = std::fs::read_dir(&results_dir)
+        .expect("results dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let mut annotated = 0;
+    for path in stored {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read result"))
+                .expect("result file parses");
+        if value["comparison"]["baseline_config_differs"] == true {
+            annotated += 1;
+        }
+    }
+    assert_eq!(
+        annotated, 1,
+        "the one compared bench carries the annotation"
+    );
+
+    // Same config on both sides: every surface stays clean.
+    let out = ws.run(&[
+        "takes_n",
+        "--compare",
+        "latest",
+        "--no-replay",
+        "--max-time",
+        "5s",
+        "--json",
+        "run2.json",
+    ]);
+    assert_success(&out);
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(ws.0.join("run2.json")).expect("json file written"))
+            .expect("run document parses");
+    let comparison = &result_by_id(&doc, "takes_n/4096")["comparison"];
+    assert!(
+        comparison.get("baseline_config_differs").is_none(),
+        "a same-config pair keeps the old shape: {comparison}"
+    );
+    assert!(!stdout(&out).contains("baseline config differs"));
 }
 
 fn log_lists_the_recorded_runs() {

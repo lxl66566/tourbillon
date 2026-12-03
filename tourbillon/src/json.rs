@@ -37,7 +37,8 @@
 //!   `inconclusive` verdict records its stop reason) and `confirmation` (present when a change
 //!   verdict was confirmed or its confirmation was skipped: `{status: "confirmed", second_pct,
 //!   second_ci}` | `{status: "unconfirmed", second_verdict, second_pct, second_ci}` | `{status:
-//!   "failed", reason}` | `{status: "skipped"}`).
+//!   "failed", reason}` | `{status: "skipped"}`), plus the optional `baseline_config_differs`
+//!   (`true` when the baseline run's `config_hash` differs from the current run's).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
@@ -377,6 +378,11 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
         comparison.inconclusive_reason,
         comparison.confirmation.as_ref(),
     );
+    // Written only when the baseline run measured under a different
+    // config, so matching pairs keep the exact old record shape.
+    if comparison.baseline_config_differs {
+        value["baseline_config_differs"] = json!(true);
+    }
     value
 }
 
@@ -570,6 +576,7 @@ mod tests {
             mode,
             inconclusive_reason: None,
             confirmation: None,
+            baseline_config_differs: false,
             pairs: 40,
             iters: 10,
             a_samples: vec![1000; 40],
@@ -1055,6 +1062,51 @@ mod tests {
         let doc = run_document_with_ab(&info, &[], &[(meta, ab)]);
         assert_eq!(doc["ab"][0]["inconclusive_reason"], "cap");
         assert!(doc["ab"][0].get("confirmation").is_none());
+    }
+
+    #[test]
+    fn comparison_records_annotate_baseline_config_mismatch() {
+        // The annotation appears only on the mismatched record; a
+        // matching pair keeps the exact old comparison shape.
+        let info = RunInfo {
+            session_start: None,
+            session_end: None,
+            fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: Vec::new(),
+        };
+        let mut mixed = comparison(CompareMode::LoadedCrossSession);
+        mixed.baseline_config_differs = true;
+        let doc = run_document(&info, &[ReportEntry {
+            id: "sort/quick",
+            outcome: &outcome(Note::None),
+            comparison: Some(&mixed),
+            throughput: None,
+        }]);
+        assert_eq!(
+            doc["results"][0]["comparison"]["baseline_config_differs"],
+            true
+        );
+        let doc = run_document(&info, &[ReportEntry {
+            id: "sort/quick",
+            outcome: &outcome(Note::None),
+            comparison: Some(&comparison(CompareMode::LoadedCrossSession)),
+            throughput: None,
+        }]);
+        assert!(
+            doc["results"][0]["comparison"]
+                .get("baseline_config_differs")
+                .is_none(),
+            "matching pairs keep the old shape: {doc}"
+        );
     }
 
     #[test]

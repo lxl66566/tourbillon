@@ -1771,7 +1771,14 @@ fn measure_bench(
             layout_pad,
             cli.confirm_draws,
         ) {
-            Ok(comparison) => comparison,
+            // Baseline pairing is by fingerprint and bench id only, so a
+            // baseline measured under different knobs (e.g. --max-time)
+            // still pairs; the annotation keeps the mixed-config delta
+            // from reading as an apples-to-apples one.
+            Ok(comparison) => comparison.map(|mut outcome| {
+                outcome.baseline_config_differs = stored.config_hash != chash;
+                outcome
+            }),
             Err(err) => {
                 eprintln!(
                     "warning: comparison of `{}` failed: {err}; rendering the row without \\

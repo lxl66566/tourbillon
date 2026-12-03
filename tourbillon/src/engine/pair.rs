@@ -196,6 +196,7 @@ pub fn compare_live(
         mode: CompareMode::ReplayInterleave,
         inconclusive_reason: stats.inconclusive_reason,
         confirmation: None,
+        baseline_config_differs: false,
         pairs: stats.pairs,
         iters,
         a_samples: stats.cand_ns,
@@ -469,6 +470,7 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
         // verdict stands without a stop reason.
         inconclusive_reason: None,
         confirmation: None,
+        baseline_config_differs: false,
         pairs: a.ns.len().min(b.ns.len()),
         iters: a.iters,
         // The stored sample sets are the raw data of this mode: the

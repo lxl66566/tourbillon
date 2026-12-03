@@ -416,6 +416,12 @@ impl CompareRow {
     }
 }
 
+/// Append `marker` to a note cell's text; the first marker fills an
+/// empty cell.
+fn append_note_marker(text: &str, marker: &str) -> String {
+    if text.is_empty() { marker.to_owned() } else { format!("{text} {marker}") }
+}
+
 /// Render the comparison table against `baseline_label` (a fingerprint
 /// prefix or `latest`): benchmark, time/iter, CI, delta with CI, verdict,
 /// samples (pairs), and (when non-empty) note. Added and removed rows mark
@@ -535,6 +541,15 @@ pub fn report_compare(
         }),
         false,
     );
+    if rows.iter().any(|row| {
+        matches!(row, CompareRow::Compared { comparison, .. } if comparison.baseline_config_differs)
+    }) {
+        footnotes.push((
+            "baseline config differs",
+            "the baseline run measured under different knobs (--slice, --precision, \
+             --max-time, --noise-threshold); a cross-session delta mixes two configs",
+        ));
+    }
     if cross_session {
         footnotes.insert(
             0,
@@ -574,7 +589,10 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                 comparison,
                 ..
             } => {
-                if note_present(outcome) || comparison.mode == CompareMode::LoadedCrossSession {
+                if note_present(outcome)
+                    || comparison.mode == CompareMode::LoadedCrossSession
+                    || comparison.baseline_config_differs
+                {
                     has_notes = true;
                 }
                 pct_w = pct_w.max(format::visible_width(&format::format_percent(
@@ -692,12 +710,16 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str) -> (Table, bool) {
                             outcome.clone_share,
                             outcome.kernel_share,
                         );
-                        let note_text = match (note.is_empty(), is_cross) {
-                            (false, true) => format!("{note} †cross-session"),
-                            (true, true) => "†cross-session".to_owned(),
-                            _ => note,
-                        };
-                        let note_style = if is_cross { Some(Style::Yellow) } else { note_style };
+                        let differs = comparison.baseline_config_differs;
+                        let mut note_text = note;
+                        if is_cross {
+                            note_text = append_note_marker(&note_text, "†cross-session");
+                        }
+                        if differs {
+                            note_text = append_note_marker(&note_text, "baseline config differs");
+                        }
+                        let note_style =
+                            if is_cross || differs { Some(Style::Yellow) } else { note_style };
                         row_cells.push(label_cell(&note_text, note_style));
                     }
                     row_cells
@@ -1054,6 +1076,7 @@ mod tests {
             mode,
             inconclusive_reason: None,
             confirmation: None,
+            baseline_config_differs: false,
             pairs: 40,
             iters: 10,
             a_samples: Vec::new(),
@@ -1454,6 +1477,63 @@ sort
             text.contains("†cross-session: the baseline binary is not cached"),
             "{text}"
         );
+
+        // A baseline measured under a different config gets its own row
+        // marker and footnote in the same dim block.
+        let mut mixed = comparison(1.0, Verdict::Regressed, CompareMode::ReplayInterleave);
+        mixed.baseline_config_differs = true;
+        let rows = vec![CompareRow::Compared {
+            meta: meta("sort/mixed", &["sort"]),
+            outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+            comparison: mixed,
+        }];
+        let mut out = Vec::new();
+        report_compare(&mut out, &rows, "abc123", ColorMode::Never).expect("render");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(
+            text.contains(
+                "baseline config differs: the baseline run measured under different knobs"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn compare_annotates_baseline_config_mismatch_in_the_note_column() {
+        // The note column appears for a config-mismatched pair and names
+        // the mismatch, composed with the cross-session marker when
+        // both apply.
+        let mut mixed = comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave);
+        mixed.baseline_config_differs = true;
+        let mut mixed_cross = comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession);
+        mixed_cross.baseline_config_differs = true;
+        let rows = [
+            CompareRow::Compared {
+                meta: meta("sort/quick", &["sort"]),
+                outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+                comparison: mixed,
+            },
+            CompareRow::Compared {
+                meta: meta("sort/insertion", &["sort"]),
+                outcome: outcome(1_234.0, 1_230.0, 1_239.0, 48, Note::None),
+                comparison: mixed_cross,
+            },
+        ];
+        let out = compare_table(&rows, "abc123").0.render(130, false);
+        assert!(out.contains("baseline config differs"), "{out}");
+        assert!(
+            out.contains("†cross-session baseline config differs"),
+            "{out}"
+        );
+        // A clean table keeps the note column out entirely.
+        let rows = [CompareRow::Compared {
+            meta: meta("sort/quick", &["sort"]),
+            outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
+            comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
+        }];
+        let out = compare_table(&rows, "abc123").0.render(130, false);
+        assert!(!out.contains("baseline config differs"), "{out}");
+        assert!(!out.contains("note"), "{out}");
     }
 
     #[test]
