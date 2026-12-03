@@ -1,6 +1,6 @@
 ---
 name: tourbillon
-description: Quick-start guide for the tourbillon benchmarking crate: running benchmarks, comparing against history, and repo conventions for agents. Read when using or contributing to this crate.
+description: Quick-start guide for the tourbillon benchmarking crate, running benchmarks, comparing against history, and repo conventions for agents. Read when using or contributing to this crate.
 ---
 
 # tourbillon
@@ -46,7 +46,7 @@ Zero flags needed for the default flow. Benching private code in `src/` needs th
 
 ## Reference index
 
-- [usage.md](reference/usage.md) — CLI: bench target setup, filtering, full flag reference, fingerprint history and resume, `--compare` and `--worker-env`, recipes.
+- [usage.md](reference/usage.md) — CLI: bench target setup, filtering, full flag reference, fingerprint history and resume, `--compare`, `--worker-env`, and the other flows.
 - [writing-benches.md](reference/writing-benches.md) — API: bench macros, `args`/`types` expansion, throughput declaration, groups, programmatic registration, A/B pairs.
 - [output.md](reference/output.md) — reading results: human table, notes and verdicts, JSON schema, exit codes.
 - [fine-control.md](reference/fine-control.md) — measurement machinery: sampling and calibration, sample floors, precision guidance, noise threshold, confirmation draws, layout copies, cost-adaptive pair defaults.
