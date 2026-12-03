@@ -173,8 +173,11 @@ pub fn compare_live(
     super::validate_cfg(cfg)?;
     a_child.set_label("candidate");
     b_child.set_label("baseline");
-    let a_iters = a_child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?;
-    let b_iters = b_child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?;
+    // Same wall-budget derivation as the in-process probe: the worker's
+    // search runs it when the samples carry CPU time.
+    let wall_budget_ns = super::probe_wall_budget_ns(cfg);
+    let a_iters = a_child.probe(cfg.slice_ns, cfg.timer_resolution_ns, wall_budget_ns)?;
+    let b_iters = b_child.probe(cfg.slice_ns, cfg.timer_resolution_ns, wall_budget_ns)?;
     // Fixed iteration count shared by both sides for every sample, so
     // paired diffs are comparable (tango's design).
     let iters = a_iters.min(b_iters).max(1);
@@ -234,6 +237,9 @@ pub fn compare_live_copies(
         base_children.len(),
         "both arms carry one worker per copy"
     );
+    // Same wall-budget derivation as the in-process probe: each worker's
+    // search runs it when the samples carry CPU time.
+    let wall_budget_ns = super::probe_wall_budget_ns(cfg);
     let probe_side = |children: &mut Vec<Worker>, label: &str| -> Result<u64, Error> {
         let mut iters = u64::MAX;
         for (copy, child) in children.iter_mut().enumerate() {
@@ -241,7 +247,8 @@ pub fn compare_live_copies(
             // The raw clock granularity: the worker's probe applies the
             // timing clamp itself, so passing an already-clamped floor
             // here would clamp twice on a fine clock.
-            iters = iters.min(child.probe(cfg.slice_ns, cfg.timer_resolution_ns)?);
+            iters =
+                iters.min(child.probe(cfg.slice_ns, cfg.timer_resolution_ns, wall_budget_ns)?);
         }
         Ok(iters.max(1))
     };

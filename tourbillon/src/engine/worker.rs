@@ -486,11 +486,24 @@ impl Worker {
     /// iteration count. `resolution_ns` is the parent's measured clock
     /// granularity (engine `clock` module): the worker runs on the same
     /// machine, and its probe clamps timings by it instead of a constant.
-    pub(super) fn probe(&mut self, slice_ns: u64, resolution_ns: u64) -> Result<u64, Error> {
+    /// `wall_budget_ns` is the wall budget the worker's probe search runs
+    /// under (derived from the run's timer and `max_time`, shared with
+    /// the in-process probe), sent when the run's samples carry CPU
+    /// time. The field is additive like `resolution_ns`: a worker built
+    /// before it ignores the budget and keeps the plain search.
+    pub(super) fn probe(
+        &mut self,
+        slice_ns: u64,
+        resolution_ns: u64,
+        wall_budget_ns: Option<u64>,
+    ) -> Result<u64, Error> {
         self.send(&json!({
             "type": Msg::Probe.to_wire(),
             "slice_ns": slice_ns,
             "resolution_ns": resolution_ns,
+            // `null` under the wall clock: Value::as_u64 reads null as
+            // absent on the worker side.
+            "wall_budget_ns": wall_budget_ns,
         }))?;
         let reply = self.recv()?;
         self.expect(&reply, Msg::ProbeResult)?;
@@ -636,11 +649,11 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<Line>, token: 
 /// and an error reply, so a desynced parent can never hang the child.
 ///
 /// Commands: `hello {version, bench_id}` (version and bench-id
-/// handshake, first), `probe {slice_ns}`, `run {iters}`, `ping`; `done`
-/// or EOF ends the loop with Ok. An unknown or malformed command gets an
-/// error reply and aborts with Err. The probe doubles as warm-up (DESIGN
-/// section 4.1): its timing rounds run `f` before the paired samples
-/// start.
+/// handshake, first), `probe {slice_ns, optional resolution_ns and
+/// wall_budget_ns}`, `run {iters}`, `ping`; `done` or EOF ends the loop
+/// with Ok. An unknown or malformed command gets an error reply and
+/// aborts with Err. The probe doubles as the only warm-up phase: its
+/// timing rounds run `f` before the paired samples start.
 pub fn worker_serve(
     mut reader: impl BufRead,
     mut writer: impl Write,
@@ -722,11 +735,25 @@ pub fn worker_serve(
                     .get("resolution_ns")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let iters = probe::probe(
-                    &mut measure,
-                    slice_ns,
-                    clock::probe_min_timing_ns(resolution_ns),
-                );
+                // Optional, additive like `resolution_ns`: present when
+                // the run's samples carry CPU time, whose values hide
+                // the wall waits a wait-dominated body spends. Absent
+                // under the wall clock (whose measurements bound each
+                // round themselves) and from parents built before the
+                // field; a worker built before the field ignores it in
+                // turn and keeps the plain search, whose stretchy round
+                // is then bounded only by the parent's per-reply read
+                // timeout (`worker_read_timeout`).
+                let min_timing_ns = clock::probe_min_timing_ns(resolution_ns);
+                let iters = match cmd.get("wall_budget_ns").and_then(Value::as_u64) {
+                    Some(wall_budget_ns) => probe::probe_with_wall_budget(
+                        &mut measure,
+                        slice_ns,
+                        min_timing_ns,
+                        Duration::from_nanos(wall_budget_ns),
+                    ),
+                    None => probe::probe(&mut measure, slice_ns, min_timing_ns),
+                };
                 write_reply(
                     &mut writer,
                     frame,
@@ -949,6 +976,74 @@ mod tests {
         assert_eq!(kind(&replies[1]), "probe_result");
         let iters = replies[1]["iters"].as_u64().expect("iters");
         assert!(iters > 1, "probe collapsed to iters={iters}");
+    }
+
+    #[test]
+    fn serve_probe_honors_the_wall_budget() {
+        // A wait-dominated body under the CPU clock: each execution
+        // sleeps 1 ms of wall time while the CPU view reports near
+        // zero, so the plain search would double its requests until the
+        // parent's read timeout killed this worker. The budgeted search
+        // clamps every request to what the observed wall cost affords
+        // and ends inside the 20 ms budget, roughly 18 ms of it left
+        // against a 1 ms per-execution cost; scheduler jitter keeps
+        // the exact count in a band.
+        let mut body = || thread::sleep(Duration::from_millis(1));
+        let script = concat!(
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"sleepy\"}\n",
+            "{\"type\":\"probe\",\"slice_ns\":5000000,\"wall_budget_ns\":20000000}\n",
+            "{\"type\":\"done\"}\n",
+        );
+        let start = Instant::now();
+        let (replies, result) = serve_framed(script, "sleepy", Timer::Cpu, None, &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(kind(&replies[1]), "probe_result");
+        let iters = replies[1]["iters"].as_u64().expect("iters");
+        assert!((1..=20).contains(&iters), "iters {iters}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "search ran past its budget: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn serve_probe_wall_budget_keeps_a_slow_body_at_one_iteration() {
+        // A genuinely slow body (10 ms of wall per execution) against a
+        // 25 ms budget: the priming call and round 1 spend 20 ms of it,
+        // the remaining budget affords no further execution, and the
+        // floor of one keeps the reply usable.
+        let mut calls = 0u64;
+        let mut body = || {
+            calls += 1;
+            thread::sleep(Duration::from_millis(10));
+        };
+        let script = concat!(
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"slow\"}\n",
+            "{\"type\":\"probe\",\"slice_ns\":5000000,\"wall_budget_ns\":25000000}\n",
+            "{\"type\":\"done\"}\n",
+        );
+        let (replies, result) = serve_framed(script, "slow", Timer::Cpu, None, &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(replies[1]["iters"].as_u64().expect("iters"), 1);
+        assert_eq!(calls, 2, "priming plus one round only");
+    }
+
+    #[test]
+    fn serve_probe_without_the_budget_keeps_the_plain_search() {
+        // A probe command from a parent built before the field carries
+        // no `wall_budget_ns`: the worker runs the plain search, which a
+        // converged body sizes the same way the budgeted one would.
+        let mut body = || {};
+        let script = concat!(
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"prog\"}\n",
+            "{\"type\":\"probe\",\"slice_ns\":1000000,\"resolution_ns\":0}\n",
+            "{\"type\":\"done\"}\n",
+        );
+        let (replies, result) = serve_framed(script, "prog", Timer::Cpu, None, &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(kind(&replies[1]), "probe_result");
+        assert!(replies[1]["iters"].as_u64().expect("iters") >= 1);
     }
 
     #[test]

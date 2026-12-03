@@ -64,23 +64,30 @@ fn time_n(timer: Timer, iters: u64, f: BenchFn<'_>) -> u64 {
     }
 }
 
+/// Wall budget a probe search runs under, in ns, `None` under the wall
+/// clock: wall measurements bound each round themselves. Under the CPU
+/// clock the sample values hide wall waits, so a wait-dominated body
+/// can stretch a probe round past any wall bound; the budget is the
+/// run's whole `max_time` — the same wall window that bounds the
+/// sampling loop — so warm-up can never outlast the run itself. The
+/// in-process probe and the worker `probe` command's `wall_budget_ns`
+/// field share this derivation.
+pub(super) fn probe_wall_budget_ns(cfg: &MeasureConfig) -> Option<u64> {
+    (cfg.timer == Timer::Cpu).then_some(cfg.max_time_ns)
+}
+
 /// Probe the timing seam `measure(iters) -> ns` for a run under `cfg`:
 /// the doubling search over the selected clock, with wall supervision
-/// when that clock is the CPU clock. CPU-clock values hide wall waits
-/// (sleeps, IO, preemption), so each probe round's requested count is
-/// clamped by the body's observed wall cost against the run's
-/// `max_time` budget, keeping the probe bounded in wall time on a
-/// wait-dominated body. Wall-clock probes keep the plain search: their
-/// measurements already are wall time and bound each round themselves.
+/// when that clock is the CPU clock (see [`probe_wall_budget_ns`]).
 pub(super) fn run_probe(measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> u64 {
     let min_timing_ns = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
-    match cfg.timer {
-        Timer::Wall => probe::probe(measure, cfg.slice_ns, min_timing_ns),
-        Timer::Cpu => probe::probe_with_wall_budget(
+    match probe_wall_budget_ns(cfg) {
+        None => probe::probe(measure, cfg.slice_ns, min_timing_ns),
+        Some(wall_budget_ns) => probe::probe_with_wall_budget(
             measure,
             cfg.slice_ns,
             min_timing_ns,
-            Duration::from_nanos(cfg.max_time_ns),
+            Duration::from_nanos(wall_budget_ns),
         ),
     }
 }
