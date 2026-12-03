@@ -88,6 +88,16 @@ pub struct ComparisonOutcome {
     pub a: String,
     /// Baseline side label.
     pub b: String,
+    /// Quality note of the stored baseline record (`None` when the
+    /// comparison carries no baseline metadata): a baseline that hit
+    /// its sampling cap reports `imprecise`, so an archived comparison
+    /// shows the quality of both sides, not just the candidate's.
+    pub baseline_note: Option<Note>,
+    /// Hex of the measurement config the baseline was measured under
+    /// (`None` when unknown): a mismatch with the candidate's own
+    /// config hash means the reported delta mixes two measurement
+    /// budgets. Informational raw field — nothing gates on it.
+    pub baseline_config_hash: Option<String>,
     /// Mean per-iteration difference (candidate minus baseline), in ns.
     pub diff_mean: f64,
     /// Percent effect relative to the baseline mean.

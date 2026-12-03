@@ -1219,6 +1219,8 @@ mod tests {
         ComparisonOutcome {
             a: "cand".to_owned(),
             b: "base".to_owned(),
+            baseline_note: None,
+            baseline_config_hash: None,
             diff_mean: pct,
             pct,
             ci: (pct - 0.4, pct + 0.4),

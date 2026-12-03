@@ -1314,6 +1314,14 @@ fn compare_latest_replays_interleave() {
         // Side labels are fingerprint hexes.
         assert_eq!(comparison["candidate"].as_str().map(str::len), Some(32));
         assert_eq!(comparison["baseline"].as_str().map(str::len), Some(32));
+        // Baseline annotation: the stored baseline's own quality note
+        // and config hash travel with every comparison. Both runs used
+        // the default knobs, so the baseline hash equals the run's own.
+        assert_eq!(comparison["baseline_note"], "none", "{result}");
+        assert_eq!(
+            comparison["baseline_config_hash"], doc["config_hash"],
+            "{result}"
+        );
     }
     // The comparison record persists in the per-bench results file,
     // raw paired samples included (DESIGN section 6.3).

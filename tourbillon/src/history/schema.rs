@@ -370,6 +370,16 @@ fn parse_comparison(value: &serde_json::Value) -> FieldResult<StoredComparison> 
     let outcome = ComparisonOutcome {
         a: get_str(value, "a")?.to_string(),
         b: get_str(value, "b")?.to_string(),
+        // Additive: records written before the baseline annotation
+        // carry neither field; unreadable values read as absent.
+        baseline_note: value
+            .get("baseline_note")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| parse_note(s).ok()),
+        baseline_config_hash: value
+            .get("baseline_config_hash")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         diff_mean: get_f64(value, "diff_mean")?,
         pct: get_f64(value, "pct")?,
         ci: get_ci(value, "ci")?,
@@ -427,6 +437,15 @@ fn comparison_to_json(stored: &StoredComparison) -> serde_json::Value {
         "a_samples": sample_set_to_json(&stored.a_samples),
         "b_samples": sample_set_to_json(&stored.b_samples),
     });
+    // Additive: the baseline's own quality note and config hash, so an
+    // archived record shows what was compared against without the
+    // baseline's results file.
+    if let Some(note) = outcome.baseline_note {
+        value["baseline_note"] = serde_json::json!(note_str(note));
+    }
+    if let Some(hash) = &outcome.baseline_config_hash {
+        value["baseline_config_hash"] = serde_json::json!(hash);
+    }
     if let Some(reason) = outcome.inconclusive_reason {
         value["inconclusive_reason"] = serde_json::json!(inconclusive_reason_str(reason));
     }
@@ -666,6 +685,8 @@ mod tests {
                 outcome: ComparisonOutcome {
                     a: "candidate".into(),
                     b: "baseline".into(),
+                    baseline_note: None,
+                    baseline_config_hash: None,
                     diff_mean: -0.5,
                     pct: -4.0,
                     ci: (-0.9, -0.1),
@@ -963,6 +984,54 @@ mod tests {
             json!({"status": "skipped"})
         );
         assert_eq!(result_from_json(&value).expect("parse"), stored);
+    }
+
+    #[test]
+    fn baseline_annotation_round_trips_and_stays_optional() {
+        // The comparison record persists the baseline's quality note
+        // and config hash additively; records written before the fields
+        // and unreadable values read back as absent.
+        let mut stored = fixture_result(true);
+        let comparison = stored
+            .comparison
+            .as_mut()
+            .expect("fixture carries a comparison");
+        comparison.outcome.baseline_note = Some(Note::Imprecise);
+        comparison.outcome.baseline_config_hash = Some("0123abcd".to_owned());
+        let value = result_to_json(&stored);
+        assert_eq!(value["comparison"]["baseline_note"], json!("imprecise"));
+        assert_eq!(
+            value["comparison"]["baseline_config_hash"],
+            json!("0123abcd")
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+
+        let mut value = result_to_json(&stored);
+        value["comparison"]
+            .as_object_mut()
+            .expect("object")
+            .remove("baseline_note");
+        value["comparison"]
+            .as_object_mut()
+            .expect("object")
+            .remove("baseline_config_hash");
+        let outcome = &result_from_json(&value)
+            .expect("parse")
+            .comparison
+            .expect("comparison")
+            .outcome;
+        assert_eq!(outcome.baseline_note, None);
+        assert_eq!(outcome.baseline_config_hash, None);
+        let mut value = result_to_json(&stored);
+        value["comparison"]["baseline_note"] = json!("mystery");
+        value["comparison"]["baseline_config_hash"] = json!(42);
+        let outcome = &result_from_json(&value)
+            .expect("parse")
+            .comparison
+            .expect("comparison")
+            .outcome;
+        assert_eq!(outcome.baseline_note, None);
+        assert_eq!(outcome.baseline_config_hash, None);
     }
 
     #[test]

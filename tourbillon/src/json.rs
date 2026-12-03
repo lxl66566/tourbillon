@@ -35,15 +35,18 @@
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
 //!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`,
 //!   `a_samples`/`b_samples` (the raw per-pair wall times of both sides, so the pairing can be
-//!   re-analyzed without the history store), plus two optional layout-confirmation fields (DESIGN
-//!   5.3): `inconclusive_reason` (`"cap"` | `"unconfirmed"` | `"placement"`, present when an
-//!   `inconclusive` verdict records its stop reason) and `confirmation` (present when a change
-//!   verdict was confirmed or its confirmation was skipped: `{status: "confirmed", second_pct,
-//!   second_ci}` | `{status: "unconfirmed", second_verdict, second_pct, second_ci}` | `{status:
-//!   "failed", reason}` | `{status: "skipped"}` | `{status: "skipped-for-cost"}`, the last when the
-//!   cost-adaptive pair default skipped the confirmation of a cheap-and-micro pair), plus the
-//!   optional `baseline_config_differs` (`true` when the baseline run's `config_hash` differs from
-//!   the current run's).
+//!   re-analyzed without the history store), two optional baseline-annotation fields —
+//!   `baseline_note` (the stored baseline record's quality note, same labels as `note`) and
+//!   `baseline_config_hash` (hex of the measurement config the baseline was measured under),
+//!   present only on comparisons that paired against a stored record — plus two optional
+//!   layout-confirmation fields (DESIGN 5.3): `inconclusive_reason` (`"cap"` | `"unconfirmed"` |
+//!   `"placement"`, present when an `inconclusive` verdict records its stop reason) and
+//!   `confirmation` (present when a change verdict was confirmed or its confirmation was skipped:
+//!   `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed", second_verdict,
+//!   second_pct, second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}` |
+//!   `{status: "skipped-for-cost"}`, the last when the cost-adaptive pair default skipped the
+//!   confirmation of a cheap-and-micro pair), plus the optional `baseline_config_differs`
+//!   (`true` when the baseline run's `config_hash` differs from the current run's).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
@@ -395,6 +398,16 @@ fn comparison_value(comparison: &ComparisonOutcome) -> Value {
         "a_samples": comparison.a_samples,
         "b_samples": comparison.b_samples,
     });
+    // Additive: the baseline's own quality note and config hash, so an
+    // archived comparison shows what it was compared against without
+    // the local history store. Solo rows and comparisons produced
+    // before the fields existed carry neither.
+    if let Some(note) = comparison.baseline_note {
+        value["baseline_note"] = json!(note_value(note));
+    }
+    if let Some(hash) = &comparison.baseline_config_hash {
+        value["baseline_config_hash"] = json!(hash);
+    }
     confirm_fields(
         &mut value,
         comparison.inconclusive_reason,
@@ -590,6 +603,8 @@ mod tests {
         ComparisonOutcome {
             a: "cand".to_owned(),
             b: "base".to_owned(),
+            baseline_note: None,
+            baseline_config_hash: None,
             diff_mean: 12.3,
             pct: 1.23,
             ci: (0.8, 1.6),
@@ -727,6 +742,55 @@ mod tests {
                 .len(),
             40
         );
+    }
+
+    #[test]
+    fn comparison_baseline_annotation_is_optional() {
+        // A comparison that paired against a stored record carries the
+        // baseline's own quality note and config hash; solo rows and
+        // comparisons produced before the fields carry neither.
+        let mut annotated = comparison(CompareMode::ReplayInterleave);
+        annotated.baseline_note = Some(Note::Imprecise);
+        annotated.baseline_config_hash = Some("0123abcd".to_owned());
+        let entries = [
+            ReportEntry {
+                tags: &[],
+                id: "sort/annotated",
+                outcome: &outcome(Note::None),
+                comparison: Some(&annotated),
+                throughput: None,
+            },
+            ReportEntry {
+                tags: &[],
+                id: "sort/plain",
+                outcome: &outcome(Note::None),
+                comparison: Some(&comparison(CompareMode::ReplayInterleave)),
+                throughput: None,
+            },
+        ];
+        let info = RunInfo {
+            session_start: None,
+            session_end: None,
+            fingerprint: None,
+            harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+            toolchain: None,
+            argv: vec!["tourbillon".to_owned()],
+            bench_ids: vec!["bench".to_owned()],
+            config_hash: "0123abcd".to_owned(),
+            compare_baseline_label: None,
+            removed: Vec::new(),
+            config: config(),
+            compare_baseline: None,
+            environment_warnings: Vec::new(),
+        };
+        let doc = run_document(&info, &entries);
+        let results = doc["results"].as_array().expect("results");
+        let annotated = &results[0]["comparison"];
+        assert_eq!(annotated["baseline_note"], "imprecise");
+        assert_eq!(annotated["baseline_config_hash"], "0123abcd");
+        let plain = &results[1]["comparison"];
+        assert!(plain.get("baseline_note").is_none(), "{plain}");
+        assert!(plain.get("baseline_config_hash").is_none(), "{plain}");
     }
 
     #[test]

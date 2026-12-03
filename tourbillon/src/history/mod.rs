@@ -1253,6 +1253,8 @@ mod tests {
         let comparison = ComparisonOutcome {
             a: "cand".to_owned(),
             b: "base".to_owned(),
+            baseline_note: None,
+            baseline_config_hash: None,
             diff_mean: 25.0,
             pct: 2.5,
             ci: (20.0, 30.0),

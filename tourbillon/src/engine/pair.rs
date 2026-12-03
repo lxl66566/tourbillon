@@ -193,6 +193,8 @@ pub fn compare_live(
     outcome.map(|stats| ComparisonOutcome {
         a: String::new(),
         b: String::new(),
+        baseline_note: None,
+        baseline_config_hash: None,
         diff_mean: stats.diff_mean,
         pct: percent(stats.diff_mean, stats.base_mean),
         ci: stats.ci,
@@ -516,6 +518,8 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
     ComparisonOutcome {
         a: String::new(),
         b: String::new(),
+        baseline_note: None,
+        baseline_config_hash: None,
         diff_mean,
         pct: percent(diff_mean, base_mean),
         ci,

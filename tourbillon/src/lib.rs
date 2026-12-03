@@ -2443,6 +2443,14 @@ fn measure_bench(
                 None
             },
         };
+        // Annotate the comparison with the stored baseline's own
+        // quality note and config hash: the run document and the
+        // persisted record then show what was compared against
+        // without needing the baseline's results file.
+        if let Some(comparison) = comparison.as_mut() {
+            comparison.baseline_note = Some(stored.outcome.note);
+            comparison.baseline_config_hash = Some(stored.config_hash.to_hex());
+        }
     }
     // The comparison record persists with the per-bench result file
     // (DESIGN section 6.3), raw paired samples included, so later runs
