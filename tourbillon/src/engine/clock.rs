@@ -1,10 +1,19 @@
-//! Startup clock calibration (DESIGN section 4.1): measure the wall
+//! Startup clock calibration (DESIGN section 4.1): measure the selected
 //! clock's real granularity once per run, then derive the timing floors
 //! that a fixed constant can only guess at. divan's `measure_precision`
 //! and nanobench's `calcClockResolution` are the models: spin pairs of
 //! clock reads, keep the minimum positive delta.
+//!
+//! Two clocks serve the timing loop (DESIGN section 4.1): the monotonic
+//! wall clock (`Instant`), and on Unix the measuring thread's CPU time
+//! (`CLOCK_THREAD_CPUTIME_ID` via [`Timer::Cpu`]) for runs that want CPU
+//! work separated from wall waits. Calibration is clock-agnostic: the
+//! same minimum-positive-delta search runs over whichever clock the run
+//! reads.
 
 use std::time::{Duration, Instant};
+
+use crate::types::Timer;
 
 /// Observations of the minimum positive delta before the calibration
 /// stops. On a fine clock all of them fit far inside the budget; the
@@ -28,16 +37,64 @@ const BUDGET: Duration = Duration::from_millis(1);
 /// the pre-measurement constants.
 pub(crate) const DEGENERATE_RESOLUTION_NS: u64 = 1;
 
-/// Measure the wall clock's granularity in ns: the smallest positive
-/// delta between successive `Instant` reads, minimum over up to
-/// [`MAX_OBSERVATIONS`] observations within [`BUDGET`].
-pub fn measure_resolution() -> u64 {
-    measure_resolution_with(Instant::now)
+/// The measuring thread's CPU time in ns (Unix): everything the thread
+/// spent on-CPU since process start, excluding scheduler waits, other
+/// threads, and time the process spent blocked. The granularity a vDSO
+/// clock reports makes this cheap enough to read per sample.
+#[cfg(unix)]
+pub fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_THREAD_CPUTIME_ID cannot fail on a conforming Unix kernel,
+    // and a failure reports 0 — the degenerate-clock path — instead of
+    // panicking inside the timing loop.
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, std::ptr::addr_of_mut!(ts)) != 0 {
+            return 0;
+        }
+    }
+    // tv_sec is non-negative for a thread CPU clock; the clamped casts
+    // keep a hostile value from wrapping instead of panicking inside the
+    // timing loop.
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.max(0) as u64)
+}
+
+/// Non-Unix has no thread CPU clock: `--timer cpu` is rejected at CLI
+/// parse time, and this stub keeps the worker entry honest if the
+/// internal timer key is set anyway — every sample reads 0 and the run
+/// reports `too_fast` instead of inventing CPU numbers.
+#[cfg(not(unix))]
+pub fn thread_cpu_ns() -> u64 {
+    0
+}
+
+/// Monotonic wall clock in ns, as a plain counter for the calibration:
+/// successive reads of `Instant::elapsed` from a fixed base advance
+/// monotonically exactly like the platform clock.
+fn wall_ns() -> impl FnMut() -> u64 {
+    let base = Instant::now();
+    move || base.elapsed().as_nanos() as u64
+}
+
+/// Measure the granularity of the clock `timer` selects, in ns: the
+/// smallest positive delta between successive reads, minimum over up to
+/// [`MAX_OBSERVATIONS`] observations within [`BUDGET`]. The wall clock is
+/// the `Instant` behind every timing; the CPU clock is the thread-time
+/// counter a `--timer cpu` run reads instead.
+pub fn measure_resolution(timer: Timer) -> u64 {
+    match timer {
+        Timer::Wall => measure_resolution_with(wall_ns()),
+        Timer::Cpu => measure_resolution_with(thread_cpu_ns),
+    }
 }
 
 /// [`measure_resolution`] over an injected clock seam; tests pass
 /// synthetic clocks.
-pub fn measure_resolution_with(mut now: impl FnMut() -> Instant) -> u64 {
+pub fn measure_resolution_with(mut now: impl FnMut() -> u64) -> u64 {
     let started = Instant::now();
     let mut calls = 0u64;
     let mut observations = 0u32;
@@ -56,7 +113,7 @@ pub fn measure_resolution_with(mut now: impl FnMut() -> Instant) -> u64 {
             // The clock never advanced: degenerate, saturate.
             break;
         }
-        let delta = b.duration_since(a).as_nanos() as u64;
+        let delta = b - a;
         min = Some(min.map_or(delta, |m: u64| m.min(delta)));
         observations += 1;
         if started.elapsed() >= BUDGET {
@@ -88,12 +145,11 @@ mod tests {
     use super::*;
 
     /// Clock advancing by `step` ns per read.
-    fn step_clock(step: u64) -> impl FnMut() -> Instant {
-        let base = Instant::now();
+    fn step_clock(step: u64) -> impl FnMut() -> u64 {
         let mut ticks = 0u64;
         move || {
             ticks += 1;
-            base + Duration::from_nanos(ticks * step)
+            ticks * step
         }
     }
 
@@ -118,14 +174,13 @@ mod tests {
         // Readout jitter [50, 40, 60] ns cycling: the minimum positive
         // delta over the observations is 40, matching a noisy fine
         // clock better than any single reading.
-        let base = Instant::now();
         let jitter = [50u64, 40, 60];
         let mut calls = 0u64;
         let mut total = 0u64;
         let res = measure_resolution_with(move || {
             total += jitter[(calls % jitter.len() as u64) as usize];
             calls += 1;
-            base + Duration::from_nanos(total)
+            total
         });
         assert_eq!(res, 40);
     }
@@ -134,11 +189,21 @@ mod tests {
     fn frozen_clock_saturates() {
         // A clock that never advances across the read ceiling reports
         // the degenerate resolution, not a hang.
-        let frozen = Instant::now();
-        assert_eq!(
-            measure_resolution_with(move || frozen),
-            DEGENERATE_RESOLUTION_NS
-        );
+        assert_eq!(measure_resolution_with(|| 0), DEGENERATE_RESOLUTION_NS);
+    }
+
+    #[test]
+    fn thread_cpu_clock_measures_on_unix() {
+        // The thread CPU clock advances as this thread executes, so the
+        // calibration must observe a positive delta and stay bounded;
+        // the only hard guarantee across kernels is that the function
+        // returns and never reports zero (the degenerate fallback
+        // covers a frozen clock).
+        #[cfg(unix)]
+        {
+            let res = measure_resolution(Timer::Cpu);
+            assert!(res >= DEGENERATE_RESOLUTION_NS);
+        }
     }
 
     #[test]

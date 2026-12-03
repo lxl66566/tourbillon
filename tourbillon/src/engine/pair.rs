@@ -1,14 +1,14 @@
 //! Paired sampling and statistics of the interleaved A/B comparison
 //! (DESIGN section 5).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{clock, confirm::settle_copies, probe, rusage, stats, time_n, worker::Worker};
+use super::{confirm::settle_copies, rusage, stats, time_n, worker::Worker};
 use crate::{
     error::Error,
     types::{
         AbOutcome, BenchFn, CompareMode, ComparisonOutcome, InconclusiveReason, MeasureConfig,
-        SampleSet, Verdict,
+        SampleSet, Timer, Verdict,
     },
 };
 
@@ -36,11 +36,12 @@ impl SampleClient for Worker {
 /// duplicated pair (DESIGN section 5.3), a single body otherwise.
 struct LocalBodies<'a> {
     bodies: Vec<BenchFn<'a>>,
+    timer: Timer,
 }
 
 impl SampleClient for LocalBodies<'_> {
     fn sample(&mut self, iters: u64, copy: usize) -> Result<u64, Error> {
-        Ok(time_n(iters, self.bodies[copy]))
+        Ok(time_n(self.timer, iters, self.bodies[copy]))
     }
 
     fn finish(&mut self) -> Result<(), Error> {
@@ -299,13 +300,12 @@ pub fn pair_is_micro(cand_iters: u64, base_iters: u64) -> bool {
 /// dispatch layer probes each arm once, feeds the results into
 /// [`compare_arms_probed`], and classifies the pair's cost from them
 /// (see [`pair_is_micro`]) — the estimate reuses a probe the pair loop
-/// needs anyway, so it is free.
+/// needs anyway, so it is free. Under the CPU clock the probe carries a
+/// wall budget of the run's `max_time`: CPU-cost sizing cannot see the
+/// wall waits a wait-dominated arm spends, so every round request is
+/// clamped by the body's observed wall cost.
 pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
-    probe::probe(
-        &mut |iters| time_n(iters, f),
-        cfg.slice_ns,
-        clock::probe_min_timing_ns(cfg.timer_resolution_ns),
-    )
+    super::run_probe(&mut |iters| time_n(cfg.timer, iters, f), cfg)
 }
 
 /// Interleaved paired measurement of two in-process callables (DESIGN
@@ -386,17 +386,23 @@ pub fn compare_arms_probed(
     // warm-up instead of steady-state time. One execution per copy
     // settles that outside the measured pairs.
     for body in &mut cand {
-        time_n(1, &mut **body);
+        time_n(cfg.timer, 1, &mut **body);
     }
     for body in &mut base {
-        time_n(1, &mut **body);
+        time_n(cfg.timer, 1, &mut **body);
     }
     // Kernel-time window: the interleaved sampling, after the arm probes
     // (warm-up, DESIGN section 4.5).
     let usage_before = rusage::Snapshot::take();
     let mut pairs = AlternatingPairs {
-        cand: LocalBodies { bodies: cand },
-        base: LocalBodies { bodies: base },
+        cand: LocalBodies {
+            bodies: cand,
+            timer: cfg.timer,
+        },
+        base: LocalBodies {
+            bodies: base,
+            timer: cfg.timer,
+        },
         cand_iters,
         base_iters,
         pair_index: 0,
@@ -435,6 +441,13 @@ fn pair_outcome(
         .iter()
         .chain(&stats.base_ns)
         .fold(0u64, |acc, ns| acc.saturating_add(*ns));
+    // The kernel share is a fraction of wall time: the accumulated
+    // sample values on wall-clock runs, or the loop's wall window on
+    // CPU-clock runs, whose sample values carry CPU time.
+    let kernel_base_ns = match cfg.timer {
+        Timer::Wall => sampled_wall_ns,
+        Timer::Cpu => stats.wall_ns,
+    };
     let (verdict, placement) = settle_copies(stats.verdict, &stats.copy_evidence, stats.diff_mean);
     let duplicated = copies >= 2;
     AbOutcome {
@@ -459,7 +472,7 @@ fn pair_outcome(
         cand_samples: stats.cand_ns,
         base_samples: stats.base_ns,
         kernel_share: usage_before.and_then(|before| {
-            rusage::kernel_share(before, rusage::Snapshot::take(), sampled_wall_ns)
+            rusage::kernel_share(before, rusage::Snapshot::take(), kernel_base_ns)
         }),
     }
 }
@@ -582,6 +595,10 @@ pub(super) struct PairStats {
     pub pairs: usize,
     pub cand_ns: Vec<u64>,
     pub base_ns: Vec<u64>,
+    /// Wall time of the whole loop window, ns: the kernel-share
+    /// denominator on CPU-clock runs, whose sample values carry CPU
+    /// time.
+    pub wall_ns: u64,
     pub copy_evidence: Vec<CopyEvidence>,
 }
 
@@ -604,10 +621,13 @@ pub(super) struct PairStats {
 ///    both verdict stops: a draw landing in one mode of a multimodal body settles a misleadingly
 ///    tight CI on that mode alone, so the caller's floor keeps the loop sampling toward the other
 ///    modes. The cap is not floored.
-/// 2. Hard cap on accumulated wall time: stop with `Inconclusive`, never silently pretending
-///    confidence. The budget counts both sides' sample times plus the parent-side overhead the
-///    sample values do not carry (worker RPC round-trips, the checks' own analysis), and the pair
-///    count is capped at `MAX_PAIRS`.
+/// 2. Hard cap on the accumulated budget, and the pair count capped at
+///    `MAX_PAIRS`: stop with `Inconclusive`, never silently pretending confidence.
+///    On wall-clock runs the budget counts both sides' sample times plus the
+///    parent-side overhead the sample values do not carry (worker RPC round-trips,
+///    the checks' own analysis). On CPU-clock runs the sample values carry CPU
+///    time, so a parallel wall window over the loop keeps the cap a wall bound
+///    on wait-dominated arms.
 ///
 /// A zero baseline mean degenerates the noise band to a point (threshold
 /// 0: any CI entirely below or above zero is a verdict) and leaves the
@@ -641,6 +661,13 @@ pub(super) fn pair_loop(
         .map(|_| stats::Welford::new())
         .collect::<Vec<_>>();
     let mut elapsed_ns = 0u64;
+    // Wall window of a CPU-clock run: the sample values carry CPU time,
+    // so the accumulated budget caps CPU work; the window keeps the cap
+    // a wall bound on the loop for wait-dominated arms. Wall-clock runs
+    // budget their own sample values, which already are wall time.
+    let wall_started = Instant::now();
+    let wall_deadline = (cfg.timer == Timer::Cpu)
+        .then(|| wall_started + Duration::from_nanos(cfg.max_time_ns));
     // Parent-side wall time the sample values do not carry: worker RPC
     // round-trips and the stopping checks' own analysis. Budgeted like
     // sample time so `--max-time` bounds the whole loop.
@@ -701,7 +728,10 @@ pub(super) fn pair_loop(
                 _ => {},
             }
         }
-        if elapsed_ns.saturating_add(overhead_ns) > cfg.max_time_ns || d.len() > MAX_PAIRS {
+        if elapsed_ns.saturating_add(overhead_ns) > cfg.max_time_ns
+            || wall_deadline.is_some_and(|deadline| Instant::now() > deadline)
+            || d.len() > MAX_PAIRS
+        {
             cap_hit = true;
             break 'stop Verdict::Inconclusive;
         }
@@ -759,6 +789,7 @@ pub(super) fn pair_loop(
         pairs: d.len(),
         cand_ns: a_ns,
         base_ns: b_ns,
+        wall_ns: wall_started.elapsed().as_nanos() as u64,
         copy_evidence,
     })
 }
@@ -854,6 +885,7 @@ mod tests {
             max_time_ns,
             noise_threshold: 0.01,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 0,
         }
     }
@@ -887,6 +919,7 @@ mod tests {
             max_time_ns: 500_000_000,
             noise_threshold: 0.25,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 0,
         }
     }
@@ -1612,6 +1645,7 @@ mod tests {
                 pairs: 8,
                 cand_ns: vec![5_000; 8],
                 base_ns: vec![10_000; 8],
+                wall_ns: 0,
                 copy_evidence: agreeing,
             },
             4,
@@ -1673,6 +1707,7 @@ mod tests {
                 pairs: 8,
                 cand_ns: vec![900; 8],
                 base_ns: vec![1000; 8],
+                wall_ns: 0,
                 copy_evidence: disagreeing,
             },
             4,
@@ -1698,6 +1733,7 @@ mod tests {
                 pairs: 4,
                 cand_ns: vec![1000; 4],
                 base_ns: vec![1000; 4],
+                wall_ns: 0,
                 copy_evidence: Vec::new(),
             },
             1,

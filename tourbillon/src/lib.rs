@@ -986,6 +986,21 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
         eprintln!("worker error: no benchmark at plan index {index}");
         return 2;
     };
+    // The spawn site carries the run's `--timer` choice through the
+    // reserved internal environment; a missing key (a bare worker
+    // invocation) keeps the wall clock, and an unreadable one is a
+    // programmer error that fails loud instead of silently mixing
+    // clocks.
+    let timer = match std::env::var(engine::WORKER_TIMER_KEY) {
+        Ok(raw) => engine::Timer::from_name(&raw).unwrap_or_else(|| {
+            eprintln!(
+                "worker error: unknown timer `{raw}` in {}",
+                engine::WORKER_TIMER_KEY
+            );
+            std::process::exit(2);
+        }),
+        Err(_) => engine::Timer::Wall,
+    };
     // Body I/O isolation, before any body code can run (DESIGN section
     // 5.1): the real stdin/stdout — the parent's RPC pipes — are
     // duplicated for the protocol, stdin points at the null device and
@@ -1000,9 +1015,14 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
     let isolated = stdio::isolate_worker_stdio();
     let mut body = (bench.start)();
     let result = match isolated {
-        Ok((reader, writer)) => {
-            engine::worker_serve(reader, writer, &bench.meta.id, frame.as_ref(), &mut *body)
-        },
+        Ok((reader, writer)) => engine::worker_serve(
+            reader,
+            writer,
+            &bench.meta.id,
+            timer,
+            frame.as_ref(),
+            &mut *body,
+        ),
         Err(err) => {
             eprintln!(
                 "worker warning: cannot isolate stdio ({err}); the bench body's own I/O may \
@@ -1012,6 +1032,7 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
                 std::io::stdin().lock(),
                 std::io::stdout().lock(),
                 &bench.meta.id,
+                timer,
                 frame.as_ref(),
                 &mut *body,
             )
@@ -1258,7 +1279,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         eprintln!("warning: {warning}");
     }
 
-    let resolution_ns = engine::measure_resolution();
+    let resolution_ns = engine::measure_resolution(cli.timer);
     let cfg = run_measure_config(cli, resolution_ns);
     // The cache key hashes the knobs the user requested (DESIGN section
     // 6.2): the effective slice raised on a coarse clock is measured
@@ -1278,29 +1299,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     };
     let session_start = SystemTime::now();
 
-    // A broken history or an unfingerprintable executable must never fail
-    // the run (DESIGN section 12): the run degrades to stateless, without
-    // resume or persistence.
-    let exe = std::env::current_exe().ok();
-    let fp = exe
-        .as_ref()
-        .and_then(|exe| match history::hash_executable(exe) {
-            Ok(fp) => Some(fp),
-            Err(err) => {
-                eprintln!("warning: cannot fingerprint the running executable: {err}");
-                None
-            },
-        });
-    // Discovered once per run: the same root opens the history store and
-    // annotates the run's git facts, so any discovery warning prints once.
-    let ws_root = workspace_root();
-    let history = match history::open(Some(ws_root.clone())) {
-        Ok(history) => Some(history),
-        Err(err) => {
-            eprintln!("warning: history unavailable: {err}");
-            None
-        },
-    };
+    let (exe, fp, ws_root, history) = discover_run_state();
 
     // Comparison target (DESIGN section 6.6), resolved before the loop so
     // `latest` names a run completed before this one. A missing `latest`
@@ -1333,26 +1332,15 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         .zip(fp)
         .filter(|_| !selected.is_empty() || !selected_pairs.is_empty())
         .map(|(history, fp)| {
-            let meta = history::RunMeta {
-                fingerprint: fp,
-                harness_version: env!("CARGO_PKG_VERSION").to_owned(),
-                // Not observable without spawning a compiler; left null
-                // rather than guessed. meta.json annotations are
-                // best-effort and never part of any key.
-                toolchain: None,
-                argv: redacted_argv(),
-                session_start: unix_secs(session_start),
-                session_end: None,
-                session_start_ns: unix_nanos(session_start),
-                session_end_ns: None,
-                bench_ids: plan_ids.clone(),
-                timer_resolution_ns: cfg.timer_resolution_ns,
-                effective_slice_ns: cfg.slice_ns,
-                environment_warnings: env_warnings.clone(),
-                cached_rows: None,
-                tracked_env: tracked_env.clone(),
-                git: git_annotation(&ws_root),
-            };
+            let meta = run_start_meta(
+                fp,
+                &plan_ids,
+                &cfg,
+                &env_warnings,
+                &tracked_env,
+                &ws_root,
+                session_start,
+            );
             persist_run_start(history, fp, exe.as_deref(), &meta);
             (history, fp, meta)
         });
@@ -2076,6 +2064,16 @@ fn compare_bench(
     // statically loaded benches, and this guard covers a fallback
     // taken after a replay attempt failed.
     let loaded = || -> Option<ComparisonOutcome> {
+        if stored.timer != cfg.timer {
+            eprintln!(
+                "warning: `{}` baseline measured with the {} timer, this run uses {}; skipping \
+                 the cross-session comparison",
+                meta.id,
+                stored.timer.name(),
+                cfg.timer.name()
+            );
+            return None;
+        }
         if outcome.note == Note::TooFast {
             eprintln!(
                 "warning: `{}` measured below timer resolution; skipping its cross-session \
@@ -2126,6 +2124,7 @@ fn compare_bench(
             &target.cand_exe,
             meta.index,
             &meta.id,
+            cfg.timer,
             worker_env,
             pad_len,
             None,
@@ -2136,6 +2135,7 @@ fn compare_bench(
             base_exe,
             base_index,
             &meta.id,
+            cfg.timer,
             &[],
             pad_len,
             None,
@@ -2383,6 +2383,7 @@ fn measure_bench(
                 unix_secs(started),
                 elapsed_ns(started),
                 Some(cfg.timer_resolution_ns),
+                cfg.timer,
             )
             .with_env_hash(identity.env);
             // A failed checkpoint never fails the run; the next run
@@ -2580,6 +2581,7 @@ fn redraw_pair(
             &exe,
             meta.index,
             &meta.id,
+            cfg.timer,
             &[],
             pad_len,
             arm_copy,
@@ -2634,6 +2636,74 @@ fn rerun_matches(cli: &cli::Cli, id: &str) -> bool {
     cli.rerun
         .as_ref()
         .is_some_and(|pattern| cli::pattern_matches(pattern, id))
+}
+
+/// Run-state discovery, done once per run: the running executable and
+/// its fingerprint, the workspace root, and the history store. Warnings
+/// only — a broken history or an unfingerprintable executable never
+/// fails the run; it degrades to stateless, without resume or
+/// persistence. The same root opens the history store and annotates the
+/// run's git facts, so any discovery warning prints once.
+fn discover_run_state() -> (
+    Option<std::path::PathBuf>,
+    Option<history::Fingerprint>,
+    std::path::PathBuf,
+    Option<history::History>,
+) {
+    let exe = std::env::current_exe().ok();
+    let fp = exe
+        .as_ref()
+        .and_then(|exe| match history::hash_executable(exe) {
+            Ok(fp) => Some(fp),
+            Err(err) => {
+                eprintln!("warning: cannot fingerprint the running executable: {err}");
+                None
+            },
+        });
+    let ws_root = workspace_root();
+    let history = match history::open(Some(ws_root.clone())) {
+        Ok(history) => Some(history),
+        Err(err) => {
+            eprintln!("warning: history unavailable: {err}");
+            None
+        },
+    };
+    (exe, fp, ws_root, history)
+}
+
+/// The run's `meta.json` record at run start (DESIGN sections 6.3-6.5):
+/// session bookkeeping, the measurement knobs and environment census,
+/// the full plan, and the tracked-environment identity. Annotations
+/// are best-effort and never part of any key; the toolchain is not
+/// observable without spawning a compiler, so it is left null rather
+/// than guessed.
+fn run_start_meta(
+    fp: history::Fingerprint,
+    plan_ids: &[String],
+    cfg: &MeasureConfig,
+    env_warnings: &[String],
+    tracked_env: &std::collections::BTreeMap<String, Option<String>>,
+    ws_root: &std::path::Path,
+    session_start: SystemTime,
+) -> history::RunMeta {
+    history::RunMeta {
+        fingerprint: fp,
+        harness_version: env!("CARGO_PKG_VERSION").to_owned(),
+        toolchain: None,
+        argv: redacted_argv(),
+        session_start: unix_secs(session_start),
+        session_end: None,
+        session_start_ns: unix_nanos(session_start),
+        session_end_ns: None,
+        bench_ids: plan_ids.to_vec(),
+        timer: cfg.timer,
+        timer_resolution_ns: cfg.timer_resolution_ns,
+        effective_slice_ns: cfg.slice_ns,
+        environment_warnings: env_warnings.to_vec(),
+        cached_rows: None,
+        tracked_env: tracked_env.clone(),
+        git: git_annotation(ws_root),
+    }
 }
 
 /// Run-start bookkeeping (DESIGN sections 6.3-6.5): the in-progress
@@ -2749,6 +2819,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::types::Timer;
 
     #[test]
     fn bench_fn_body_runs_once_per_call() {
@@ -3435,6 +3506,7 @@ mod tests {
             max_time_ns: u64::MAX,
             noise_threshold: 0.01,
             min_samples: 4,
+            timer: Timer::Wall,
             timer_resolution_ns: 0,
         };
         assert_eq!(bench_measure_config(&cfg, None).min_samples, 4);
@@ -3543,6 +3615,7 @@ mod tests {
             1_700_000_000,
             1_000,
             Some(25),
+            Timer::Wall,
         )
     }
 

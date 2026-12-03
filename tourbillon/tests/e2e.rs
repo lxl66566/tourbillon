@@ -703,6 +703,10 @@ fn run_tests() -> i32 {
             no_resume_remeasures_everything,
         ),
         (
+            "cpu_timer_annotates_the_document_and_remeasures",
+            cpu_timer_annotates_the_document_and_remeasures,
+        ),
+        (
             "rerun_remeasures_only_matching",
             rerun_remeasures_only_matching,
         ),
@@ -1177,6 +1181,47 @@ fn no_resume_remeasures_everything() {
     for result in &results_of(&json_stdout(&out)) {
         assert_eq!(result["provenance"], "measured", "{result}");
     }
+}
+
+/// `--timer cpu` (Unix): the run document records the clock, and
+/// switching the timer re-measures instead of resuming — the choice is
+/// its own dimension in `config_hash`, because a CPU-time record and a
+/// wall-time record are numbers about different quantities.
+#[cfg(unix)]
+fn cpu_timer_annotates_the_document_and_remeasures() {
+    let ws = TempWorkspace::new("cpu-timer");
+    assert_success(&ws.run(&[]));
+    let out = ws.run(&["--timer", "cpu", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(doc["config"]["timer"], "cpu", "{doc}");
+    for result in &results_of(&doc) {
+        assert_eq!(result["provenance"], "measured", "{result}");
+        // CPU time of a busy-loop body is the body itself; a positive
+        // per-iteration mean is the smoke check that the thread CPU
+        // clock actually advanced.
+        assert!(result["estimate"]["mean_ns"].as_f64().expect("mean") > 0.0);
+    }
+    // Switching back to wall time re-measures too: the two clocks share
+    // no cache dimension.
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    for result in &results_of(&json_stdout(&out)) {
+        assert_eq!(result["provenance"], "measured", "{result}");
+    }
+    // A plain rerun of the wall config resumes, proving the timer is
+    // the only thing that changed in the key.
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    for result in &results_of(&json_stdout(&out)) {
+        assert_eq!(result["provenance"], "cached", "{result}");
+    }
+}
+
+#[cfg(not(unix))]
+fn cpu_timer_annotates_the_document_and_remeasures() {
+    // The thread CPU clock is Unix-only; the flag itself is rejected at
+    // parse time on the other platforms (unit-tested in the CLI).
 }
 
 fn rerun_remeasures_only_matching() {

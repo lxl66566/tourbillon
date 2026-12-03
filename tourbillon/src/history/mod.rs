@@ -20,7 +20,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::{
     error::Error,
-    types::{BenchOutcome, ComparisonOutcome, SampleSet},
+    types::{BenchOutcome, ComparisonOutcome, SampleSet, Timer},
 };
 
 /// Identity of an executable: xxh3-128 over the masked binary
@@ -102,6 +102,11 @@ pub struct StoredResult {
     /// the fresh run's one-tick IQR floor (`resolution / iters`).
     /// `None` on records written before the field existed.
     pub timer_resolution_ns: Option<u64>,
+    /// Clock the samples were measured on (`wall` or `cpu`, DESIGN
+    /// section 4.1): a loaded comparison refuses to pair samples of one
+    /// clock with the other. Defaults to `Wall` on records written
+    /// before the field existed.
+    pub timer: Timer,
     /// Comparison record; present only in compare runs.
     pub comparison: Option<StoredComparison>,
 }
@@ -117,6 +122,7 @@ impl StoredResult {
         started_at: u64,
         duration_ns: u64,
         timer_resolution_ns: Option<u64>,
+        timer: Timer,
     ) -> Self {
         Self {
             outcome,
@@ -126,6 +132,7 @@ impl StoredResult {
             started_at,
             duration_ns,
             timer_resolution_ns,
+            timer,
             comparison: None,
         }
     }
@@ -189,6 +196,11 @@ pub struct RunMeta {
     pub session_end_ns: Option<u64>,
     /// Benchmark ids of this run.
     pub bench_ids: Vec<String>,
+    /// Clock the run measured with (`wall` or `cpu`, DESIGN section 4.1):
+    /// informational like every host fact, never part of any key — the
+    /// knob itself is hashed into `config_hash`, the annotation travels
+    /// here so an archived run says what its numbers mean.
+    pub timer: Timer,
     /// Measured timer resolution, ns — a host fact of the measurement
     /// (DESIGN section 4.1), never part of any key: results hashed from
     /// the requested knobs stay comparable while the effective slice a
@@ -1035,6 +1047,7 @@ mod tests {
             1_700_000_000,
             1_000_000_000,
             Some(25),
+            Timer::Wall,
         )
     }
 
@@ -1049,6 +1062,7 @@ mod tests {
             session_start_ns: 1_000_000_000,
             session_end_ns: Some(session_end * 1_000_000_000),
             bench_ids: vec![],
+            timer: Timer::Wall,
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),

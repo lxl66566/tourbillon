@@ -32,7 +32,10 @@ pub fn bench_key(id: &str) -> BenchKey {
 /// xxh3-128 over the measurement-affecting knobs (DESIGN section 6.2).
 /// Floats are hashed as bit patterns, not values, so the hash is exact:
 /// `0.02` hashes identically across platforms and `NaN` payloads cannot
-/// alias real configurations. Analysis-only knobs are excluded.
+/// alias real configurations. Analysis-only knobs are excluded. The
+/// timer choice is hashed as its wire name: it changes what the numbers
+/// mean (wall time versus CPU time), so switching it re-measures instead
+/// of mixing records under one key.
 #[must_use]
 pub fn config_hash(cfg: &MeasureConfig) -> ConfigHash {
     let mut h = Xxh3::new();
@@ -42,6 +45,7 @@ pub fn config_hash(cfg: &MeasureConfig) -> ConfigHash {
     h.write(&cfg.confidence.to_bits().to_le_bytes());
     h.write(&cfg.noise_threshold.to_bits().to_le_bytes());
     h.write(&cfg.min_samples.to_le_bytes());
+    h.write(cfg.timer.name().as_bytes());
     ConfigHash(h.digest128())
 }
 
@@ -76,6 +80,7 @@ mod tests {
     };
 
     use super::{super::mask::pe_fixture, *};
+    use crate::types::Timer;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     /// Temp file removed on drop; tests write fixture binaries through it.
@@ -190,6 +195,7 @@ mod tests {
             confidence: 0.95,
             noise_threshold: 0.01,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 25,
         };
         assert_eq!(config_hash(&base), config_hash(&base));
@@ -233,11 +239,20 @@ mod tests {
             ..base
         };
         assert_ne!(config_hash(&base), config_hash(&floored));
+        // The timer choice changes what the numbers mean (wall time
+        // versus CPU time), so it is its own dimension in the key:
+        // switching it re-measures instead of resuming the other
+        // clock's records.
+        let cpu_timed = MeasureConfig {
+            timer: Timer::Cpu,
+            ..base
+        };
+        assert_ne!(config_hash(&base), config_hash(&cpu_timed));
         // The hex form is persisted in results files, so the digest of a
         // fixed config is pinned byte-for-byte.
         assert_eq!(
             config_hash(&base).to_hex(),
-            "41144dac69e15c967ae544ddf62c5672"
+            "f902ec4e907350d53012ff575e819521"
         );
     }
 }

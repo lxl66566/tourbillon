@@ -69,6 +69,11 @@ Benchmark harness options:
   --slice <dur>             Probe target duration (default: 5ms, min: 100us;
                             the default is raised on a coarse clock so a
                             sample spans 1000 timer ticks)
+  --timer <wall|cpu>        Which clock the samples measure (default:
+                            wall). `cpu` times the measuring thread's
+                            CPU work, excluding scheduler waits and
+                            preemption; Unix only. Part of the cache key:
+                            switching it re-measures
   --precision <pct>         Target relative CI half-width (default: 2%)
   --confidence <pct>        CI confidence level (default: 95%)
   --noise-threshold <pct>   Comparison noise band (default: 1%)
@@ -196,6 +201,13 @@ pub struct Cli {
     pub gc: Option<usize>,
     /// `--slice`: probe target duration (default 5 ms, min 100 us).
     pub slice: Duration,
+    /// `--timer wall|cpu`: the clock the timing loop reads. Default
+    /// wall; `cpu` measures the measuring thread's CPU time (Unix
+    /// only), separating CPU work from wall waits. Measurement-affecting:
+    /// hashed into `config_hash`, because the choice changes what the
+    /// numbers mean — a cached CPU-time record never renders in a
+    /// wall-time run and vice versa.
+    pub timer: crate::types::Timer,
     /// `--precision <pct>` as a fraction (default 2%).
     pub precision: f64,
     /// `--confidence <pct>` as a fraction (default 95%).
@@ -216,12 +228,12 @@ pub struct Cli {
     /// `config_hash`.
     pub share_threshold: f64,
     /// `--layout-copies <n>`: layout copies each A/B pair arm is
-/// measured at (DESIGN section 5.3); 0 disables duplication.
-/// `None` when the flag was not passed: the pair's own spec wins
-/// over an explicit flag, and an unset pair resolves cost-adaptively
-/// (a cheap-and-micro pair drops the sweep). Analysis-only: never
-/// hashed into `config_hash` — pairs are always re-measured, so the
-/// knob never invalidates cached solo results.
+    /// measured at (DESIGN section 5.3); 0 disables duplication.
+    /// `None` when the flag was not passed: the pair's own spec wins
+    /// over an explicit flag, and an unset pair resolves cost-adaptively
+    /// (a cheap-and-micro pair drops the sweep). Analysis-only: never
+    /// hashed into `config_hash` — pairs are always re-measured, so the
+    /// knob never invalidates cached solo results.
     pub layout_copies: Option<usize>,
     /// `--confirm-draws <n>`: how many confirmation draws settle a
     /// change verdict (DESIGN section 5.3); a false verdict whose
@@ -270,6 +282,7 @@ impl Default for Cli {
             rerun: None,
             gc: None,
             slice: DEFAULT_SLICE,
+            timer: crate::types::Timer::Wall,
             precision: 0.02,
             confidence: 0.95,
             noise_threshold: 0.01,
@@ -299,6 +312,7 @@ impl Cli {
             max_time_ns: crate::nanos_saturated(self.max_time),
             noise_threshold: self.noise_threshold,
             min_samples: self.min_samples,
+            timer: self.timer,
             timer_resolution_ns: 0,
         }
     }
@@ -372,6 +386,10 @@ where
                     )));
                 }
                 cli.slice = duration;
+            },
+            Long("timer") => {
+                let raw = value(&mut parser, "--timer")?;
+                cli.timer = parse_timer(&raw)?;
             },
             Long("precision") => {
                 cli.precision =
@@ -492,6 +510,26 @@ fn usage(err: &lexopt::Error) -> Error {
     Error::Usage(err.to_string())
 }
 
+/// Parse `--timer wall|cpu`. `cpu` needs the Unix thread CPU clock
+/// (`CLOCK_THREAD_CPUTIME_ID`); on other platforms the flag is rejected
+/// here instead of degrading to wall time in a run that asked for CPU
+/// time.
+fn parse_timer(raw: &str) -> Result<crate::types::Timer, Error> {
+    let Some(timer) = crate::types::Timer::from_name(raw) else {
+        return Err(Error::Usage(format!(
+            "--timer must be wall or cpu, got `{raw}`"
+        )));
+    };
+    #[cfg(not(unix))]
+    if timer == crate::types::Timer::Cpu {
+        return Err(Error::Usage(format!(
+            "--timer cpu requires the Unix thread CPU clock, which this platform does not \
+             provide, got `{raw}`"
+        )));
+    }
+    Ok(timer)
+}
+
 fn parse_color(raw: &str) -> Result<ColorMode, Error> {
     match raw {
         "auto" => Ok(ColorMode::Auto),
@@ -527,8 +565,8 @@ fn parse_worker_env(raw: &str) -> Result<crate::engine::WorkerEnv, Error> {
     if key.starts_with(crate::engine::INTERNAL_ENV_PREFIX) {
         return Err(Error::Usage(format!(
             "--worker-env keys may not use the reserved internal prefix              `{}`; these \
-             keys steer the harness (layout copy, pad, RPC              token), not the bench \
-             environment, got `{key}`",
+             keys steer the harness (layout copy, pad, RPC              token, worker timer), not \
+             the bench environment, got `{key}`",
             crate::engine::INTERNAL_ENV_PREFIX
         )));
     }
@@ -933,6 +971,30 @@ mod tests {
             with.measure_config(),
             parse(&[]).expect("defaults").measure_config()
         );
+    }
+
+    #[test]
+    fn timer_forms() {
+        // The default is the wall clock, and the flag round-trips.
+        assert_eq!(
+            parse(&[]).expect("defaults").timer,
+            crate::types::Timer::Wall
+        );
+        let cli = parse(&["--timer", "wall"]).expect("wall parses");
+        assert_eq!(cli.timer, crate::types::Timer::Wall);
+        let msg = usage_error(&["--timer", "monotonic"]);
+        assert!(msg.contains("wall or cpu"), "{msg}");
+        // The timer is a measurement knob: switching it changes the
+        // cache key, so a CPU-time run never resumes wall records.
+        #[cfg(unix)]
+        {
+            let cpu = parse(&["--timer", "cpu"]).expect("cpu parses on unix");
+            assert_eq!(cpu.timer, crate::types::Timer::Cpu);
+            assert_ne!(
+                cpu.measure_config(),
+                parse(&[]).expect("defaults").measure_config()
+            );
+        }
     }
 
     #[test]

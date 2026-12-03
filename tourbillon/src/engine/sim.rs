@@ -20,7 +20,7 @@
 use std::{fmt, time::Instant};
 
 use super::{clock, pair, probe, solo, stats};
-use crate::types::{BenchOutcome, MeasureConfig, Verdict};
+use crate::types::{BenchOutcome, MeasureConfig, Timer, Verdict};
 
 /// True per-iteration mean of every solo scenario, ns.
 const MU: f64 = 1000.0;
@@ -449,6 +449,8 @@ fn sim_cfg(precision: f64) -> MeasureConfig {
         confidence: 0.95,
         max_time_ns: u64::MAX,
         noise_threshold: 0.01,
+        min_samples: 0,
+        timer: Timer::Wall,
         timer_resolution_ns: TICK,
     }
 }

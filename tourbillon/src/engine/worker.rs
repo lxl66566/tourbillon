@@ -19,7 +19,7 @@ use super::{clock, probe, time_n};
 use crate::{
     error::Error,
     layout::ARM_COPY_KEY,
-    types::{BenchFn, MeasureConfig},
+    types::{BenchFn, MeasureConfig, Timer},
 };
 
 /// argv marker for worker mode: `<bench-binary> __tourbillon-worker <index>`
@@ -39,7 +39,8 @@ const PROTOCOL_VERSION: u64 = 3;
 
 /// Prefix of the harness's internal worker environment keys: the layout
 /// copy selector (`layout::ARM_COPY_KEY`), the layout pad
-/// ([`LAYOUT_PAD_KEY`]), and the RPC framing token ([`RPC_TOKEN_KEY`]).
+/// ([`LAYOUT_PAD_KEY`]), the RPC framing token ([`RPC_TOKEN_KEY`]), and
+/// the worker's timer ([`WORKER_TIMER_KEY`]).
 /// `--worker-env` rejects it — these keys steer the harness's own
 /// machinery (a user override of the copy key would silently shift a
 /// solo arm to a different code copy, of the pad a drawn stack
@@ -51,6 +52,15 @@ pub const INTERNAL_ENV_PREFIX: &str = "__TOURBILLON_";
 /// [`INTERNAL_ENV_PREFIX`] and never routed through the public
 /// [`WorkerEnv`] API.
 const RPC_TOKEN_KEY: &str = "__TOURBILLON_RPC_TOKEN";
+
+/// Internal environment key carrying the timer a spawned worker
+/// measures with (`wall` or `cpu`): the `--timer` choice is part of the
+/// run's measurement config, and the worker's samples must carry the
+/// same meaning as the parent's, so the spawn sites set it alongside
+/// the RPC token. Workers built before the key existed ignore it and
+/// measure wall time, which the `hello` handshake catches (see
+/// [`Worker::spawn`]).
+pub const WORKER_TIMER_KEY: &str = "__TOURBILLON_TIMER";
 
 /// Hex digits of a framing token.
 const TOKEN_LEN: usize = 16;
@@ -297,7 +307,13 @@ impl Worker {
     /// must complete the version and bench-id handshake before the
     /// endpoint is usable: the child serves the body of `bench_id`, and a
     /// desynced index is rejected instead of silently pairing wrong
-    /// bodies. `env` overrides the child's environment (see [`WorkerEnv`]);
+    /// bodies. `timer` selects the clock the worker samples with and is
+    /// applied through [`WORKER_TIMER_KEY`]; the handshake verifies the
+    /// worker echoes it back, so a cached baseline binary built before
+    /// the timer field existed (it always measures wall time) cannot
+    /// silently pair wall samples against CPU-time ones — the spawn
+    /// fails and the bench's comparison renders without a verdict.
+    /// `env` overrides the child's environment (see [`WorkerEnv`]);
     /// `pad_len` additionally applies the per-draw layout pad (see
     /// [`LayoutPadRng`]) — both workers of a draw pass the same length;
     /// `arm_copy` selects the layout copy of a duplicated A/B pair arm the
@@ -308,12 +324,13 @@ impl Worker {
         exe: &Path,
         bench_index: usize,
         bench_id: &str,
+        timer: Timer,
         env: &[WorkerEnv],
         pad_len: Option<u16>,
         arm_copy: Option<usize>,
         read_timeout: Duration,
     ) -> Result<Worker, Error> {
-        let mut command = worker_command(exe, bench_index, env, pad_len, arm_copy);
+        let mut command = worker_command(exe, bench_index, timer, env, pad_len, arm_copy);
         let frame = Frame::new();
         command.env(RPC_TOKEN_KEY, frame.token());
         let mut child = command.spawn()?;
@@ -339,7 +356,7 @@ impl Worker {
             .spawn(move || read_loop(stdout, &tx, &frame_token))
             // worker is dropped on the error path, killing the child.
             .map_err(Error::from)?;
-        worker.handshake(bench_id)?;
+        worker.handshake(bench_id, timer)?;
         Ok(worker)
     }
 
@@ -352,7 +369,7 @@ impl Worker {
         Error::Worker(format!("worker {}: {msg}", self.label))
     }
 
-    fn handshake(&mut self, bench_id: &str) -> Result<(), Error> {
+    fn handshake(&mut self, bench_id: &str, timer: Timer) -> Result<(), Error> {
         self.send(&json!({
             "type": Msg::Hello.to_wire(),
             "version": PROTOCOL_VERSION,
@@ -368,6 +385,30 @@ impl Worker {
         if !ok {
             return Err(Error::Protocol(format!(
                 "hello handshake mismatch for bench `{bench_id}`: {reply}"
+            )));
+        }
+        // Additive since the timer field: the worker echoes the clock it
+        // measures with. A missing echo is an older worker, which always
+        // measures wall time — fine for a wall run, a mixing error the
+        // caller must hear about for a CPU-time run.
+        let echoed = reply
+            .get("timer")
+            .and_then(Value::as_str)
+            .and_then(Timer::from_name);
+        let mismatch = match echoed {
+            Some(echoed) => echoed != timer,
+            None => timer != Timer::Wall,
+        };
+        if mismatch {
+            let got = echoed.map_or_else(
+                || "wall (no timer field: a worker built before --timer existed)".to_owned(),
+                |t| t.name().to_owned(),
+            );
+            return Err(Error::Protocol(format!(
+                "worker measures with the {} clock, the run selected {} — CPU-time and wall-time \
+                 samples cannot be compared",
+                got,
+                timer.name()
             )));
         }
         Ok(())
@@ -521,6 +562,7 @@ impl Drop for Worker {
 fn worker_command(
     exe: &Path,
     bench_index: usize,
+    timer: Timer,
     env: &[WorkerEnv],
     pad_len: Option<u16>,
     arm_copy: Option<usize>,
@@ -531,6 +573,7 @@ fn worker_command(
         .arg(bench_index.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+    command.env(WORKER_TIMER_KEY, timer.name());
     for entry in env {
         match &entry.value {
             Some(value) => {
@@ -589,7 +632,11 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<Line>, token: 
 /// line-JSON commands from `reader`, execute them against the bench body
 /// `f`, write one line-JSON reply per command to `writer`.
 ///
-/// `frame` token-prefixes every protocol line and skips unframed input
+/// `timer` is the clock the samples measure with — the dispatch side
+/// resolves it from the spawn environment ([`WORKER_TIMER_KEY`]) so the
+/// worker's samples carry the same meaning as the parent's run, and the
+/// `hello` reply echoes it back for the handshake check. `frame`
+/// token-prefixes every protocol line and skips unframed input
 /// (see [`Frame`]); `None` serves bare line-JSON. `bench_id` is the
 /// canonical id of the served bench: the `hello` handshake must address
 /// exactly that id, so a parent passing a wrong plan index is rejected
@@ -606,11 +653,12 @@ pub fn worker_serve(
     mut reader: impl BufRead,
     mut writer: impl Write,
     bench_id: &str,
+    timer: Timer,
     frame: Option<&Frame>,
     f: BenchFn<'_>,
 ) -> Result<(), Error> {
     // Timing closure around the erased body, mirroring the solo flow.
-    let mut measure = |iters: u64| time_n(iters, f);
+    let mut measure = |iters: u64| time_n(timer, iters, f);
     let mut line = String::new();
 
     // Version and bench-id handshake, both directions, before any
@@ -650,6 +698,9 @@ pub fn worker_serve(
             "type": Msg::Hello.to_wire(),
             "version": PROTOCOL_VERSION,
             "bench_id": bench_id,
+            // Additive: the parent's handshake verifies the worker
+            // measures with the clock the run selected.
+            "timer": timer.name(),
         }),
     )?;
 
@@ -809,6 +860,7 @@ mod tests {
             max_time_ns,
             noise_threshold: 0.01,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 0,
         }
     }
@@ -817,17 +869,26 @@ mod tests {
     /// reply lines and the loop result. With a frame, every reply must
     /// carry the token and the script's unframed lines are stray noise.
     fn serve(script: &str, bench_id: &str, f: BenchFn<'_>) -> (Vec<Value>, Result<(), Error>) {
-        serve_framed(script, bench_id, None, f)
+        serve_framed(script, bench_id, Timer::Wall, None, f)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve_framed(
         script: &str,
         bench_id: &str,
+        timer: Timer,
         frame: Option<&Frame>,
         f: BenchFn<'_>,
     ) -> (Vec<Value>, Result<(), Error>) {
         let mut out = Vec::new();
-        let result = worker_serve(Cursor::new(script.to_owned()), &mut out, bench_id, frame, f);
+        let result = worker_serve(
+            Cursor::new(script.to_owned()),
+            &mut out,
+            bench_id,
+            timer,
+            frame,
+            f,
+        );
         let text = String::from_utf8(out).expect("serve wrote utf-8");
         let replies: Vec<Value> = text
             .lines()
@@ -927,16 +988,47 @@ mod tests {
              n{token} {{\"type\":\"done\"}}\n"
         );
         let mut body = || {};
-        let (replies, result) = serve_framed(&script, "prog", Some(&frame), &mut body);
+        let (replies, result) = serve_framed(&script, "prog", Timer::Wall, Some(&frame), &mut body);
         result.expect("serve ended cleanly on done");
         assert_eq!(replies.len(), 1);
         assert_eq!(kind(&replies[0]), "hello");
         assert_eq!(replies[0]["bench_id"], "prog");
+        assert_eq!(replies[0]["timer"], "wall");
+    }
+
+    #[test]
+    fn serve_hello_echoes_the_selected_timer() {
+        // The handshake reply names the clock the worker samples with,
+        // so a parent running `--timer cpu` can refuse a worker that
+        // would measure wall time before any samples cross the channel.
+        let mut body = || {};
+        let script = r#"{"type":"hello","version":3,"bench_id":"prog"}
+{"type":"done"}
+"#;
+        let (replies, result) = serve_framed(script, "prog", Timer::Cpu, None, &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(replies[0]["timer"], "cpu");
+        // A `run` command under the CPU clock reports the thread's CPU
+        // nanoseconds: a busy body accumulates a positive reading even
+        // when the scheduler starves the process between samples.
+        let script = r#"{"type":"hello","version":3,"bench_id":"prog"}
+{"type":"run","iters":200000}
+{"type":"done"}
+"#;
+        let (replies, result) = serve_framed(script, "prog", Timer::Cpu, None, &mut body);
+        result.expect("serve ended cleanly on done");
+        let ns = replies[1]["ns"].as_u64().expect("sample ns");
+        assert!(ns > 0, "thread CPU clock must advance: {ns}");
     }
 
     #[test]
     fn internal_env_keys_share_the_reserved_prefix() {
-        for key in [RPC_TOKEN_KEY, LAYOUT_PAD_KEY, ARM_COPY_KEY] {
+        for key in [
+            RPC_TOKEN_KEY,
+            WORKER_TIMER_KEY,
+            LAYOUT_PAD_KEY,
+            ARM_COPY_KEY,
+        ] {
             assert!(key.starts_with(INTERNAL_ENV_PREFIX), "{key}");
         }
     }
@@ -1060,7 +1152,7 @@ mod tests {
         }];
         // The spawn sites pass one length per draw to both workers, so
         // the same call here stands for either side of the pair.
-        let command = worker_command(Path::new("exe"), 7, &env, Some(2048), Some(3));
+        let command = worker_command(Path::new("exe"), 7, Timer::Cpu, &env, Some(2048), Some(3));
         let envs: HashMap<&OsStr, &OsStr> = command
             .get_envs()
             .map(|(key, value)| (key, value.expect("pad and overrides set values")))
@@ -1071,7 +1163,7 @@ mod tests {
             .expect("pad set");
         assert_eq!(pad, &OsString::from("X".repeat(2048)).as_os_str());
         // Without a pad the key stays unset.
-        let command = worker_command(Path::new("exe"), 7, &[], None, None);
+        let command = worker_command(Path::new("exe"), 7, Timer::Wall, &[], None, None);
         assert!(
             command
                 .get_envs()

@@ -61,10 +61,13 @@ pub struct BenchOutcome {
     /// degenerate (`Note::TooFast`).
     /// Informational only: it never adjusts the estimate.
     pub clone_share: Option<f64>,
-    /// Kernel-time share of the sampled wall time: the fraction this
+    /// Kernel-time share of the sampling's wall time: the fraction this
     /// process spent in kernel mode during the bench's sampling, on
-    /// Unix (`getrusage`, DESIGN section 4.5); `None` on other platforms
-    /// and when nothing was sampled. A significant share means the wall
+    /// Unix (`getrusage`). The wall quantity the share divides is the
+    /// accumulated sample values on wall-clock runs and the sampling
+    /// window's wall duration on CPU-clock runs, whose samples carry
+    /// CPU time. `None` on other platforms
+    /// and when nothing was sampled. A significant share means the measured
     /// clock counted kernel work — page faults, syscalls — not the bench
     /// body. Informational only: it never adjusts the estimate.
     pub kernel_share: Option<f64>,
@@ -370,15 +373,53 @@ pub struct AbOutcome {
     pub cand_samples: Vec<u64>,
     /// Raw baseline-side wall time per pair, in ns, in pair order.
     pub base_samples: Vec<u64>,
-    /// Kernel-time share of the pair's sampled wall time, measured
-    /// around the whole interleaved pair measurement (`getrusage`,
-    /// DESIGN section 4.5); `None` on non-Unix platforms.
+    /// Kernel-time share of the pair's sampling wall time, measured
+    /// around the whole interleaved pair measurement (`getrusage`);
+    /// `None` on non-Unix platforms.
     pub kernel_share: Option<f64>,
+}
+
+/// Which clock the timing loop reads. `Wall` is the monotonic wall
+/// clock (`Instant`, QPC / CLOCK_MONOTONIC / mach_absolute_time);
+/// `Cpu` is the measuring thread's CPU time
+/// (CLOCK_THREAD_CPUTIME_ID), separating CPU work from wall waits
+/// (scheduler preemption, page faults, lock sleeps) at the cost of
+/// excluding them from the estimate. The choice changes what the
+/// numbers mean, so it is a measurement-affecting knob hashed into
+/// `config_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Timer {
+    /// Monotonic wall clock; the default and the historical behavior.
+    #[default]
+    Wall,
+    /// Measuring thread's CPU time (Unix only).
+    Cpu,
+}
+
+impl Timer {
+    /// Wire/JSON name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wall => "wall",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    /// Parse a wire/JSON name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "wall" => Some(Self::Wall),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
 }
 
 /// Measurement-affecting knobs plus the measured clock granularity.
 /// The knobs (slice, precision, confidence, max-time, noise threshold,
-/// min-samples) are hashed into `config_hash` (DESIGN section 6.2);
+/// min-samples, and the timer choice) are hashed into `config_hash`;
 /// analysis-only knobs (color, verbosity, output paths) are excluded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasureConfig {
@@ -389,6 +430,11 @@ pub struct MeasureConfig {
     /// Confidence level for all CIs, in `[0, 1]` (default 0.95).
     pub confidence: f64,
     /// Hard wall-time cap per benchmark or pair, in ns (default 10 s).
+    /// Wall-clock runs budget their sampled values plus the stopping
+    /// checks' analysis time; CPU-clock runs, whose samples carry CPU
+    /// time, additionally bound the whole run's wall time (probe
+    /// included) through a parallel wall window, so the cap stays a
+    /// wall bound under both clocks.
     pub max_time_ns: u64,
     /// Noise band for comparison verdicts, as a fraction (default 0.01).
     pub noise_threshold: f64,
@@ -403,8 +449,13 @@ pub struct MeasureConfig {
     /// fingerprint instead of this hash; this field carries the CLI's
     /// global floor only.
     pub min_samples: usize,
-    /// Measured wall-clock granularity in ns (`engine::clock`, DESIGN
-    /// section 4.1): machine state, not a knob — it feeds the probe
+    /// Which clock the timing loop reads. A knob, not a host fact: it
+    /// is hashed into `config_hash` because it changes what the numbers
+    /// mean, so switching it re-measures instead of mixing wall-time
+    /// and CPU-time records under one key.
+    pub timer: Timer,
+    /// Measured granularity in ns of the clock named by `timer`
+    /// (`engine::clock`): machine state, not a knob — it feeds the probe
     /// clamp, the Tukey IQR floor, the `too_fast` detection, and (when
     /// the user left the default) the slice target, but stays out of
     /// `config_hash` like every other host fact, so cache hits survive

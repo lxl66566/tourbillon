@@ -7,10 +7,10 @@
 //! 10). No `black_box` is needed here, the `dyn FnMut` closure boundary
 //! already defeats inlining for typical bodies.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{clock, probe, rusage, stats};
-use crate::types::{BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, Note, SampleSet};
+use super::{rusage, stats};
+use crate::types::{BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, Note, SampleSet, Timer};
 
 /// Samples collected between stopping checks. Four is the smallest batch
 /// for which the t-distribution is meaningful.
@@ -32,7 +32,7 @@ const CLONE_COST_ITERS_CAP: u64 = 10_000_000;
 /// measurement.
 pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> BenchOutcome {
     // cfg is validated at the engine's public boundary (engine::measure).
-    let measure = |iters: u64| super::time_n(iters, f);
+    let measure = |iters: u64| super::time_n(cfg.timer, iters, f);
     run(measure, cfg)
 }
 /// Per-call cost of one shared-input clone (DESIGN section 4.4): the
@@ -41,19 +41,14 @@ pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> 
 /// median. One call of `f` must perform exactly one clone (and drop) of
 /// the shared input.
 pub(super) fn clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
-    let measure = |iters: u64| super::time_n(iters, f);
+    let measure = |iters: u64| super::time_n(cfg.timer, iters, f);
     clone_cost_run(measure, cfg)
 }
 
 /// Clone-cost loop over an injected `measure(iters) -> ns` seam; tests
 /// pass synthetic clocks.
 fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f64 {
-    let iters = probe::probe(
-        &mut measure,
-        cfg.slice_ns,
-        clock::probe_min_timing_ns(cfg.timer_resolution_ns),
-    )
-    .min(CLONE_COST_ITERS_CAP);
+    let iters = super::run_probe(&mut measure, cfg).min(CLONE_COST_ITERS_CAP);
     let mut per_clone: Vec<f64> = (0..BATCH_LEN)
         .map(|_| measure(iters) as f64 / iters as f64)
         .collect();
@@ -62,26 +57,30 @@ fn clone_cost_run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> f
 }
 
 /// Sampling loop over an injected `measure(iters) -> ns` seam. Production
-/// code passes the `Instant` closure above; tests pass synthetic clocks.
+/// code passes the timing closure above; tests pass synthetic clocks.
 ///
-/// Stopping rules (DESIGN section 4.2): degenerate (all samples within
-/// one measured tick) first, then precision, then the hard cap. The
-/// trimmed estimate behind the precision rule is recomputed on a
-/// doubling sample-count schedule (4, 8, 16, ...): per-batch
-/// recomputation makes the total analysis cost quadratic in the sample
-/// count, while the schedule keeps it linear. Between checks only the
-/// cheap flag and budget tests run. The cap counts sampled wall time
-/// plus the analysis time of the checks themselves, so `--max-time`
-/// bounds the whole loop, not just the samples; probe rounds are
-/// warm-up and stay excluded. `cfg.min_samples` floors the precision
-/// stop: the loop keeps sampling until the floor is covered, at the
-/// cost of wall time on every well-behaved body.
+/// Stopping rules: degenerate (all samples within one measured tick)
+/// first, then precision, then the hard cap. The trimmed estimate behind
+/// the precision rule is recomputed on a doubling sample-count schedule
+/// (4, 8, 16, ...): per-batch recomputation makes the total analysis
+/// cost quadratic in the sample count, while the schedule keeps it
+/// linear. Between checks only the cheap flag and budget tests run.
+/// `cfg.min_samples` floors the precision stop: the loop keeps sampling
+/// until the floor is covered, at the cost of wall time on every
+/// well-behaved body.
 pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> BenchOutcome {
-    let iters = probe::probe(
-        &mut measure,
-        cfg.slice_ns,
-        clock::probe_min_timing_ns(cfg.timer_resolution_ns),
-    );
+    // Wall window of a CPU-clock run: the sample values carry CPU time,
+    // so the accumulated budget below caps CPU work and never sees the
+    // wall time a wait-dominated body spends. The window spans the whole
+    // run — probe included, its rounds size by CPU cost and can stretch
+    // far in wall time — and the cap stops the loop once it ends, so
+    // `--max-time` stays a wall bound under both clocks. Wall-clock runs
+    // keep the historical accounting: their sample values already are
+    // wall time, and probe rounds stay warm-up outside the budget.
+    let wall_started = Instant::now();
+    let wall_deadline = (cfg.timer == Timer::Cpu)
+        .then(|| wall_started + Duration::from_nanos(cfg.max_time_ns));
+    let iters = super::run_probe(&mut measure, cfg);
     // One measured timer tick in per-iteration units: a sample is the
     // batch total of `iters` executions, so the tick floors the
     // per-iteration IQR only after scaling down by the batch size.
@@ -95,9 +94,10 @@ pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> B
     let mut within_tick = true;
     // Sample count at the next precision check (doubling schedule).
     let mut next_check = BATCH_LEN;
-    // Kernel-time window: the sampling loop only — probe rounds are
-    // warm-up (DESIGN section 4.5).
+    // Kernel-time window: the sampling loop only; probe rounds are
+    // warm-up.
     let usage_before = rusage::Snapshot::take();
+    let window_started = Instant::now();
     let note = loop {
         for _ in 0..BATCH_LEN {
             let t = measure(iters);
@@ -136,7 +136,10 @@ pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> B
                 break Note::None;
             }
         }
-        if sampled_ns.saturating_add(analysis_ns) > cfg.max_time_ns || ns.len() > MAX_SAMPLES {
+        if sampled_ns.saturating_add(analysis_ns) > cfg.max_time_ns
+            || wall_deadline.is_some_and(|deadline| Instant::now() > deadline)
+            || ns.len() > MAX_SAMPLES
+        {
             break Note::Imprecise;
         }
     };
@@ -150,9 +153,20 @@ pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> B
         note,
         halves_ratio: halves,
         // Attached by the dispatch layer for cloning shared-input
-        // entries (DESIGN section 4.4); the engine measures the body only.
+        // entries; the engine measures the body only.
         clone_share: None,
-        kernel_share: rusage::kernel_share(usage_before, rusage::Snapshot::take(), sampled_ns),
+        // The kernel share is a fraction of wall time: the sampled
+        // values on wall-clock runs, or the sampling window's wall
+        // duration on CPU-clock runs, whose sample values carry CPU
+        // time.
+        kernel_share: rusage::kernel_share(
+            usage_before,
+            rusage::Snapshot::take(),
+            match cfg.timer {
+                Timer::Wall => sampled_ns,
+                Timer::Cpu => window_started.elapsed().as_nanos() as u64,
+            },
+        ),
         cached: false,
     }
 }
@@ -206,6 +220,7 @@ pub(super) fn estimate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Timer;
 
     fn cfg(slice_ns: u64, precision: f64, max_time_ns: u64) -> MeasureConfig {
         MeasureConfig {
@@ -215,6 +230,7 @@ mod tests {
             max_time_ns,
             noise_threshold: 0.01,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 0,
         }
     }
@@ -499,6 +515,56 @@ mod tests {
         // the sample cap instead of stopping on a zero-width CI.
         assert_eq!(outcome.note, Note::Imprecise);
         assert_close(outcome.estimate.mean, 1000.0, 1e-12);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cpu_timer_wall_window_caps_the_run() {
+        // The flagship CPU-clock body: sleeps dominate the wall time
+        // while the CPU view reads near zero, so the sample values
+        // never reach a max-time budgeted against CPU ns. The parallel
+        // wall window — spanning the probe too, whose rounds size by
+        // CPU cost and stretch in wall time — ends the run at the cap
+        // instead of letting it run for wall-unbounded time.
+        let cpu_cfg = |max_time_ns: u64| MeasureConfig {
+            timer: Timer::Cpu,
+            // A precision target no CPU sample can meet, so only the
+            // budget can end the run.
+            ..cfg(1_000_000, 1e-9, max_time_ns)
+        };
+        let started = Instant::now();
+        let mut body = || std::thread::sleep(Duration::from_millis(50));
+        let outcome = run(
+            |iters| super::super::time_n(Timer::Cpu, iters, &mut body),
+            &cpu_cfg(500_000_000),
+        );
+        assert_eq!(outcome.note, Note::Imprecise);
+        // The run ended within a small margin of the 500 ms wall cap:
+        // a sleep-dominated body without the window would sample for
+        // wall-unbounded time (every sample of 50 ms of wall time
+        // carries microseconds of CPU).
+        assert!(
+            outcome.samples.ns.len() >= 4,
+            "at least one batch: {}",
+            outcome.samples.ns.len()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(3_000),
+            "bounded: {:?}",
+            started.elapsed()
+        );
+        // On the wall clock the same body is bounded by its own sample
+        // values and the cap is ordinary.
+        let wall_cfg = MeasureConfig {
+            timer: Timer::Wall,
+            ..cfg(1_000_000, 1e-9, 5_000_000)
+        };
+        let outcome = run(
+            |iters| super::super::time_n(Timer::Wall, iters, &mut body),
+            &wall_cfg,
+        );
+        assert_eq!(outcome.note, Note::Imprecise);
+        assert_eq!(outcome.samples.ns.len(), 4);
     }
 
     #[test]

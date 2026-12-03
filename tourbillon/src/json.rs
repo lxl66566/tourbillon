@@ -9,17 +9,18 @@
 //!   `std::env::consts`), `argv` (the run's full command line), `bench_ids` (the binary's full plan
 //!   in dispatch order, independent of any run filter), `config_hash` (hex of the measurement
 //!   knobs), `share_threshold` (the analysis-only `--share-threshold` fraction behind the note
-//!   column's clone/kernel share annotations; never hashed into `config_hash`), `compare_baseline` (label or `null`), `config`, `results`, and `environment_warnings`
-//!   (array, present only when the run-start census found something, DESIGN 3.1). Compare runs
-//!   carry `compare_baseline_label` (the user-facing `--compare` spec or `--compare-bin` path) and,
-//!   when the baseline held benches absent from the current plan, a `removed` array of
-//!   baseline-only bench ids. A run cut short by the `--max-suite-time` budget carries a `skipped`
-//!   array of the bench and pair ids that never ran. Run metadata mirrors `meta.json`; unlike the
-//!   per-run file the document is the CI archive, so results and comparisons carry their raw sample
-//!   arrays (DESIGN 7.2).
+//!   column's clone/kernel share annotations; never hashed into `config_hash`), `compare_baseline`
+//!   (label or `null`), `config`, `results`, and `environment_warnings` (array, present only when
+//!   the run-start census found something, DESIGN 3.1). Compare runs carry `compare_baseline_label`
+//!   (the user-facing `--compare` spec or `--compare-bin` path) and, when the baseline held benches
+//!   absent from the current plan, a `removed` array of baseline-only bench ids. A run cut short by
+//!   the `--max-suite-time` budget carries a `skipped` array of the bench and pair ids that never
+//!   ran. Run metadata mirrors `meta.json`; unlike the per-run file the document is the CI archive,
+//!   so results and comparisons carry their raw sample arrays (DESIGN 7.2).
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
-//!   `min_samples`, `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock
-//!   granularity, DESIGN 4.1).
+//!   `min_samples`, `timer` (`"wall"` | `"cpu"`, the clock the samples measure on),
+//!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
+//!   DESIGN 4.1).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `tags` (optional; the tags
 //!   declared on the bench and its enclosing groups, present only when the bench declares any),
 //!   `estimate` (`mean_ns`, `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`,
@@ -48,10 +49,10 @@
 //!   `"placement"`, present when an `inconclusive` verdict records its stop reason) and
 //!   `confirmation` (present when a change verdict was confirmed or its confirmation was skipped:
 //!   `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed", second_verdict,
-//!   second_pct, second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}` |
-//!   `{status: "skipped-for-cost"}`, the last when the cost-adaptive pair default skipped the
-//!   confirmation of a cheap-and-micro pair), plus the optional `baseline_config_differs`
-//!   (`true` when the baseline run's `config_hash` differs from the current run's).
+//!   second_pct, second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}` | `{status:
+//!   "skipped-for-cost"}`, the last when the cost-adaptive pair default skipped the confirmation of
+//!   a cheap-and-micro pair), plus the optional `baseline_config_differs` (`true` when the baseline
+//!   run's `config_hash` differs from the current run's).
 //! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
 //!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
 //!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
@@ -185,6 +186,7 @@ pub fn run_document_with_ab(
             "max_time_ns": info.config.max_time_ns,
             "noise_threshold": info.config.noise_threshold,
             "min_samples": info.config.min_samples,
+            "timer": info.config.timer.name(),
             "timer_resolution_ns": info.config.timer_resolution_ns,
         },
         "config_hash": info.config_hash,
@@ -576,7 +578,7 @@ mod tests {
     use super::*;
     use crate::types::{
         AbOutcome, BenchOutcome, CompareMode, ComparisonOutcome, Confirmation, Estimate,
-        InconclusiveReason, MeasureConfig, Note, SampleSet, Verdict,
+        InconclusiveReason, MeasureConfig, Note, SampleSet, Timer, Verdict,
     };
 
     fn estimate() -> Estimate {
@@ -646,6 +648,7 @@ mod tests {
             max_time_ns: 10_000_000_000,
             noise_threshold: 0.01,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 25,
         }
     }
@@ -802,6 +805,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");
@@ -1203,6 +1207,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1211,6 +1216,7 @@ mod tests {
         let mut mixed = comparison(CompareMode::LoadedCrossSession);
         mixed.baseline_config_differs = true;
         let doc = run_document(&info, &[ReportEntry {
+            tags: &[],
             id: "sort/quick",
             outcome: &outcome(Note::None),
             comparison: Some(&mixed),
@@ -1221,6 +1227,7 @@ mod tests {
             true
         );
         let doc = run_document(&info, &[ReportEntry {
+            tags: &[],
             id: "sort/quick",
             outcome: &outcome(Note::None),
             comparison: Some(&comparison(CompareMode::LoadedCrossSession)),
@@ -1317,6 +1324,7 @@ mod tests {
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
+            skipped: Vec::new(),
         };
         let doc = run_document(&info, &entries);
         let results = doc["results"].as_array().expect("results");

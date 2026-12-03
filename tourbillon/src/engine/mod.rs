@@ -15,11 +15,11 @@ pub use pair::{
     compare_loaded, pair_is_micro, probe_arm,
 };
 pub use worker::{
-    Frame, INTERNAL_ENV_PREFIX, LayoutPadRng, WORKER_ARG, Worker, WorkerEnv, worker_read_timeout,
-    worker_serve,
+    Frame, INTERNAL_ENV_PREFIX, LayoutPadRng, WORKER_ARG, WORKER_TIMER_KEY, Worker, WorkerEnv,
+    worker_read_timeout, worker_serve,
 };
 
-pub use crate::types::ConfirmDraw;
+pub use crate::types::{ConfirmDraw, Timer};
 
 mod clock;
 mod confirm;
@@ -32,21 +32,57 @@ mod solo;
 mod stats;
 mod worker;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{
     error::Error,
     types::{BenchFn, BenchMeta, BenchOutcome, MeasureConfig, SampleSet},
 };
 
-/// Time `iters` executions of `f`, in ns: the timing loop shared by the
-/// solo flow, the worker serve loop, and the in-process arm pairing.
-fn time_n(iters: u64, f: BenchFn<'_>) -> u64 {
-    let start = Instant::now();
-    for _ in 0..iters {
-        f();
+/// Time `iters` executions of `f`, in ns, on the clock `timer` selects:
+/// the wall clock behind every default run, or the measuring thread's
+/// CPU time for a `--timer cpu` run — every consumer of the samples then
+/// sees CPU work, with scheduler waits and preemption excluded by the
+/// clock itself. The timing loop is shared by the solo flow, the worker
+/// serve loop, and the in-process arm pairing.
+fn time_n(timer: Timer, iters: u64, f: BenchFn<'_>) -> u64 {
+    match timer {
+        Timer::Wall => {
+            let start = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            start.elapsed().as_nanos() as u64
+        },
+        Timer::Cpu => {
+            let start = clock::thread_cpu_ns();
+            for _ in 0..iters {
+                f();
+            }
+            clock::thread_cpu_ns().saturating_sub(start)
+        },
     }
-    start.elapsed().as_nanos() as u64
+}
+
+/// Probe the timing seam `measure(iters) -> ns` for a run under `cfg`:
+/// the doubling search over the selected clock, with wall supervision
+/// when that clock is the CPU clock. CPU-clock values hide wall waits
+/// (sleeps, IO, preemption), so each probe round's requested count is
+/// clamped by the body's observed wall cost against the run's
+/// `max_time` budget, keeping the probe bounded in wall time on a
+/// wait-dominated body. Wall-clock probes keep the plain search: their
+/// measurements already are wall time and bound each round themselves.
+pub(super) fn run_probe(measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> u64 {
+    let min_timing_ns = clock::probe_min_timing_ns(cfg.timer_resolution_ns);
+    match cfg.timer {
+        Timer::Wall => probe::probe(measure, cfg.slice_ns, min_timing_ns),
+        Timer::Cpu => probe::probe_with_wall_budget(
+            measure,
+            cfg.slice_ns,
+            min_timing_ns,
+            Duration::from_nanos(cfg.max_time_ns),
+        ),
+    }
 }
 
 /// Validate a measurement config at the engine's public boundary. The
@@ -153,7 +189,21 @@ pub fn measure_clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::halves_ratio;
+    use std::{thread, time::Duration};
+
+    use super::{Timer, halves_ratio, time_n};
+
+    #[test]
+    fn cpu_timer_excludes_wall_waits() {
+        // A sleeping body separates the clocks: the wall clock reads the
+        // sleep, the CPU clock reads only the syscalls around it. The
+        // same body, two honest quantities.
+        let mut sleep_body = || thread::sleep(Duration::from_millis(10));
+        let wall = time_n(Timer::Wall, 1, &mut sleep_body);
+        let cpu = time_n(Timer::Cpu, 1, &mut sleep_body);
+        assert!(wall >= 10_000_000, "wall {wall}");
+        assert!(cpu < 1_000_000, "cpu {cpu}");
+    }
 
     #[test]
     fn halves_ratio_reads_collection_order() {

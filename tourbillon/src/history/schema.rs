@@ -9,7 +9,7 @@
 use super::{ConfigHash, EnvHash, RunMeta, StoredComparison, StoredResult};
 use crate::types::{
     BenchOutcome, CompareMode, ComparisonOutcome, Confirmation, Estimate, InconclusiveReason, Note,
-    SampleSet, Verdict,
+    SampleSet, Timer, Verdict,
 };
 
 /// Persisted file version; readers reject anything else (safe direction:
@@ -57,6 +57,11 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
     // records of untracked runs write nothing.
     if let Some(env_hash) = result.env_hash {
         value["env_hash"] = serde_json::json!(env_hash.to_hex());
+    }
+    // Additive: the clock the samples measure on; absent on records
+    // written before the field existed reads as the wall clock.
+    if result.timer != Timer::Wall {
+        value["timer"] = serde_json::json!(result.timer.name());
     }
     // Additive: the in-run drift ratio; records written before the
     // field existed backfill it from the raw samples at read time.
@@ -106,6 +111,7 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
             // measured in: informational host facts, never key inputs.
             "host_id": super::host_id(),
             "boot_id": super::boot_id(),
+            "timer": meta.timer.name(),
             "timer_resolution_ns": meta.timer_resolution_ns,
             "effective_slice_ns": meta.effective_slice_ns,
         },
@@ -278,6 +284,14 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
         .and_then(serde_json::Value::as_str)
         .and_then(|hex| parse_hex128(hex).ok())
         .map(EnvHash);
+    // Additive: records written before the timer field exist measure
+    // wall time; an unreadable value reads the same way instead of
+    // failing the record.
+    let timer = value
+        .get("timer")
+        .and_then(serde_json::Value::as_str)
+        .and_then(Timer::from_name)
+        .unwrap_or(Timer::Wall);
     let estimate = parse_estimate(get_obj(value, "estimate")?, &samples, timer_resolution_ns)?;
     let note = parse_note(get_str(value, "note")?)?;
     // Optional since schema version 1: absent on entries that clone
@@ -318,6 +332,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
         started_at,
         duration_ns,
         timer_resolution_ns,
+        timer,
         comparison,
     })
 }
@@ -696,6 +711,7 @@ mod tests {
             1_700_000_000,
             5_000_000,
             Some(25),
+            Timer::Wall,
         );
         if with_comparison {
             base.with_comparison(StoredComparison {
@@ -1221,6 +1237,7 @@ mod tests {
             session_start_ns: 100_000_000_456,
             session_end_ns: Some(200_000_000_123),
             bench_ids: vec!["a/b".into(), "c".into()],
+            timer: Timer::Wall,
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: vec![
@@ -1325,6 +1342,7 @@ mod tests {
             session_start_ns: 100_000_000_000,
             session_end_ns: Some(200_000_000_000),
             bench_ids: vec![],
+            timer: Timer::Wall,
             timer_resolution_ns: 25,
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),

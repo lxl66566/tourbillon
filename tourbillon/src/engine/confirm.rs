@@ -198,6 +198,7 @@ pub fn confirm_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Timer;
 
     fn cfg(max_time_ns: u64) -> MeasureConfig {
         MeasureConfig {
@@ -207,6 +208,7 @@ mod tests {
             max_time_ns,
             noise_threshold: 0.01,
             min_samples: 0,
+            timer: Timer::Wall,
             timer_resolution_ns: 0,
         }
     }

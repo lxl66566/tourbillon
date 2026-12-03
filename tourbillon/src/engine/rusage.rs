@@ -1,12 +1,11 @@
-//! Kernel-time distortion signal (DESIGN section 4.5): `getrusage`
-//! (RUSAGE_SELF) snapshots around each bench's sampling; when the process
-//! spent a significant fraction of the sampled wall time in kernel mode,
-//! the wall clock counted page faults and syscalls, not the bench body.
-//! Two syscalls per bench, never per sample. tango's `cpu_sys` warning
+//! Kernel-time distortion signal: `getrusage` (RUSAGE_SELF) snapshots
+//! around each bench's sampling; when the process spent a significant
+//! fraction of the sampling's wall time in kernel mode, the measured
+//! clock counted page faults and syscalls, not the bench body. Two
+//! syscalls per bench, never per sample. tango's `cpu_sys` warning
 //! and hyperfine's per-run user/system metrics are the models. Unix
-//! only: a snapshot on other platforms is a zero that reports no share
-//! (Windows GetProcessTimes is a documented v1 non-goal, DESIGN
-//! section 4.5).
+//! only: a snapshot on other platforms reports no share (Windows
+//! GetProcessTimes is a documented v1 non-goal).
 
 /// Cumulative system time of this process, in ns; `None` when the
 /// platform or syscall provides no snapshot.
@@ -40,10 +39,14 @@ impl Snapshot {
     }
 }
 
-/// Kernel-mode fraction of the sampled wall time between two snapshots.
-/// Pure over injected values; `None` when either snapshot is unavailable
-/// or no wall time was sampled. The saturating subtraction treats a clock
-/// oddity as no kernel time rather than a negative share.
+/// Kernel-mode fraction of the sampling's wall time between two
+/// snapshots. The caller supplies the wall quantity to divide: the
+/// accumulated sample values on wall-clock runs, the sampling window's
+/// wall duration on CPU-clock runs, whose sample values carry CPU
+/// time. Pure over injected values; `None` when either snapshot is
+/// unavailable or the denominator is zero. The saturating subtraction
+/// treats a clock oddity as no kernel time rather than a negative
+/// share.
 pub(super) fn kernel_share(before: Snapshot, after: Snapshot, wall_ns: u64) -> Option<f64> {
     let (Some(before), Some(after)) = (before.0, after.0) else {
         return None;

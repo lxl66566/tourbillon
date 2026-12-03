@@ -724,7 +724,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, opts: TableOpts) -> 
                 comparison,
                 ..
             } => {
-                if  note_present(outcome, opts.share_threshold)
+                if note_present(outcome, opts.share_threshold)
                     || comparison.mode == CompareMode::LoadedCrossSession
                     || comparison.baseline_config_differs
                 {
@@ -1677,7 +1677,14 @@ sort
             comparison: mixed,
         }];
         let mut out = Vec::new();
-        report_compare(&mut out, &rows, "abc123", ColorMode::Never).expect("render");
+        report_compare(
+            &mut out,
+            &rows,
+            "abc123",
+            TableOpts::default(),
+            ColorMode::Never,
+        )
+        .expect("render");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
             text.contains(
@@ -1708,7 +1715,9 @@ sort
                 comparison: mixed_cross,
             },
         ];
-        let out = compare_table(&rows, "abc123").0.render(130, false);
+        let out = compare_table(&rows, "abc123", TableOpts::default())
+            .0
+            .render(130, false);
         assert!(out.contains("baseline config differs"), "{out}");
         assert!(
             out.contains("†cross-session baseline config differs"),
@@ -1720,7 +1729,9 @@ sort
             outcome: outcome(890.0, 885.0, 896.0, 60, Note::None),
             comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
         }];
-        let out = compare_table(&rows, "abc123").0.render(130, false);
+        let out = compare_table(&rows, "abc123", TableOpts::default())
+            .0
+            .render(130, false);
         assert!(!out.contains("baseline config differs"), "{out}");
         assert!(!out.contains("note"), "{out}");
     }
