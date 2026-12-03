@@ -5,7 +5,7 @@ use std::{hash::Hasher, io, path::Path};
 
 use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
-use super::{BenchKey, ConfigHash, Fingerprint, mask::mask_volatile};
+use super::{BenchKey, ConfigHash, EnvHash, Fingerprint, mask::mask_volatile};
 use crate::types::MeasureConfig;
 
 /// Hash the executable at `exe` with volatile fields masked. Parse failures
@@ -42,6 +42,28 @@ pub fn config_hash(cfg: &MeasureConfig) -> ConfigHash {
     h.write(&cfg.confidence.to_bits().to_le_bytes());
     h.write(&cfg.noise_threshold.to_bits().to_le_bytes());
     ConfigHash(h.digest128())
+}
+
+/// xxh3-128 over the user-tracked environment (`--track-env`), hashed
+/// separately from `config_hash`: only runs that opt in carry one, so
+/// a suite adopting env identity re-measures its own stored results
+/// exactly once, and untracked suites stay cached. Keys hash in sorted
+/// order; a key's absence hashes differently from an empty value.
+#[must_use]
+pub fn env_hash(tracked: &std::collections::BTreeMap<String, Option<String>>) -> EnvHash {
+    let mut h = Xxh3::new();
+    for (key, value) in tracked {
+        h.write(key.as_bytes());
+        h.write(&[0]);
+        match value {
+            Some(value) => {
+                h.write(&[1]);
+                h.write(value.as_bytes());
+            },
+            None => h.write(&[0]),
+        }
+    }
+    EnvHash(h.digest128())
 }
 
 #[cfg(test)]
@@ -130,6 +152,32 @@ mod tests {
         );
         // The hex form is the on-disk filename.
         assert_eq!(bench_key("x").to_hex().len(), 32);
+    }
+
+    #[test]
+    fn env_hash_is_stable_order_independent_and_value_sensitive() {
+        let map =
+            |pairs: &[(&str, Option<&str>)]| -> std::collections::BTreeMap<String, Option<String>> {
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.map(str::to_owned)))
+                    .collect()
+            };
+        let base = map(&[("ZSTD_SHAPE_NS", Some("4096")), ("ZSTD_SEEDS", Some("7"))]);
+        // Insertion order cannot show through: the map is keyed-sorted.
+        let same = map(&[("ZSTD_SEEDS", Some("7")), ("ZSTD_SHAPE_NS", Some("4096"))]);
+        assert_eq!(env_hash(&base), env_hash(&same));
+        // A changed value and a missing key both change the identity.
+        let changed = map(&[("ZSTD_SHAPE_NS", Some("8192")), ("ZSTD_SEEDS", Some("7"))]);
+        assert_ne!(env_hash(&base), env_hash(&changed));
+        let missing = map(&[("ZSTD_SHAPE_NS", Some("4096"))]);
+        assert_ne!(env_hash(&base), env_hash(&missing));
+        // An absent key hashes differently from an empty value, and no
+        // tracked keys at all is the caller's `None`, never a hash.
+        let unset = map(&[("ZSTD_SHAPE_NS", None)]);
+        let empty = map(&[("ZSTD_SHAPE_NS", Some(""))]);
+        assert_ne!(env_hash(&unset), env_hash(&empty));
+        assert_eq!(env_hash(&base).to_hex().len(), 32);
     }
 
     #[test]

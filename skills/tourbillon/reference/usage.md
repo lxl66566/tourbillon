@@ -92,6 +92,8 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 
 `--worker-env KEY=VAL` (repeatable) sets environment variables in the candidate worker only, e.g. A/B a runtime config flag against the cached baseline that keeps the parent's environment: `--worker-env RAYON_NUM_THREADS=1`. `KEY=` with an empty value clears the variable. Keys under the reserved `__TOURBILLON_` prefix are rejected — they steer the harness (layout copy selection, the layout pad, the RPC token), not the bench. It has no effect in the loaded fallback, where the candidate side is the parent's own run.
 
+`--track-env KEY` (repeatable) covers the other side of env-driven benches — suites whose grid a build reads from environment variables (`ZSTD_SHAPE_NS`, ...). The binary fingerprint is unchanged by env values, so without the knob a stored result measured under one grid value resumes and compares as if the workload matched. A tracking run records each KEY's current value in `meta.json` (`tracked_env`, null for unset keys) and hashes the sorted (key, value) pairs into a parallel env hash stored inside each result file. The hash gates resume exactly like `config_hash` does, and a comparison crossing tracked values warns (`the delta may mix two environments`) while still pairing. The hash exists only in runs that opt in: adopting `--track-env` re-measures that suite's stored results once (older records carry no env hash), and untracked runs and baselines are never affected. The knob never sets any variable — worker dispatch and the bench environment are untouched, and bench registration must still read env identically in parent and workers (a plan index must address the same bench in both).
+
 ## Flag reference
 
 | Flag                            | Effect                                                            |
@@ -108,6 +110,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--no-replay`                   | force the cross-session loaded comparison (no spawning the cached baseline) |
 | `--no-fail-on-regressed`        | exit 0 even on a regressed verdict (verdicts unchanged)           |
 | `--worker-env <KEY=VAL>`        | env override for the candidate worker (repeatable; `KEY=` clears) |
+| `--track-env <KEY>`            | record KEY's value and fold it into the resume/compare identity (repeatable) |
 | `--no-resume`                   | re-measure even when cached results match                        |
 | `--rerun <pattern>`             | re-measure matching ids, resume the rest                          |
 | `--gc <n>`                      | prune cached executables, keep newest n (default 8)              |
@@ -120,7 +123,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--max-time <dur>`              | wall-time cap per bench (default 10s)                            |
 | `-h`, `--help`                  | print help                                                       |
 
-Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies` and `--confirm-draws` are analysis-only knobs: they settle verdicts without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
+Measurement-affecting flags (`--slice`, `--precision`, `--confidence`, `--noise-threshold`, `--max-time`) are hashed into the cache key as requested; the rest never invalidate stored results. `--track-env` keys hash into a parallel env hash, kept out of `config_hash` on purpose: only runs that pass the flag carry one, so adopting env identity invalidates exactly the suites that opted in. Host facts — the measured timer resolution and the default slice a coarse clock raises — stay out of the key (recorded in `meta.json`), so re-measuring the clock keeps cached results valid. `--layout-copies` and `--confirm-draws` are analysis-only knobs: they settle verdicts without invalidating cached solo results. The measurement knobs in depth: [fine-control.md](fine-control.md).
 
 ## Recipes
 

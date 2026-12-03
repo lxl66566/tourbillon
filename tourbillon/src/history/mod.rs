@@ -15,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub use fingerprint::{bench_key, config_hash, hash_executable};
+pub use fingerprint::{bench_key, config_hash, env_hash, hash_executable};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::{
@@ -62,6 +62,22 @@ impl ConfigHash {
     }
 }
 
+/// Parallel identity hash of the user-tracked environment (`--track-env`):
+/// xxh3-128 over the sorted (key, value-or-absent) pairs. Runs that track
+/// no keys carry no hash, so adding `--track-env` invalidates only the
+/// suites that opted into env identity — stored results of untracked
+/// runs stay valid until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EnvHash(pub u128);
+
+impl EnvHash {
+    /// Hex form persisted inside each results file.
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
+
 /// One persisted benchmark result (DESIGN section 6.3 results file): the
 /// measured outcome plus the storage fields. Raw samples are stored
 /// untrimmed so analysis knobs can be recomputed without re-measuring.
@@ -73,6 +89,10 @@ pub struct StoredResult {
     /// Config the result was measured under; the resume check (DESIGN
     /// section 6.4) compares it with the current `ConfigHash`.
     pub config_hash: ConfigHash,
+    /// Tracked-environment hash (`--track-env`) of the run that measured
+    /// this result; `None` when that run tracked no keys. Checked in
+    /// parallel to `config_hash` at resume and compare time.
+    pub env_hash: Option<EnvHash>,
     /// Wall-clock start of the measurement, unix seconds.
     pub started_at: u64,
     /// Measurement wall time, ns.
@@ -102,11 +122,19 @@ impl StoredResult {
             outcome,
             id: id.into(),
             config_hash,
+            env_hash: None,
             started_at,
             duration_ns,
             timer_resolution_ns,
             comparison: None,
         }
+    }
+
+    /// Attach the tracked-environment hash of the measuring run.
+    #[must_use]
+    pub fn with_env_hash(mut self, env_hash: Option<EnvHash>) -> Self {
+        self.env_hash = env_hash;
+        self
     }
 
     /// Attach the comparison record of a compare run.
@@ -177,6 +205,11 @@ pub struct RunMeta {
     /// Rows served from cache this run; `None` while the run is in
     /// progress (the field is filled at run end). Informational only.
     pub cached_rows: Option<usize>,
+    /// Values of the `--track-env` keys at run time; a key that was not
+    /// set in the environment records `None`. Informational record of the
+    /// environment the run measured in; the identity those values fold
+    /// into is the parallel `EnvHash` on each result file.
+    pub tracked_env: std::collections::BTreeMap<String, Option<String>>,
     /// Best-effort git checkout annotation of the workspace (branch,
     /// commit); informational only, never part of any key.
     pub git: Option<GitFacts>,
@@ -1005,6 +1038,7 @@ mod tests {
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
             cached_rows: None,
+            tracked_env: std::collections::BTreeMap::new(),
             git: None,
         }
     }

@@ -6,7 +6,7 @@
 //! `schema_version != 1` and corrupt or missing fields are treated as
 //! absent, so a broken history re-measures instead of failing the run.
 
-use super::{ConfigHash, RunMeta, StoredComparison, StoredResult};
+use super::{ConfigHash, EnvHash, RunMeta, StoredComparison, StoredResult};
 use crate::types::{
     BenchOutcome, CompareMode, ComparisonOutcome, Confirmation, Estimate, InconclusiveReason, Note,
     SampleSet, Verdict,
@@ -52,6 +52,11 @@ pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
     // fresh run's one-tick IQR floor.
     if let Some(resolution) = result.timer_resolution_ns {
         value["timer_resolution_ns"] = serde_json::json!(resolution);
+    }
+    // Additive: the tracked-environment identity of the measuring run;
+    // records of untracked runs write nothing.
+    if let Some(env_hash) = result.env_hash {
+        value["env_hash"] = serde_json::json!(env_hash.to_hex());
     }
     if let Some(share) = outcome.clone_share {
         value["clone_share"] = serde_json::json!(share);
@@ -111,6 +116,23 @@ pub fn meta_to_json(meta: &RunMeta) -> serde_json::Value {
     // progress), so an interrupted run keeps its open-session shape.
     if let Some(cached) = meta.cached_rows {
         value["cached_rows"] = serde_json::json!(cached);
+    }
+    // Additive: the `--track-env` values the run measured under; a
+    // non-tracking run writes nothing. Unset keys record null.
+    if !meta.tracked_env.is_empty() {
+        let tracked: serde_json::Map<String, _> = meta
+            .tracked_env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    value
+                        .clone()
+                        .map_or(serde_json::Value::Null, serde_json::Value::String),
+                )
+            })
+            .collect();
+        value["tracked_env"] = serde_json::Value::Object(tracked);
     }
     // Additive: the workspace's git checkout at run time, when one was
     // observable and it was not part of any key.
@@ -243,6 +265,14 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
     let timer_resolution_ns = value
         .get("timer_resolution_ns")
         .and_then(serde_json::Value::as_u64);
+    // Additive: the tracked-environment identity; records of untracked
+    // runs and records written before the field carry none. A malformed
+    // value reads as absent, matching the untracked case.
+    let env_hash = value
+        .get("env_hash")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|hex| parse_hex128(hex).ok())
+        .map(EnvHash);
     let estimate = parse_estimate(get_obj(value, "estimate")?, &samples, timer_resolution_ns)?;
     let note = parse_note(get_str(value, "note")?)?;
     // Optional since schema version 1: absent on entries that clone
@@ -271,6 +301,7 @@ fn parse_result(value: &serde_json::Value) -> FieldResult<StoredResult> {
         },
         id,
         config_hash,
+        env_hash,
         started_at,
         duration_ns,
         timer_resolution_ns,
@@ -979,6 +1010,29 @@ mod tests {
     }
 
     #[test]
+    fn env_hash_round_trips_and_stays_optional() {
+        // The tracked-environment identity persists in hex; records
+        // without one (untracked runs, pre-field records) read back
+        // as `None`, and a malformed value reads the same way.
+        let mut stored = fixture_result(false);
+        stored.env_hash = Some(EnvHash(0xfeed));
+        let value = result_to_json(&stored);
+        assert_eq!(value["env_hash"], "0000000000000000000000000000feed");
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        let mut value = result_to_json(&stored);
+        value.as_object_mut().expect("object").remove("env_hash");
+        assert_eq!(result_from_json(&value).expect("parse").env_hash, None);
+        let mut value = result_to_json(&stored);
+        value["env_hash"] = json!("garbage");
+        assert_eq!(result_from_json(&value).expect("parse").env_hash, None);
+        assert!(
+            result_to_json(&fixture_result(false))
+                .get("env_hash")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn unknown_fields_are_tolerated() {
         let stored = fixture_result(false);
         let mut value = result_to_json(&stored);
@@ -1048,6 +1102,12 @@ mod tests {
                 "cpufreq governor `powersave` (not `performance`) on CPUs 0-31".into(),
             ],
             cached_rows: Some(2),
+            tracked_env: [
+                ("ZSTD_SHAPE_NS".to_owned(), Some("4096".to_owned())),
+                ("ZSTD_SEEDS".to_owned(), None),
+            ]
+            .into_iter()
+            .collect(),
             git: Some(crate::history::GitFacts {
                 branch: Some("feature".into()),
                 commit: "0123456789abcdef".into(),
@@ -1087,6 +1147,16 @@ mod tests {
             ..unversioned
         };
         assert!(meta_to_json(&unfinished).get("cached_rows").is_none());
+        // Tracked env records keys with their values, null for unset
+        // keys, and writes nothing when the run tracked none.
+        let tracked = meta_to_json(&unfinished)["tracked_env"].clone();
+        assert_eq!(tracked["ZSTD_SHAPE_NS"], "4096");
+        assert_eq!(tracked["ZSTD_SEEDS"], serde_json::Value::Null);
+        let untracked = RunMeta {
+            tracked_env: std::collections::BTreeMap::new(),
+            ..unfinished.clone()
+        };
+        assert!(meta_to_json(&untracked).get("tracked_env").is_none());
         // The census field is additive: absent when there was nothing to
         // say, tolerated when reads never knew it.
         let quiet = RunMeta {
@@ -1134,6 +1204,7 @@ mod tests {
             effective_slice_ns: 5_000_000,
             environment_warnings: Vec::new(),
             cached_rows: None,
+            tracked_env: std::collections::BTreeMap::new(),
             git: None,
         };
         let later = RunMeta {

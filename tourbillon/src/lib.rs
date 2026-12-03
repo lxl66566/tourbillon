@@ -1001,6 +1001,16 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // the clock must not invalidate cached results. The effective
     // values persist with the run (meta.json, run document) instead.
     let chash = run_cache_hash(cli);
+    // Tracked-environment identity (`--track-env`): the recorded values
+    // persist with the run's metadata, the hash gates resume and compare
+    // in parallel to `config_hash`. Runs that track no keys carry `None`,
+    // so stored results of untracked runs stay valid until their suite
+    // opts in.
+    let tracked_env = tracked_env_values(&cli.track_env);
+    let identity = RunIdentity {
+        config: chash,
+        env: (!tracked_env.is_empty()).then(|| history::env_hash(&tracked_env)),
+    };
     let session_start = SystemTime::now();
 
     // A broken history or an unfingerprintable executable must never fail
@@ -1086,6 +1096,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
                 effective_slice_ns: cfg.slice_ns,
                 environment_warnings: env_warnings.clone(),
                 cached_rows: None,
+                tracked_env: tracked_env.clone(),
                 git: git_annotation(&ws_root),
             };
             persist_run_start(history, fp, exe.as_deref(), &meta);
@@ -1134,7 +1145,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
             bench,
             cli,
             &cfg,
-            chash,
+            identity,
             history.as_ref(),
             fp,
             compare.as_ref(),
@@ -1312,6 +1323,41 @@ fn run_measure_config(cli: &cli::Cli, resolution_ns: u64) -> MeasureConfig {
 /// invalidates cached results.
 fn run_cache_hash(cli: &cli::Cli) -> history::ConfigHash {
     history::config_hash(&cli.measure_config())
+}
+
+/// Resume-and-compare identity of the current run: the measurement-knob
+/// hash plus the optional tracked-environment hash. Both gate resume; a
+/// differing knob hash also annotates the compare rows, a differing
+/// tracked-env hash warns at pairing time.
+#[derive(Clone, Copy)]
+struct RunIdentity {
+    config: history::ConfigHash,
+    env: Option<history::EnvHash>,
+}
+
+/// Values of the `--track-env` keys in this process's environment, keyed
+/// and sorted. A key that is not set records `None` — the recorded
+/// document shows the unset key, and absence hashes apart from an empty
+/// value. Non-UTF-8 values are recorded lossily; env keys steering a
+/// bench grid are configuration strings.
+fn tracked_env_values(keys: &[String]) -> std::collections::BTreeMap<String, Option<String>> {
+    keys.iter()
+        .map(|key| {
+            (
+                key.clone(),
+                std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()),
+            )
+        })
+        .collect()
+}
+
+/// Whether a stored result's tracked-env hash matches the current run's.
+/// A run that tracks no keys imposes no environment constraint, so it
+/// resumes from and compares against every record; a tracking run
+/// matches only records measured under the same tracked values — older
+/// records carry `None` and re-measure once, which is the opt-in.
+fn env_hash_matches(stored: Option<history::EnvHash>, current: Option<history::EnvHash>) -> bool {
+    current.is_none_or(|current| stored == Some(current))
 }
 
 /// `run_benches`'s measurement guard: redirects stdout to stderr while
@@ -1684,7 +1730,7 @@ fn measure_bench(
     bench: PlannedBench,
     cli: &cli::Cli,
     cfg: &MeasureConfig,
-    chash: history::ConfigHash,
+    identity: RunIdentity,
     history: Option<&history::History>,
     fp: Option<history::Fingerprint>,
     compare: Option<&CompareTarget>,
@@ -1724,8 +1770,9 @@ fn measure_bench(
         && !loaded_compare
         && let Some((history, fp)) = history.zip(fp)
         && let Some(stored) = history.load_result(&fp, &key)
-        && stored.config_hash == chash
+        && stored.config_hash == identity.config
         && stored.id == meta.id
+        && env_hash_matches(stored.env_hash, identity.env)
     {
         stored_result = Some(stored.clone());
         stored.into_outcome()
@@ -1737,12 +1784,13 @@ fn measure_bench(
         if let Some((history, fp)) = history.zip(fp) {
             let result = history::StoredResult::new(
                 meta.id.clone(),
-                chash,
+                identity.config,
                 outcome.clone(),
                 unix_secs(started),
                 elapsed_ns(started),
                 Some(cfg.timer_resolution_ns),
-            );
+            )
+            .with_env_hash(identity.env);
             // A failed checkpoint never fails the run; the next run
             // simply re-measures.
             if let Err(err) = history.save_result(&fp, &key, &result) {
@@ -1761,6 +1809,23 @@ fn measure_bench(
     let mut baseline_iters = 0;
     if let (Some(target), Some(stored)) = (compare, baseline.as_ref()) {
         baseline_iters = stored.outcome.samples.iters;
+        // A tracking run comparing against a baseline recorded under
+        // different tracked values: the pairing still happens (the
+        // user asked for this baseline), but the crossing is named.
+        if let Some(current) = identity.env
+            && stored.env_hash != Some(current)
+        {
+            let recorded = match stored.env_hash {
+                Some(_) => "the baseline was measured under different --track-env values",
+                None => {
+                    "the baseline recorded no --track-env values, so its environment is unknown"
+                },
+            };
+            eprintln!(
+                "warning: baseline of `{}`: {recorded}; the delta may mix two environments",
+                meta.id
+            );
+        }
         comparison = match compare_bench(
             target,
             &meta,
@@ -1776,7 +1841,7 @@ fn measure_bench(
             // still pairs; the annotation keeps the mixed-config delta
             // from reading as an apples-to-apples one.
             Ok(comparison) => comparison.map(|mut outcome| {
-                outcome.baseline_config_differs = stored.config_hash != chash;
+                outcome.baseline_config_differs = stored.config_hash != identity.config;
                 outcome
             }),
             Err(err) => {
@@ -2616,6 +2681,19 @@ mod tests {
         let effective = run_measure_config(&explicit, 50_000);
         assert_eq!(effective.slice_ns, 20_000_000);
         assert_ne!(run_cache_hash(&explicit), run_cache_hash(&cli));
+    }
+
+    #[test]
+    fn env_hash_matches_only_under_tracking() {
+        let h = history::EnvHash(0x1234);
+        // An untracked run imposes no constraint: every record resumes.
+        assert!(env_hash_matches(None, None));
+        assert!(env_hash_matches(Some(h), None));
+        // A tracking run matches only records with the same tracked
+        // values; pre-tracking records (`None`) re-measure once.
+        assert!(env_hash_matches(Some(h), Some(h)));
+        assert!(!env_hash_matches(None, Some(h)));
+        assert!(!env_hash_matches(Some(h), Some(history::EnvHash(0x5678))));
     }
 
     #[test]

@@ -624,6 +624,10 @@ fn run_tests() -> i32 {
             rerun_remeasures_only_matching,
         ),
         (
+            "track_env_records_values_and_gates_resume",
+            track_env_records_values_and_gates_resume,
+        ),
+        (
             "filtered_run_keeps_full_plan_in_meta",
             filtered_run_keeps_full_plan_in_meta,
         ),
@@ -1000,6 +1004,87 @@ fn rerun_remeasures_only_matching() {
         let expected = if id.contains("takes_n") { "measured" } else { "cached" };
         assert_eq!(result["provenance"], expected, "{id}");
     }
+}
+
+/// `--track-env` opts an env-driven suite into cache correctness: the
+/// run records the key's value in `meta.json`, resumes only when the
+/// value is unchanged, and warns when a comparison crosses tracked
+/// values. The knob never sets the variable anywhere — worker dispatch
+/// and the bench environment are untouched.
+fn track_env_records_values_and_gates_resume() {
+    let track = ["takes_n", "--track-env", "TOURBILLON_E2E_GRID"];
+    let ws = TempWorkspace::new("track-env");
+    let out = ws.run_env(&track, &[("TOURBILLON_E2E_GRID", "1")]);
+    assert_success(&out);
+    let meta = read_meta(&ws);
+    assert_eq!(
+        meta["tracked_env"]["TOURBILLON_E2E_GRID"], "1",
+        "the tracked value is recorded: {meta}"
+    );
+    // Unchanged value: the resume path holds.
+    let out = ws.run_env(
+        &[
+            "takes_n",
+            "--track-env",
+            "TOURBILLON_E2E_GRID",
+            "--json",
+            "-",
+        ],
+        &[("TOURBILLON_E2E_GRID", "1")],
+    );
+    assert_success(&out);
+    assert_eq!(
+        result_by_id(&json_stdout(&out), "takes_n/4096")["provenance"],
+        "cached"
+    );
+    // Changed value: the parallel env hash invalidates resume and the
+    // run re-measures under the new grid.
+    let out = ws.run_env(
+        &[
+            "takes_n",
+            "--track-env",
+            "TOURBILLON_E2E_GRID",
+            "--json",
+            "-",
+        ],
+        &[("TOURBILLON_E2E_GRID", "2")],
+    );
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(result_by_id(&doc, "takes_n/4096")["provenance"], "measured");
+    assert_eq!(read_meta(&ws)["tracked_env"]["TOURBILLON_E2E_GRID"], "2");
+    // A comparison crossing tracked values warns, pairing still happens.
+    let out = ws.run_env(
+        &[
+            "takes_n",
+            "--track-env",
+            "TOURBILLON_E2E_GRID",
+            "--compare",
+            "latest",
+            "--no-replay",
+            "--json",
+            "-",
+        ],
+        &[("TOURBILLON_E2E_GRID", "3")],
+    );
+    assert_success(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("baseline of `takes_n/4096`"),
+        "the warning names the bench:\n{err}"
+    );
+    assert!(
+        err.contains("--track-env"),
+        "the warning names the crossed knob:\n{err}"
+    );
+    let doc = json_stdout(&out);
+    let result = result_by_id(&doc, "takes_n/4096");
+    assert!(
+        result["comparison"]
+            .get("baseline_config_differs")
+            .is_none(),
+        "an env crossing is a warning, not a config annotation: {result}"
+    );
 }
 
 fn filtered_run_keeps_full_plan_in_meta() {

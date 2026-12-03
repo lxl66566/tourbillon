@@ -45,6 +45,10 @@ Benchmark harness options:
   --worker-env <KEY=VALUE>  Set KEY in the candidate worker of a replay
                             comparison (repeatable; KEY= with an empty value
                             clears the variable; the baseline is unaffected)
+  --track-env <KEY>          Record KEY's current value with the run and
+                            make it part of the resume/compare identity
+                            (repeatable; warns when a baseline's values
+                            differ; never sets KEY anywhere)
   --no-resume               Re-measure even when cached results match
   --rerun <pattern>         Re-measure matching benches, resume the rest
   --gc <keep-n>             Prune cached baseline executables, keeping the
@@ -121,6 +125,10 @@ pub struct Cli {
     /// `--worker-env <KEY=VALUE>` overrides for the candidate worker of
     /// a replay-interleave comparison (repeatable; `KEY=` clears).
     pub worker_env: Vec<crate::engine::WorkerEnv>,
+    /// `--track-env <KEY>`: record KEY's value with the run and fold it
+    /// into the resume/compare identity (repeatable). The value is read
+    /// from the parent environment; the knob never sets env anywhere.
+    pub track_env: Vec<String>,
     /// `--no-resume`: re-measure even when cached results match.
     pub no_resume: bool,
     /// `--rerun <substr>`: re-measure matching benches, resume the rest.
@@ -168,6 +176,7 @@ impl Default for Cli {
             no_replay: false,
             no_fail_on_regressed: false,
             worker_env: Vec::new(),
+            track_env: Vec::new(),
             no_resume: false,
             rerun: None,
             gc: None,
@@ -237,6 +246,10 @@ where
             Long("worker-env") => {
                 let raw = value(&mut parser, "--worker-env")?;
                 cli.worker_env.push(parse_worker_env(&raw)?);
+            },
+            Long("track-env") => {
+                let raw = value(&mut parser, "--track-env")?;
+                cli.track_env.push(parse_track_env(&raw)?);
             },
             Long("no-resume") => cli.no_resume = true,
             Long("rerun") => cli.rerun = Some(value(&mut parser, "--rerun")?),
@@ -394,6 +407,30 @@ fn parse_worker_env(raw: &str) -> Result<crate::engine::WorkerEnv, Error> {
     })
 }
 
+/// Parse one `--track-env` entry: a bare KEY whose current value the run
+/// records. Setting a value is `--worker-env`'s job, and the internal
+/// prefix stays reserved for the harness's own worker keys.
+fn parse_track_env(raw: &str) -> Result<String, Error> {
+    if raw.contains('=') {
+        return Err(Error::Usage(format!(
+            "--track-env expects a KEY (set values with --worker-env), got `{raw}`"
+        )));
+    }
+    if raw.is_empty() {
+        return Err(Error::Usage(format!(
+            "--track-env key must not be empty, got `{raw}`"
+        )));
+    }
+    if raw.starts_with(crate::engine::INTERNAL_ENV_PREFIX) {
+        return Err(Error::Usage(format!(
+            "--track-env keys may not use the reserved internal prefix `{}`; these keys steer the \
+             harness, not the bench environment, got `{raw}`",
+            crate::engine::INTERNAL_ENV_PREFIX
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
 /// Parse a percentage like `2` or `2%` into a fraction (`0.02`). The value
 /// must lie in `(0, 100)` — or `[0, 100)` when `zero` is allowed.
 fn parse_pct(flag: &str, raw: &str, zero: bool) -> Result<f64, Error> {
@@ -537,6 +574,19 @@ mod tests {
         let msg = usage_error(&["--worker-env", "__TOURBILLON_ARM_COPY=3"]);
         assert!(msg.contains("reserved internal prefix"), "{msg}");
         let msg = usage_error(&["--worker-env", "__TOURBILLON_X=1"]);
+        assert!(msg.contains("reserved internal prefix"), "{msg}");
+    }
+
+    #[test]
+    fn track_env_forms() {
+        let cli = parse(&["--track-env", "ZSTD_SHAPE_NS", "--track-env", "ZSTD_SEEDS"])
+            .expect("repeatable track-env parses");
+        assert_eq!(cli.track_env, ["ZSTD_SHAPE_NS", "ZSTD_SEEDS"]);
+        let msg = usage_error(&["--track-env", "A=1"]);
+        assert!(msg.contains("--worker-env"), "{msg}");
+        let msg = usage_error(&["--track-env", ""]);
+        assert!(msg.contains("must not be empty"), "{msg}");
+        let msg = usage_error(&["--track-env", "__TOURBILLON_PAD"]);
         assert!(msg.contains("reserved internal prefix"), "{msg}");
     }
 
