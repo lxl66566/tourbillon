@@ -26,7 +26,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Usage(msg) => write!(f, "usage error: {msg}"),
+            Error::Usage(msg) => write!(f, "usage error: {msg} (see --help)"),
             Error::Io(err) => write!(f, "io error: {err}"),
             Error::History(msg) => write!(f, "history error: {msg}"),
             Error::Compare(msg) => write!(f, "comparison error: {msg}"),

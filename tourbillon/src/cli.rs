@@ -194,7 +194,7 @@ pub struct Cli {
     pub track_env: Vec<String>,
     /// `--no-resume`: re-measure even when cached results match.
     pub no_resume: bool,
-    /// `--rerun <substr>`: re-measure matching benches, resume the rest.
+    /// `--rerun <pattern>`: re-measure matching benches, resume the rest.
     pub rerun: Option<String>,
     /// `--gc <keep-n>`: prune cached baseline executables, keep the
     /// newest n fingerprints. Result files are never deleted.
@@ -564,9 +564,9 @@ fn parse_worker_env(raw: &str) -> Result<crate::engine::WorkerEnv, Error> {
     }
     if key.starts_with(crate::engine::INTERNAL_ENV_PREFIX) {
         return Err(Error::Usage(format!(
-            "--worker-env keys may not use the reserved internal prefix              `{}`; these \
-             keys steer the harness (layout copy, pad, RPC              token, worker timer), not \
-             the bench environment, got `{key}`",
+            "--worker-env keys may not use the reserved internal prefix `{}`; these keys steer \
+             the harness (layout copy, pad, RPC token, worker timer), not the bench environment, \
+             got `{key}`",
             crate::engine::INTERNAL_ENV_PREFIX
         )));
     }

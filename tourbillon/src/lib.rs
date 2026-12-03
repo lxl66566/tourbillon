@@ -1593,7 +1593,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     if cached_rows > 0 {
         eprintln!(
             "{cached_rows} of {} rows served from cache; --no-resume re-measures, --rerun \
-             <substr> picks rows",
+             <pattern> picks rows",
             rows.len()
         );
     }

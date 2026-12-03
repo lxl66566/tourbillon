@@ -2292,7 +2292,7 @@ benchmark │ time/iter  95% CI        │               throughput │ samples 
         .expect("test precondition");
         assert_eq!(
             String::from_utf8(buf).expect("test precondition"),
-            "error: usage error: bad flag\n"
+            "error: usage error: bad flag (see --help)\n"
         );
     }
 }

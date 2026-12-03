@@ -67,7 +67,7 @@ A change verdict on an A/B pair whose probes classified it cheap-and-micro settl
 
 ## Run-level stderr lines
 
-Besides per-row warnings, a run that resumed at least one row ends with one stderr line after the reports — `N of M rows served from cache; --no-resume re-measures, --rerun <substr> picks rows` — so a fully-resumed run stays distinguishable from a fresh one even under `--quiet`, where the table and its per-row `cached` notes are suppressed. `meta.json` records the same count as `cached_rows` once the run completes.
+Besides per-row warnings, a run that resumed at least one row ends with one stderr line after the reports — `N of M rows served from cache; --no-resume re-measures, --rerun <pattern> picks rows` — so a fully-resumed run stays distinguishable from a fresh one even under `--quiet`, where the table and its per-row `cached` notes are suppressed. `meta.json` records the same count as `cached_rows` once the run completes.
 
 A run cut short by `--max-suite-time` carries three more markers: a once-per-run warning when the cap fires (`--max-suite-time <dur> exhausted after <elapsed>; the remaining benches and pairs skip measurement`), `(skipped: suite time budget)` on the `--progress` line of each skipped item, and a run-end summary listing every skipped id. A skipped item measures nothing, persists nothing, and renders no row in the table or `results` — the JSON `skipped` array is the machine-readable record of what the run did not do.
 

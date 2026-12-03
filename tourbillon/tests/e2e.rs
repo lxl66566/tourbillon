@@ -1170,7 +1170,7 @@ fn resume_summary_announces_cached_rows() {
         "{err}"
     );
     assert!(err.contains("--no-resume"), "{err}");
-    assert!(err.contains("--rerun <substr>"), "{err}");
+    assert!(err.contains("--rerun <pattern>"), "{err}");
     let meta = read_meta(&ws);
     assert_eq!(meta["cached_rows"], total, "{meta}");
 
@@ -1849,6 +1849,10 @@ fn compare_and_compare_bin_conflict_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2), "usage error exits 2");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("only one of them"), "{err}");
+    assert!(
+        err.contains("(see --help)"),
+        "every usage error names the help: {err}"
+    );
 }
 
 fn log_lists_the_recorded_runs() {
