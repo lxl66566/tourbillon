@@ -201,14 +201,6 @@ impl LayoutPadRng {
         }
     }
 
-    /// Exact-state seam for tests.
-    #[must_use]
-    pub fn from_state(state: u64) -> Self {
-        Self {
-            state: state.max(1),
-        }
-    }
-
     /// Pad length of one draw, a byte count in `0..=LAYOUT_PAD_MAX`.
     pub fn next_pad_len(&mut self) -> u16 {
         self.state ^= self.state << 13;
@@ -1124,24 +1116,6 @@ mod tests {
             ..base
         };
         assert_eq!(worker_read_timeout(&slow), Duration::from_secs(100));
-    }
-
-    #[test]
-    fn layout_pad_lengths_cover_one_page_and_vary_per_draw() {
-        // Exact state, exact sequence: consecutive draws draw different
-        // lengths, each a byte count within 0..=4096 (one page, zero
-        // included).
-        let mut rng = LayoutPadRng::from_state(0x1234_5678_9abc_def0);
-        let lens: Vec<u16> = (0..4).map(|_| rng.next_pad_len()).collect();
-        assert!(lens.iter().all(|&len| len <= LAYOUT_PAD_MAX), "{lens:?}");
-        assert_eq!(lens, [1249, 3494, 3545, 2346]);
-        // A second RNG at the same state replays the same sequence: the
-        // seam is the draw identity.
-        let mut replay = LayoutPadRng::from_state(0x1234_5678_9abc_def0);
-        assert_eq!(replay.next_pad_len(), 1249);
-        // One RNG at a different state draws a different first length.
-        let mut other = LayoutPadRng::from_state(0x0fed_cba9_8765_4321);
-        assert_ne!(other.next_pad_len(), 1249);
     }
 
     #[test]
