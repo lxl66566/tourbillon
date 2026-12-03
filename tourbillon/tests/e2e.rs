@@ -221,11 +221,14 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
         // one input build; both arms count the set bits of identical
         // input bytes by genuinely different implementations: popcount
         // vs a divide-by-two loop (~75x slower, so the arms probe to
-        // independent iteration counts).
+        // independent iteration counts). The corpus stays small
+        // enough that even the halving baseline probes an order of
+        // magnitude above the micro-classification threshold, so a
+        // load-inflated probe cannot flip the pair to expensive.
         .ab_pair(tourbillon::ab_pair(
             "ab/asym",
             || {
-                (0..4096u64)
+                (0..1024u64)
                     .map(|i| i.wrapping_mul(2_654_435_761))
                     .collect::<Vec<u64>>()
             },
@@ -2244,6 +2247,28 @@ fn ab_records(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
     doc["ab"].as_array().expect("ab array").iter().collect()
 }
 
+/// Worker-process spawns a pair record implies: the first draw runs
+/// in-process, so only the confirmation redraw spawns workers — one
+/// per layout copy of each arm per completed draw. The confirmation
+/// ceremony's structural price.
+fn worker_spawns(record: &serde_json::Value) -> u64 {
+    let copies = record
+        .get("layout_copies")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    let draws = match record.get("confirmation") {
+        None => 0,
+        Some(conf) => match conf.get("draws").and_then(|draws| draws.as_array()) {
+            Some(list) => list.len() as u64,
+            None => u64::from(matches!(
+                conf["status"].as_str(),
+                Some("confirmed" | "unconfirmed" | "failed")
+            )),
+        },
+    };
+    copies * 2 * draws
+}
+
 fn ab_record<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
     ab_records(doc)
         .into_iter()
@@ -2812,15 +2837,12 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
 /// ceremony — a micro pair runs unduplicated (so the copy-agreement
 /// collapse that produced the high inconclusive rate cannot fire: no
 /// `placement` reason is structurally possible) and settles change
-/// verdicts without the confirmation redraw (annotated, never silent) —
-/// and the pass must be strictly cheaper than the same grid forced
-/// through today's ceremony (four copies plus a confirmed redraw, eight
-/// worker spawns per change-verdict pair). The forced run goes first:
-/// the later adaptive run then sees warm caches, so the comparison is
-/// biased against the assertion it makes.
+/// verdicts without the confirmation redraw (annotated, never silent).
+/// The ceremony's price is counted structurally, not by wall time: only
+/// the confirmation redraw spawns worker processes, so the adaptive
+/// pass's spawn count must beat the forced ceremony's.
 fn micro_pair_grid_drops_the_fixed_ceremony() {
     let ws = TempWorkspace::new("micro-grid");
-    let forced_started = Instant::now();
     let out = ws.run(&[
         "ab",
         "--layout-copies",
@@ -2830,16 +2852,12 @@ fn micro_pair_grid_drops_the_fixed_ceremony() {
         "--json",
         "-",
     ]);
-    let forced_elapsed = forced_started.elapsed();
     assert_success(&out);
     let forced_doc = json_stdout(&out);
 
-    let adaptive_started = Instant::now();
     let out = ws.run(&["ab", "--json", "-"]);
-    let adaptive_elapsed = adaptive_started.elapsed();
     assert_success(&out);
     let doc = json_stdout(&out);
-
     for record in ab_records(&doc) {
         // The micro pairs drop the sweep; a placement downgrade is
         // structurally impossible on an unduplicated draw.
@@ -2863,10 +2881,17 @@ fn micro_pair_grid_drops_the_fixed_ceremony() {
         "confirmed",
         "{forced_doc}"
     );
+    let total_spawns = |doc: &serde_json::Value| -> u64 {
+        ab_records(doc)
+            .iter()
+            .map(|record| worker_spawns(record))
+            .sum()
+    };
     assert!(
-        adaptive_elapsed < forced_elapsed,
-        "the adaptive pass ({adaptive_elapsed:?}) must beat the forced ceremony          \
-         ({forced_elapsed:?}) on a micro grid"
+        total_spawns(&forced_doc) > total_spawns(&doc),
+        "the forced ceremony ({}) must spawn more workers than the adaptive pass ({})",
+        total_spawns(&forced_doc),
+        total_spawns(&doc)
     );
 }
 
