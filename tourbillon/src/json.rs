@@ -8,7 +8,8 @@
 //!   or `null`), `harness_version`, `toolchain` (string or `null`), `host` (`os`/`arch` from
 //!   `std::env::consts`), `argv` (the run's full command line), `bench_ids` (the binary's full plan
 //!   in dispatch order, independent of any run filter), `config_hash` (hex of the measurement
-//!   knobs), `compare_baseline` (label or `null`), `config`, `results`, and `environment_warnings`
+//!   knobs), `share_threshold` (the analysis-only `--share-threshold` fraction behind the note
+//!   column's clone/kernel share annotations; never hashed into `config_hash`), `compare_baseline` (label or `null`), `config`, `results`, and `environment_warnings`
 //!   (array, present only when the run-start census found something, DESIGN 3.1). Compare runs
 //!   carry `compare_baseline_label` (the user-facing `--compare` spec or `--compare-bin` path) and,
 //!   when the baseline held benches absent from the current plan, a `removed` array of
@@ -109,6 +110,11 @@ pub struct RunInfo {
     pub compare_baseline_label: Option<String>,
     /// Baseline-only bench ids (removed rows); empty on solo runs.
     pub removed: Vec<String>,
+    /// `--share-threshold` as a fraction: the annotation band behind the
+    /// note column's clone/kernel share annotations. Analysis-only: it
+    /// never enters `config_hash`, and the header records it so the
+    /// annotation bands of archived runs are comparable.
+    pub share_threshold: f64,
     /// Measurement configuration summary.
     pub config: MeasureConfig,
     /// Environment warnings from the run-start census (DESIGN section
@@ -182,6 +188,7 @@ pub fn run_document_with_ab(
             "timer_resolution_ns": info.config.timer_resolution_ns,
         },
         "config_hash": info.config_hash,
+        "share_threshold": info.share_threshold,
         "compare_baseline": info.compare_baseline,
         "results": entries.iter().map(result_value).collect::<Vec<_>>(),
     });
@@ -673,6 +680,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: Some("deadbe".to_owned()),
             environment_warnings: Vec::new(),
@@ -693,6 +701,7 @@ mod tests {
         assert_eq!(doc["argv"], json!(["tourbillon"]));
         assert_eq!(doc["bench_ids"], json!(["bench"]));
         assert_eq!(doc["config_hash"], "0123abcd");
+        assert_eq!(doc["share_threshold"], 0.05);
         assert_eq!(doc["compare_baseline"], "deadbe");
         assert!(doc.get("compare_baseline_label").is_none(), "{doc}");
         assert!(
@@ -789,6 +798,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -827,6 +837,7 @@ mod tests {
             compare_baseline: Some("deadbeef".to_owned()),
             compare_baseline_label: Some("latest".to_owned()),
             removed: vec!["ghost/bench".to_owned()],
+            share_threshold: 0.05,
             config: config(),
             environment_warnings: Vec::new(),
             skipped: Vec::new(),
@@ -890,6 +901,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -981,6 +993,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: vec![],
@@ -1044,6 +1057,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1251,6 +1265,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1298,6 +1313,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1342,6 +1358,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1389,6 +1406,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1460,6 +1478,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1559,6 +1578,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: Vec::new(),
@@ -1606,6 +1626,7 @@ mod tests {
             config_hash: "0123abcd".to_owned(),
             compare_baseline_label: None,
             removed: Vec::new(),
+            share_threshold: 0.05,
             config: config(),
             compare_baseline: None,
             environment_warnings: vec![

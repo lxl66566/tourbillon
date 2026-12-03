@@ -56,16 +56,37 @@ fn terminal_width() -> usize {
     80
 }
 
-/// Table-shaping options carried from the CLI: the rendered width and
-/// the `--wide` estimate columns. `width` is `--width <cols>`; `None`
-/// probes the terminal. `wide` applies to the solo and comparison
-/// tables only — A/B pair records carry no estimate spread.
-#[derive(Clone, Copy, Debug, Default)]
+/// Default `--share-threshold`: the clone-share and kernel-share note
+/// annotations fire at or above this fraction of the per-iteration
+/// estimate (or of the sampled wall time). The JSON document always
+/// carries the exact shares; the threshold only shapes the note column.
+pub const DEFAULT_SHARE_THRESHOLD: f64 = 0.05;
+
+/// Table-shaping options carried from the CLI: the rendered width, the
+/// `--wide` estimate columns, and the share-annotation threshold.
+/// `width` is `--width <cols>`; `None` probes the terminal. `wide`
+/// applies to the solo and comparison tables only — A/B pair records
+/// carry no estimate spread. `share_threshold` is `--share-threshold
+/// <pct>`: analysis-only, never hashed into `config_hash`.
+#[derive(Clone, Copy, Debug)]
 pub struct TableOpts {
     /// `--width <cols>`: explicit render width overriding the probe.
     pub width: Option<usize>,
     /// `--wide`: render the min/median/trimmed% estimate columns.
     pub wide: bool,
+    /// `--share-threshold <pct>`: minimum clone/kernel share at which
+    /// the note column annotates a row.
+    pub share_threshold: f64,
+}
+
+impl Default for TableOpts {
+    fn default() -> Self {
+        Self {
+            width: None,
+            wide: false,
+            share_threshold: DEFAULT_SHARE_THRESHOLD,
+        }
+    }
 }
 
 impl TableOpts {
@@ -128,43 +149,25 @@ fn name_cell(id: &str, group_prefix: Option<&str>, is_last_in_group: bool) -> Ce
 /// (`cached, imprecise`), never a replacement for it. A significant
 /// share or a drifting run styles yellow: they are the actionable
 /// signals, stronger than a provenance note.
-fn note_label(
-    note: Note,
-    cached: bool,
-    clone_share: Option<f64>,
-    kernel_share: Option<f64>,
-    halves_ratio: Option<f64>,
-) -> (String, Option<Style>) {
-    let quality = match note {
+fn note_label(outcome: &BenchOutcome, share_threshold: f64) -> (String, Option<Style>) {
+    let quality = match outcome.note {
         Note::None => String::new(),
         Note::Imprecise => "imprecise".to_owned(),
         Note::TooFast => "too fast".to_owned(),
         Note::Cached => "cached".to_owned(),
     };
-    let (text, style) = match (cached, quality.is_empty()) {
+    let (text, style) = match (outcome.cached, quality.is_empty()) {
         (true, true) => ("cached".to_owned(), Some(Style::Yellow)),
         (true, false) => (format!("cached, {quality}"), Some(Style::Yellow)),
-        (false, _) => (quality, match note {
+        (false, _) => (quality, match outcome.note {
             Note::None => None,
             Note::Imprecise | Note::TooFast => Some(Style::Dim),
             Note::Cached => Some(Style::Yellow),
         }),
     };
-    let (text, style) = annotate(
-        text,
-        style,
-        clone_share,
-        "clone",
-        CLONE_SHARE_NOTE_THRESHOLD,
-    );
-    let (text, style) = annotate(
-        text,
-        style,
-        kernel_share,
-        "kernel",
-        KERNEL_SHARE_NOTE_THRESHOLD,
-    );
-    annotate_drift(text, style, halves_ratio, DRIFT_NOTE_THRESHOLD)
+    let (text, style) = annotate(text, style, outcome.clone_share, "clone", share_threshold);
+    let (text, style) = annotate(text, style, outcome.kernel_share, "kernel", share_threshold);
+    annotate_drift(text, style, outcome.halves_ratio, DRIFT_NOTE_THRESHOLD)
 }
 
 /// Append a `{label} N%` annotation for a share at or above its
@@ -210,17 +213,6 @@ fn annotate_drift(
     (text, Some(Style::Yellow))
 }
 
-/// Clone-share annotation threshold (DESIGN section 4.4): a shared-input
-/// clone at or above this fraction of the per-iteration estimate
-/// annotates the row. Below it the share stays in the JSON document
-/// only.
-const CLONE_SHARE_NOTE_THRESHOLD: f64 = 0.05;
-
-/// Kernel-share annotation threshold (DESIGN section 4.5): kernel time at
-/// or above this fraction of the sampled wall time annotates the row.
-/// Below it the share stays in the JSON document only.
-const KERNEL_SHARE_NOTE_THRESHOLD: f64 = 0.05;
-
 /// Drift-note threshold: a halves ratio departing from 1.0 by at least
 /// this much annotates the row. Below it the ratio stays in the JSON
 /// document only. Wider than the share thresholds because the halves
@@ -229,14 +221,14 @@ const DRIFT_NOTE_THRESHOLD: f64 = 0.10;
 
 /// Whether a row needs the note column: an explicit note, or a
 /// significant clone-share, kernel-share, or drift annotation.
-fn note_present(outcome: &BenchOutcome) -> bool {
+fn note_present(outcome: &BenchOutcome, share_threshold: f64) -> bool {
     outcome.note != Note::None
         || outcome
             .clone_share
-            .is_some_and(|share| share >= CLONE_SHARE_NOTE_THRESHOLD)
+            .is_some_and(|share| share >= share_threshold)
         || outcome
             .kernel_share
-            .is_some_and(|share| share >= KERNEL_SHARE_NOTE_THRESHOLD)
+            .is_some_and(|share| share >= share_threshold)
         || outcome
             .halves_ratio
             .is_some_and(|ratio| (ratio - 1.0).abs() >= DRIFT_NOTE_THRESHOLD)
@@ -415,25 +407,27 @@ pub fn report_solo(
 ) -> io::Result<()> {
     let width = opts.render_width();
     let color = resolve_color(color, io::stdout().is_terminal());
-    let (text, dropped) = solo_table(rows, opts.wide).render_with_drops(width, color);
+    let (text, dropped) = solo_table(rows, opts).render_with_drops(width, color);
     writeln!(out, "{text}")?;
     announce_dropped(width, &dropped);
     Ok(())
 }
 
 /// Solo table builder (private width/color seam for tests).
-fn solo_table(rows: &[BenchRow], wide: bool) -> Table {
+fn solo_table(rows: &[BenchRow], opts: TableOpts) -> Table {
     let conf = rows
         .first()
         .map_or(0.95, |row| row.outcome.estimate.confidence);
     let has_throughput = rows.iter().any(|row| row.meta.throughput.is_some());
-    let has_notes = rows.iter().any(|row| note_present(&row.outcome));
+    let has_notes = rows
+        .iter()
+        .any(|row| note_present(&row.outcome, opts.share_threshold));
     let mut cols = vec![
         Column::new("benchmark", Align::Left, Sep::Rule, Squeeze::Keep),
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
-    if wide {
+    if opts.wide {
         cols.extend(wide_columns());
     }
     if has_throughput {
@@ -482,7 +476,7 @@ fn solo_table(rows: &[BenchRow], wide: bool) -> Table {
                 time,
                 ci,
             ];
-            if wide {
+            if opts.wide {
                 cells.extend(wide_cells(outcome));
             }
             if has_throughput {
@@ -498,13 +492,7 @@ fn solo_table(rows: &[BenchRow], wide: bool) -> Table {
                 Align::Right,
             ));
             if has_notes {
-                let (label, style) = note_label(
-                    outcome.note,
-                    outcome.cached,
-                    outcome.clone_share,
-                    outcome.kernel_share,
-                    outcome.halves_ratio,
-                );
+                let (label, style) = note_label(outcome, opts.share_threshold);
                 cells.push(label_cell(&label, style));
             }
             table.push(cells);
@@ -673,7 +661,7 @@ pub fn report_compare(
 ) -> io::Result<()> {
     let width = opts.render_width();
     let color = resolve_color(color, io::stdout().is_terminal());
-    let (table, cross_session) = compare_table(rows, baseline_label, opts.wide);
+    let (table, cross_session) = compare_table(rows, baseline_label, opts);
     let (text, dropped) = table.render_with_drops(width, color);
     writeln!(out, "{text}")?;
     announce_dropped(width, &dropped);
@@ -712,7 +700,7 @@ pub fn report_compare(
 
 /// Comparison table builder; also reports whether any row is a loaded
 /// cross-session comparison (private seam for tests).
-fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Table, bool) {
+fn compare_table(rows: &[CompareRow], baseline_label: &str, opts: TableOpts) -> (Table, bool) {
     let conf = rows
         .iter()
         .find_map(|row| match row {
@@ -736,7 +724,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                 comparison,
                 ..
             } => {
-                if note_present(outcome)
+                if  note_present(outcome, opts.share_threshold)
                     || comparison.mode == CompareMode::LoadedCrossSession
                     || comparison.baseline_config_differs
                 {
@@ -750,7 +738,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
             // One-sided rows carry the same notes as solo rows: a cached
             // or clone-heavy added bench annotates its row like any other.
             CompareRow::Added { outcome, .. } => {
-                if note_present(outcome) {
+                if note_present(outcome, opts.share_threshold) {
                     has_notes = true;
                 }
             },
@@ -766,7 +754,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
         Column::new("time/iter", Align::Right, Sep::Rule, Squeeze::Keep),
         Column::new(ci_header(conf), Align::Left, Sep::Gap, Squeeze::Drop),
     ];
-    if wide {
+    if opts.wide {
         cols.extend(wide_columns());
     }
     if has_throughput {
@@ -841,7 +829,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                     let (time, ci) = time_cells(outcome);
                     let mut row_cells =
                         vec![name_cell(&meta.id, prefix.as_deref(), is_last), time, ci];
-                    if wide {
+                    if opts.wide {
                         row_cells.extend(wide_cells(outcome));
                     }
                     if has_throughput {
@@ -858,13 +846,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                         Cell::new(comparison.pairs.to_string(), Align::Right),
                     ]);
                     if has_notes {
-                        let (note, note_style) = note_label(
-                            outcome.note,
-                            outcome.cached,
-                            outcome.clone_share,
-                            outcome.kernel_share,
-                            outcome.halves_ratio,
-                        );
+                        let (note, note_style) = note_label(outcome, opts.share_threshold);
                         let differs = comparison.baseline_config_differs;
                         let mut note_text = note;
                         if is_cross {
@@ -883,7 +865,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                     let (time, ci) = time_cells(outcome);
                     let mut row_cells =
                         vec![name_cell(&meta.id, prefix.as_deref(), is_last), time, ci];
-                    if wide {
+                    if opts.wide {
                         row_cells.extend(wide_cells(outcome));
                     }
                     if has_throughput {
@@ -900,13 +882,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                         Cell::new(outcome.samples.ns.len().to_string(), Align::Right),
                     ]);
                     if has_notes {
-                        let (note, note_style) = note_label(
-                            outcome.note,
-                            outcome.cached,
-                            outcome.clone_share,
-                            outcome.kernel_share,
-                            outcome.halves_ratio,
-                        );
+                        let (note, note_style) = note_label(outcome, opts.share_threshold);
                         row_cells.push(label_cell(&note, note_style));
                     }
                     row_cells
@@ -917,7 +893,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
                         Cell::styled("—", Align::Right, Style::Dim),
                         Cell::empty(),
                     ];
-                    if wide {
+                    if opts.wide {
                         row_cells.extend(wide_empty_cells());
                     }
                     if has_throughput {
@@ -937,7 +913,9 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, wide: bool) -> (Tabl
             // Ensure note-less rows always match the column count.
             debug_assert_eq!(
                 cells.len(),
-                6 + 3 * usize::from(wide) + usize::from(has_throughput) + usize::from(has_notes)
+                6 + 3 * usize::from(opts.wide)
+                    + usize::from(has_throughput)
+                    + usize::from(has_notes)
             );
             table.push(std::mem::take(&mut cells));
         }
@@ -1289,7 +1267,7 @@ mod tests {
                 cached_outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
         ];
-        let out = solo_table(&rows, false).render(100, false);
+        let out = solo_table(&rows, TableOpts::default()).render(100, false);
         let expected = "\
 benchmark           │ time/iter  95% CI         │ samples │ note
 ────────────────────┼───────────────────────────┼─────────┼──────────
@@ -1312,7 +1290,7 @@ sort
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
         ];
-        let out = solo_table(&rows, false).render(100, false);
+        let out = solo_table(&rows, TableOpts::default()).render(100, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ samples
 ────────────┼───────────────────────┼────────
@@ -1337,7 +1315,7 @@ sort
                 cached_outcome(0.0, 0.0, 0.0, 4, Note::TooFast),
             ),
         ];
-        let out = solo_table(&rows, false).render(120, false);
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
         assert!(out.contains("cached, imprecise"), "{out}");
         assert!(out.contains("cached, too fast"), "{out}");
     }
@@ -1359,7 +1337,7 @@ sort
             ),
         ];
         // 60 columns: the note column drops, everything else stays.
-        let out = solo_table(&rows, false).render(60, false);
+        let out = solo_table(&rows, TableOpts::default()).render(60, false);
         assert!(
             out.contains("samples"),
             "samples dropped before note:\n{out}"
@@ -1370,11 +1348,11 @@ sort
         );
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         // 50 columns: samples drop too, ids still intact.
-        let out = solo_table(&rows, false).render(50, false);
+        let out = solo_table(&rows, TableOpts::default()).render(50, false);
         assert!(!out.contains("samples"), "samples kept:\n{out}");
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         // 40 columns: the CI column drops next, ids still intact.
-        let out = solo_table(&rows, false).render(40, false);
+        let out = solo_table(&rows, TableOpts::default()).render(40, false);
         assert!(!out.contains("95% CI"), "CI column kept:\n{out}");
         assert!(out.contains("├─ insertion/n=1000"), "id truncated:\n{out}");
         assert!(out.contains("benchmark"), "id header truncated:\n{out}");
@@ -1388,7 +1366,7 @@ sort
         // 30 columns: no droppable column is left, ids truncate last,
         // clamped to the budget — the rendered table never exceeds the
         // terminal even below the old 8-column id floor.
-        let out = solo_table(&rows, false).render(30, false);
+        let out = solo_table(&rows, TableOpts::default()).render(30, false);
         assert!(out.contains('…'), "id column not truncated:\n{out}");
         assert!(
             !out.contains("insertion/n=1000"),
@@ -1442,7 +1420,9 @@ sort
                 comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
             },
         ];
-        let out = compare_table(&rows, "abc123", false).0.render(100, false);
+        let out = compare_table(&rows, "abc123", TableOpts::default())
+            .0
+            .render(100, false);
         let added = out
             .lines()
             .find(|line| line.contains("new"))
@@ -1467,7 +1447,7 @@ sort
                 comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123", false);
+        let (table, cross) = compare_table(&rows, "abc123", TableOpts::default());
         let out = table.render(100, false);
         let expected = "\
 benchmark    │ time/iter  95% CI         │ Δ vs abc123    │ verdict   │ samples │ note
@@ -1493,7 +1473,7 @@ sort
                 comparison: comparison(-0.45, Verdict::Improved, CompareMode::LoadedCrossSession),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123", false);
+        let (table, cross) = compare_table(&rows, "abc123", TableOpts::default());
         // Content width is 97 with the note column: at 80 the note column
         // drops instead of the id header collapsing to `benchma…`.
         let out = table.render(80, false);
@@ -1528,7 +1508,7 @@ sort
                 comparison: comparison(0.0, Verdict::Unchanged, CompareMode::ReplayInterleave),
             },
         ];
-        let (table, cross) = compare_table(&rows, "ab12", false);
+        let (table, cross) = compare_table(&rows, "ab12", TableOpts::default());
         let out = table.render(100, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ Δ vs ab12     │ verdict   │ samples
@@ -1784,7 +1764,7 @@ sort
                 comparison: comparison(1.0, Verdict::Regressed, CompareMode::ReplayInterleave),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123", false);
+        let (table, cross) = compare_table(&rows, "abc123", TableOpts::default());
         assert!(!cross, "no cross-session rows");
         let out = table.render(140, false);
         assert!(out.contains("inconclusive (cap)"), "{out}");
@@ -1935,7 +1915,7 @@ sort
             solo_row(meta("drift/boundary", &["drift"]), boundary),
             solo_row(meta("drift/steady", &["drift"]), steady),
         ];
-        let out = solo_table(&rows, false).render(120, false);
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
         assert!(out.contains("drift +12%"), "{out}");
         assert!(out.contains("drift -12%"), "{out}");
         assert!(out.contains("imprecise drift +10%"), "{out}");
@@ -1944,6 +1924,25 @@ sort
             .find(|line| line.contains("steady"))
             .expect("row rendered");
         assert!(!steady_line.contains("drift"), "{steady_line}");
+    }
+
+    #[test]
+    fn share_threshold_knob_shapes_the_annotation_band() {
+        // A share below the default band stays JSON-only; a run asking
+        // for a finer band sees it in the note column.
+        let mut cheap = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
+        cheap.clone_share = Some(0.03);
+        cheap.kernel_share = Some(0.02);
+        let rows = [solo_row(meta("setup/cheap", &["setup"]), cheap)];
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
+        assert!(!out.contains("clone") && !out.contains("kernel"), "{out}");
+        let opts = TableOpts {
+            share_threshold: 0.0,
+            ..TableOpts::default()
+        };
+        let out = solo_table(&rows, opts).render(120, false);
+        assert!(out.contains("clone 3%"), "{out}");
+        assert!(out.contains("kernel 2%"), "{out}");
     }
 
     #[test]
@@ -1966,7 +1965,7 @@ sort
             ),
             solo_row(meta("edge/boundary", &["edge"]), boundary),
         ];
-        let out = solo_table(&rows, false).render(120, false);
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ samples │ note
 ────────────┼───────────────────────┼─────────┼─────────────────
@@ -1996,7 +1995,7 @@ setup
             solo_row(meta("light", &["setup"]), light),
             solo_row(meta("boundary", &["edge"]), boundary),
         ];
-        let out = solo_table(&rows, false).render(120, false);
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
         let expected = "\
 benchmark   │ time/iter  95% CI     │ samples │ note
 ────────────┼───────────────────────┼─────────┼────────────────────────────
@@ -2015,7 +2014,7 @@ setup
         let mut shared = outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 48, Note::None);
         shared.clone_share = Some(0.04);
         let rows = [solo_row(meta("setup/cheap", &["setup"]), shared)];
-        let out = solo_table(&rows, false).render(100, false);
+        let out = solo_table(&rows, TableOpts::default()).render(100, false);
         assert!(!out.contains("note"), "note column visible:\n{out}");
         assert!(!out.contains("clone"), "annotation below threshold:\n{out}");
     }
@@ -2036,7 +2035,7 @@ setup
                 comparison: comparison(1.23, Verdict::Regressed, CompareMode::ReplayInterleave),
             },
         ];
-        let (table, cross) = compare_table(&rows, "abc123", false);
+        let (table, cross) = compare_table(&rows, "abc123", TableOpts::default());
         let out = table.render(140, false);
         let insertion = out
             .lines()
@@ -2064,13 +2063,17 @@ setup
                 outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
         ];
-        let out = solo_table(&rows, true).render(120, false);
+        let out = solo_table(&rows, TableOpts {
+            wide: true,
+            ..TableOpts::default()
+        })
+        .render(120, false);
         assert!(out.contains("min") && out.contains("median"), "{out}");
         assert!(out.contains("trimmed%"), "{out}");
         assert!(out.contains("880 ns") && out.contains("892 ns"), "{out}");
         assert!(out.contains("10%"), "6 of 60 samples trimmed: {out}");
         // Without the flag the columns stay absent.
-        let out = solo_table(&rows, false).render(120, false);
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
         assert!(!out.contains("trimmed%"), "{out}");
     }
 
@@ -2090,7 +2093,12 @@ setup
             },
             CompareRow::Removed("sort/gone".to_owned()),
         ];
-        let out = compare_table(&rows, "ab12", true).0.render(160, false);
+        let out = compare_table(&rows, "ab12", TableOpts {
+            wide: true,
+            ..TableOpts::default()
+        })
+        .0
+        .render(160, false);
         assert!(out.contains("trimmed%"), "{out}");
         let gone = out
             .lines()
@@ -2122,7 +2130,7 @@ setup
                 outcome(1_500_000.0, 1_400_000.0, 1_600_000.0, 30, Note::None),
             ),
         ];
-        let (_, dropped) = solo_table(&rows, false).render_with_drops(40, false);
+        let (_, dropped) = solo_table(&rows, TableOpts::default()).render_with_drops(40, false);
         assert_eq!(dropped, vec![
             "throughput".to_owned(),
             "samples".to_owned(),
@@ -2208,7 +2216,7 @@ sort
                 outcome(890.0, 885.0, 896.0, 60, Note::None),
             ),
         ];
-        let out = solo_table(&rows, false).render(120, false);
+        let out = solo_table(&rows, TableOpts::default()).render(120, false);
         let expected = "\
 benchmark │ time/iter  95% CI        │               throughput │ samples │ note\n──────────┼──────────────────────────┼──────────────────────────┼─────────┼─────────\nplain     │    890 ns  [885..896]    │                        — │      60 │\nhash\n├─ elems  │     10 µs  [9.99..10.01] │              100 Melem/s │      20 │\n├─ sha256 │    100 µs  [99..101]     │ 625 MiB/s [618.8..631.3] │      20 │\n└─ tiny   │      0 ns  [0..0]        │                        — │       4 │ too fast";
         assert_eq!(out, expected);
@@ -2228,7 +2236,7 @@ benchmark │ time/iter  95% CI        │               throughput │ samples 
             },
             CompareRow::Removed("sort/gone".to_owned()),
         ];
-        let (table, cross) = compare_table(&rows, "ab12", false);
+        let (table, cross) = compare_table(&rows, "ab12", TableOpts::default());
         assert!(!cross, "no cross-session rows");
         let out = table.render(140, false);
         assert!(

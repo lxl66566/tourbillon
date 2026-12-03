@@ -1193,6 +1193,9 @@ fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
         // baseline it is not comparing against.
         compare_baseline_label: inputs.compare.map(|_| compare_label(cli).to_owned()),
         removed: inputs.removed,
+        // Analysis-only annotation band: never hashed into config_hash,
+        // recorded so archived runs' annotation thresholds compare.
+        share_threshold: cli.share_threshold,
         config: inputs.config,
         environment_warnings: inputs.environment_warnings,
         skipped: inputs.skipped,
@@ -1517,6 +1520,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         let table_opts = report::TableOpts {
             width: cli.width,
             wide: cli.wide,
+            share_threshold: cli.share_threshold,
         };
         let reported = if let Some(target) = &compare {
             // The header names what was compared against: the user-facing

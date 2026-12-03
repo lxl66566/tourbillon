@@ -1,12 +1,14 @@
 ---
 id: table-column-drop-notice
 description: "Non-tty 80-column fallback silently drops table columns (throughput included): add a --width flag plus a stderr notice naming dropped columns"
-status: open
+status: done
 priority: 2
 type: task
 tags: [report, cli]
+assignee: lane-report
 created_at: 2026-12-02T19:48:36.26435873Z
-updated_at: 2026-12-02T19:48:36.26435873Z
+updated_at: 2026-12-03T05:49:24.862951611Z
+done_at: 2026-12-03T05:49:24.862951611Z
 ---
 Field feedback (AbsoluteX, 2026-12-03): after registering Throughput on benches, the report looked unchanged; the cause was the non-tty 80-column fallback silently dropping the column, and the reporter spent time suspecting the throughput registration before locating the width. A silent drop of registered data is a misdiagnosis trap.
 

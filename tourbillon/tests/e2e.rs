@@ -840,6 +840,10 @@ fn run_tests() -> i32 {
             clone_share_measures_annotates_and_persists,
         ),
         (
+            "share_threshold_knob_annotates_and_never_invalidates",
+            share_threshold_knob_annotates_and_never_invalidates,
+        ),
+        (
             "layout_copies_pairs_run_and_report",
             layout_copies_pairs_run_and_report,
         ),
@@ -2887,4 +2891,38 @@ fn clone_share_measures_annotates_and_persists() {
         cached_pct, heavy_pct,
         "cached rows must not re-measure the clone"
     );
+}
+
+/// `--share-threshold` moves the note-annotation band (0 annotates every
+/// measured share) and surfaces in the run document header; it is
+/// analysis-only, so a run with a moved band resumes every cached result
+/// unchanged.
+fn share_threshold_knob_annotates_and_never_invalidates() {
+    let ws = TempWorkspace::new("share-threshold");
+    assert_success(&ws.run(&["--color", "never"]));
+    let out = ws.run(&["--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(doc["share_threshold"], 0.05);
+
+    // Threshold 0: the tiny clone share renders where the default band
+    // hides it.
+    let out = ws.run(&["--share-threshold", "0", "--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    let tiny = text
+        .lines()
+        .find(|line| line.contains("tiny"))
+        .expect("setup_tiny row rendered");
+    assert!(tiny.contains("clone"), "{text}");
+
+    // Analysis-only: the knob never enters config_hash, so the same
+    // fingerprint and measurement config resume as cached.
+    let out = ws.run(&["--share-threshold", "0", "--json", "-"]);
+    assert_success(&out);
+    let doc = json_stdout(&out);
+    assert_eq!(doc["share_threshold"], 0.0);
+    for result in &results_of(&doc) {
+        assert_eq!(result["provenance"], "cached", "{result}");
+    }
 }

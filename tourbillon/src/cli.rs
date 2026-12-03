@@ -77,6 +77,10 @@ Benchmark harness options:
                             rules may stop; keeps sampling a multimodal
                             body past a misleadingly tight CI
                             (default 0, no floor)
+  --share-threshold <pct>   Note-annotation threshold for the clone and kernel
+                            share fields (default: 5%, 0 annotates every
+                            measured share); analysis-only, never hashed into
+                            config_hash
   --layout-copies <n>       Layout copies each A/B pair arm is measured
                             at: samples the link-time placement; pairs
                             require copy agreement for a change verdict
@@ -205,13 +209,19 @@ pub struct Cli {
     /// affecting: hashed into `config_hash` like the other knobs. 0
     /// disables the floor.
     pub min_samples: usize,
+    /// `--share-threshold <pct>` as a fraction (default 5%): the minimum
+    /// clone/kernel share at which the note column annotates a row; the
+    /// JSON document always carries the exact shares, and its header
+    /// records the threshold. Analysis-only: never hashed into
+    /// `config_hash`.
+    pub share_threshold: f64,
     /// `--layout-copies <n>`: layout copies each A/B pair arm is
-    /// measured at (DESIGN section 5.3); 0 disables duplication.
-    /// `None` when the flag was not passed: the pair's own spec wins
-    /// over an explicit flag, and an unset pair resolves cost-adaptively
-    /// (a cheap-and-micro pair drops the sweep). Analysis-only: never
-    /// hashed into `config_hash` — pairs are always re-measured, so the
-    /// knob never invalidates cached solo results.
+/// measured at (DESIGN section 5.3); 0 disables duplication.
+/// `None` when the flag was not passed: the pair's own spec wins
+/// over an explicit flag, and an unset pair resolves cost-adaptively
+/// (a cheap-and-micro pair drops the sweep). Analysis-only: never
+/// hashed into `config_hash` — pairs are always re-measured, so the
+/// knob never invalidates cached solo results.
     pub layout_copies: Option<usize>,
     /// `--confirm-draws <n>`: how many confirmation draws settle a
     /// change verdict (DESIGN section 5.3); a false verdict whose
@@ -264,6 +274,7 @@ impl Default for Cli {
             confidence: 0.95,
             noise_threshold: 0.01,
             min_samples: 0,
+            share_threshold: crate::report::DEFAULT_SHARE_THRESHOLD,
             layout_copies: None,
             confirm_draws: None,
             no_ab: false,
@@ -374,6 +385,13 @@ where
                 cli.noise_threshold = parse_pct(
                     "--noise-threshold",
                     &value(&mut parser, "--noise-threshold")?,
+                    true,
+                )?;
+            },
+            Long("share-threshold") => {
+                cli.share_threshold = parse_pct(
+                    "--share-threshold",
+                    &value(&mut parser, "--share-threshold")?,
                     true,
                 )?;
             },
@@ -619,6 +637,7 @@ mod tests {
         assert_eq!(cli.noise_threshold, 0.01);
         assert_eq!(cli.min_samples, 0);
         // The pair knobs resolve cost-adaptively when unset.
+        assert_eq!(cli.share_threshold, crate::report::DEFAULT_SHARE_THRESHOLD);
         assert_eq!(cli.layout_copies, None);
         assert_eq!(cli.confirm_draws, None);
         assert_eq!(cli.max_time, Duration::from_secs(10));
@@ -891,6 +910,29 @@ mod tests {
         assert!(parse(&["--slice", "50us"]).is_err());
         let cli = parse(&["--slice", "100us"]).expect("100us is the floor");
         assert_eq!(cli.slice, Duration::from_micros(100));
+    }
+
+    #[test]
+    fn share_threshold_forms() {
+        // A bare number, a percent sign, and 0 all parse; 0 annotates
+        // every measured share, so it is allowed like --noise-threshold's.
+        let cli = parse(&["--share-threshold", "2"]).expect("bare percent");
+        assert_eq!(cli.share_threshold, 0.02);
+        let cli = parse(&["--share-threshold", "10%"]).expect("percent sign");
+        assert_eq!(cli.share_threshold, 0.10);
+        let cli = parse(&["--share-threshold", "0"]).expect("zero disables the band");
+        assert_eq!(cli.share_threshold, 0.0);
+        for raw in ["-1", "nan", "inf", "100", "1e400", "abc"] {
+            let msg = usage_error(&["--share-threshold", raw]);
+            assert_ne!(msg, "", "{raw} must be rejected");
+        }
+        // Analysis-only: the knob never reaches the measurement config
+        // behind config_hash.
+        let with = parse(&["--share-threshold", "50"]).expect("parse");
+        assert_eq!(
+            with.measure_config(),
+            parse(&[]).expect("defaults").measure_config()
+        );
     }
 
     #[test]
