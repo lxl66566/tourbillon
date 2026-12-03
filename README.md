@@ -177,7 +177,7 @@ let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
 
 The rate inherits the time estimate's uncertainty: wide CIs show as a bracket in the table (`625 MiB/s [618.8..631.3]`) and as `per_sec_lo`/`per_sec_hi` in JSON; tight ones print the point value alone, and a `too_fast` entry prints a dash.
 
-On cloning shared-input entries (`bench_with_setup_mut`, the `ab_pair_mut` arms) the rate includes the clone: the clone runs inside the timing loop by design, so the reported rate is over work+clone. The `clone N%` note and the `clone_share_pct` JSON field carry the share, so a clone-dominated rate is visible without profiling.
+On cloning entries (`bench_with_setup_mut`, the `ab_pair_mut` arms, the attribute `args` entries) the rate includes the clone: the clone runs inside the timing loop by design, so the reported rate is over work+clone. The `clone N%` note and the `clone_share_pct` JSON field carry the share, so a clone-dominated rate is visible without profiling.
 
 ### Benching private functions in `src/`
 

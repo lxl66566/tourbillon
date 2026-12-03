@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 
 use crate::{
-    __private::{bench_raws, group_raws},
+    __private::{ProbeBody, bench_raws, group_raws},
     types::{BenchMeta, Throughput},
 };
 
@@ -41,6 +41,13 @@ pub struct RegistryEntry {
     /// Per-bench sample floor (the `min_samples` attribute option): see
     /// `BenchSpec::min_samples` for the semantics.
     pub min_samples: Option<usize>,
+    /// Clone probe of an `args` entry (private: read it through
+    /// [`clone_probe`](RegistryEntry::clone_probe)): one call builds a
+    /// body performing exactly one clone (and drop) of the entry's
+    /// lazily built value, mirroring the per-execution clone the timed
+    /// entry performs. `None` on every entry that clones nothing per
+    /// execution, so the run reports no clone share for it.
+    clone_probe: Option<fn() -> ProbeBody>,
     /// Erased entry point; one call performs one execution of the bench
     /// body.
     ///
@@ -50,7 +57,8 @@ pub struct RegistryEntry {
     /// across attribute-generated and programmatic entries. Generated `args`
     /// entries build the argument value once (lazily, on first use), clone
     /// it per execution, and wrap both the cloned input and the bench result
-    /// in `black_box` at the boundary (DESIGN section 10).
+    /// in `black_box` at the boundary; the entry's clone probe mirrors that
+    /// per-execution clone so the run can report its share.
     pub f: fn(&mut dyn FnMut()),
     /// Registration order within the binary.
     pub index: usize,
@@ -93,6 +101,13 @@ impl RegistryEntry {
     pub fn runner(&self) -> Box<dyn FnMut() + 'static> {
         let f = self.f;
         Box::new(move || f(&mut || ()))
+    }
+
+    /// The entry's clone-probe thunk, for the dispatch layer's plan
+    /// construction: `args` entries carry one, every other entry `None`.
+    #[must_use]
+    pub(crate) fn clone_probe(&self) -> Option<fn() -> ProbeBody> {
+        self.clone_probe
     }
 }
 
@@ -175,6 +190,7 @@ fn compose() -> Vec<RegistryEntry> {
                 throughput,
                 throughput_cache: OnceLock::new(),
                 min_samples: bench.raw.min_samples,
+                clone_probe: bench.raw.clone_probe,
                 f: bench.raw.f,
                 index: bench.index,
             }

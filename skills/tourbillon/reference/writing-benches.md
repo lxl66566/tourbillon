@@ -44,7 +44,23 @@ fn takes_n(n: u64) {
 }
 ```
 
-This registers two entries, `takes_n/100` and `takes_n/10_000`. Each value is built once lazily and cloned per execution through `black_box`, so the value type must be `Clone + 'static`. The clone cost is inside the timing loop; for expensive inputs prefer `bench_with_setup`. The function must take exactly one argument with an explicit type (`impl Trait` parameters are rejected).
+This registers two entries, `takes_n/100` and `takes_n/10_000`. Each value is built once lazily and cloned per execution through `black_box`, so the value type must be `Clone + 'static`. The function must take exactly one argument with an explicit type (`impl Trait` parameters are rejected).
+
+The clone runs inside the timing loop, and every `args` entry carries a clone probe: like `bench_with_setup_mut`, the run measures the per-execution clone once and reports its share — a `clone N%` note on the row at or above `--share-threshold` (default 5%), and a `clone_share_pct` field in the JSON document always. The share never adjusts the estimate; it informs. For read-only bodies over expensive inputs, keep the clone out of the measurement entirely with one `bench_with_setup` per value, registered from `fn main()` — the attribute surface has no form combining `args` with setup outside the loop:
+
+```rust
+fn main() {
+    let sizes = [100u64, 10_000];
+    let registry = sizes.iter().fold(tourbillon::RegistryBuilder::new(), |builder, &n| {
+        builder.bench(tourbillon::bench_with_setup(
+            &format!("takes_n/{n}"),
+            move || (0..n).map(|i| i * 3 / 2).collect::<Vec<u64>>(),
+            |data: &Vec<u64>| black_box(data.iter().sum::<u64>()),
+        ))
+    });
+    tourbillon::main_with(registry);
+}
+```
 
 ## `types`: generic monomorphization
 
@@ -126,7 +142,7 @@ mod hash {
 }
 ```
 
-The rate inherits the time estimate's uncertainty: the CI on the mean maps monotonically to a rate CI (`count * 1e9 / ci.hi .. count * 1e9 / ci.lo`), reported as `per_sec_lo`/`per_sec_hi` in the JSON `throughput` object. On cloning shared-input entries (`bench_with_setup_mut`, `ab_pair_mut` arms) the rate includes the clone — the clone runs inside the timing loop by design, so the honest rate is over work+clone; the `clone N%` note and `clone_share_pct` JSON field carry the share. How the rate renders in the table: [output.md](output.md).
+The rate inherits the time estimate's uncertainty: the CI on the mean maps monotonically to a rate CI (`count * 1e9 / ci.hi .. count * 1e9 / ci.lo`), reported as `per_sec_lo`/`per_sec_hi` in the JSON `throughput` object. On cloning entries (`bench_with_setup_mut`, `ab_pair_mut` arms, attribute `args` entries) the rate includes the clone — the clone runs inside the timing loop by design, so the honest rate is over work+clone; the `clone N%` note and `clone_share_pct` JSON field carry the share. How the rate renders in the table: [output.md](output.md).
 
 ## Benching private code in `src/`
 
@@ -167,7 +183,7 @@ fn main() {
 - `bench_with_setup(id, setup, routine)`: `setup` runs once outside the timing loop; each timed call receives a `black_box`ed reference to the built input. Nothing is cloned inside the timing loop — the input type only needs `'static`, not `Clone` — and the `FnMut(&I)` signature makes the read-only body a compile-time guarantee: the reference cannot be written through.
 - `bench_with_setup_mut(id, setup, routine)`: the in-place-mutating form. Each timed call receives a `black_box`ed clone of the built input (input type `Clone + 'static`); bodies that modify the input need a fresh input every execution, and that clone is part of the honest measurement.
 - Pick the form by input mutability: read-only bodies (hash, parse, decode, sum) belong in `bench_with_setup`, where clone cost, clone memory traffic, and the allocator walk never enter the measurement; in-place-mutating bodies (sorts, in-place compression) belong in `bench_with_setup_mut`.
-- Clone-share visibility: for the cloning shared-input forms (`bench_with_setup_mut` and the `ab_pair_mut` arms) the harness measures the per-execution clone once per measured entry and reports its share of the per-iteration estimate — a `clone N%` note on the row when the share reaches 5%, and a `clone_share_pct` field in the JSON document always (so CI can catch a share that crept up). Cached rows re-read the persisted share and never re-measure it. The estimate itself is never adjusted: the clone's bandwidth and cache interference is not time-additive with the body, so subtracting clone time would only inflate the CI. The measurement stays work+clone; the annotation informs.
+- Clone-share visibility: for the entries whose timed body clones a harness-built value (`bench_with_setup_mut`, the `ab_pair_mut` arms, and attribute `args` entries) the harness measures the per-execution clone once per measured entry and reports its share of the per-iteration estimate — a `clone N%` note on the row when the share reaches 5%, and a `clone_share_pct` field in the JSON document always (so CI can catch a share that crept up). Cached rows re-read the persisted share and never re-measure it. The estimate itself is never adjusted: the clone's bandwidth and cache interference is not time-additive with the body, so subtracting clone time would only inflate the CI. The measurement stays work+clone; the annotation informs.
 - Programmatic throughput: chain `.throughput(tourbillon::Throughput::Bytes(n) | BytesDecimal(n) | Bits(n) | Elements(n))` on `BenchSpec` or `AbPairSpec`.
 - Programmatic benches run after statically registered ones. The plan must be identical on every execution of the binary: comparison workers are spawned as child processes that re-run the same entry point, are addressed by plan index, and verify the served bench id in the handshake. Never make programmatic registration depend on environment state or randomness.
 

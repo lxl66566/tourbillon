@@ -622,13 +622,12 @@ pub(super) struct PairStats {
 ///    both verdict stops: a draw landing in one mode of a multimodal body settles a misleadingly
 ///    tight CI on that mode alone, so the caller's floor keeps the loop sampling toward the other
 ///    modes. The cap is not floored.
-/// 2. Hard cap on the accumulated budget, and the pair count capped at
-///    `MAX_PAIRS`: stop with `Inconclusive`, never silently pretending confidence.
-///    On wall-clock runs the budget counts both sides' sample times plus the
-///    parent-side overhead the sample values do not carry (worker RPC round-trips,
-///    the checks' own analysis). On CPU-clock runs the sample values carry CPU
-///    time, so a parallel wall window over the loop keeps the cap a wall bound
-///    on wait-dominated arms.
+/// 2. Hard cap on the accumulated budget, and the pair count capped at `MAX_PAIRS`: stop with
+///    `Inconclusive`, never silently pretending confidence. On wall-clock runs the budget counts
+///    both sides' sample times plus the parent-side overhead the sample values do not carry (worker
+///    RPC round-trips, the checks' own analysis). On CPU-clock runs the sample values carry CPU
+///    time, so a parallel wall window over the loop keeps the cap a wall bound on wait-dominated
+///    arms.
 ///
 /// A zero baseline mean degenerates the noise band to a point (threshold
 /// 0: any CI entirely below or above zero is a verdict) and leaves the
@@ -667,8 +666,8 @@ pub(super) fn pair_loop(
     // a wall bound on the loop for wait-dominated arms. Wall-clock runs
     // budget their own sample values, which already are wall time.
     let wall_started = Instant::now();
-    let wall_deadline = (cfg.timer == Timer::Cpu)
-        .then(|| wall_started + Duration::from_nanos(cfg.max_time_ns));
+    let wall_deadline =
+        (cfg.timer == Timer::Cpu).then(|| wall_started + Duration::from_nanos(cfg.max_time_ns));
     // Parent-side wall time the sample values do not carry: worker RPC
     // round-trips and the stopping checks' own analysis. Budgeted like
     // sample time so `--max-time` bounds the whole loop.

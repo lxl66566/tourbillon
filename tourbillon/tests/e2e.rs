@@ -38,6 +38,19 @@ fn takes_n(n: u64) {
     black_box(acc);
 }
 
+/// Clone-heavy value for the attribute `args` entry: the per-execution
+/// clone of the lazily built 1 MB value dominates the trivial body, so
+/// the entry annotates its clone share like `setup_mb` while its
+/// probe settles on a multi-digit iteration count.
+fn heavy_input() -> Vec<u8> {
+    vec![0u8; 1 << 20]
+}
+
+#[tourbillon::bench(args = [heavy_input()])]
+fn args_mb(data: Vec<u8>) {
+    black_box(data);
+}
+
 #[tourbillon::bench_group(name = "grp", tags = ["unit"])]
 mod grp {
     use std::{hint::black_box, sync::LazyLock};
@@ -65,6 +78,7 @@ fn generic<T: Default + std::ops::Add<Output = T> + From<u8> + Copy>() {
 /// the worker-addressable plan.
 const ALL_IDS: &[&str] = &[
     "takes_n/4096",
+    "args_mb/heavy_input()",
     "grp/inner",
     "generic/u32",
     "prog",
@@ -1979,16 +1993,18 @@ fn regressed_verdict_exits_one() {
     // Run 2 compares the same binary against that cached baseline, with
     // the candidate worker slowed via --worker-env: identical bytes,
     // different runtime behavior, so the paired comparison yields a
-    // real regressed verdict and the run exits 1. setup_mb stays
-    // skipped: its iters=1 samples swing by multiples of their mean
-    // (clone share near 100%), so a random pair of draws can agree on
-    // a fake regressed verdict — session noise, unrelated to the knob
-    // this test pins.
+    // real regressed verdict and the run exits 1. setup_mb and args_mb
+    // stay skipped: their near-100% clone shares leave iters=1 samples
+    // swinging by multiples of their mean, so a random pair of draws
+    // can agree on a fake regressed verdict — session noise, unrelated
+    // to the knob this test pins.
     let out = ws.run(&[
         "--compare",
         "latest",
         "--skip",
         "setup_mb",
+        "--skip",
+        "args_mb",
         "--worker-env",
         "TOURBILLON_E2E_SLOW_ROUNDS=40",
         "--json",
@@ -2166,21 +2182,26 @@ fn compare_rejects_plan_disagreement_in_worker_handshake() {
     assert_success(&ws.run(&[]));
     // Corrupt the recorded baseline plan so id-based index resolution
     // addresses a different body than the cached executable serves
-    // (swap plan indexes 3 and 4 — the programmatic `prog`/
-    // `setup_bench` pair, the deterministic tail of the plan; static
-    // registration order is linker-dependent). This is the state a plan
-    // change between two builds produces on the baseline side. The
-    // pre-fix code borrowed the candidate's plan index for the baseline
-    // worker and had no identity check, so a plan disagreement silently
-    // timed wrong bodies and fabricated verdicts; with the guard it can
-    // never reach the pairing loop.
+    // (swap the plan indexes of the programmatic `prog`/`setup_bench`
+    // pair, the deterministic tail of the plan; static registration
+    // order is linker-dependent, so the indexes are located by id).
+    // This is the state a plan change between two builds produces on
+    // the baseline side. The pre-fix code borrowed the candidate's
+    // plan index for the baseline worker and had no identity check, so
+    // a plan disagreement silently timed wrong bodies and fabricated
+    // verdicts; with the guard it can never reach the pairing loop.
     let meta_path = ws.run_dir().join("meta.json");
     let meta_text = std::fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&meta_text).expect("parse meta.json");
-    meta["bench_ids"]
-        .as_array_mut()
-        .expect("bench_ids array")
-        .swap(3, 4);
+    let bench_ids = meta["bench_ids"].as_array_mut().expect("bench_ids array");
+    let index_of = |id: &str| {
+        bench_ids
+            .iter()
+            .position(|entry| entry.as_str() == Some(id))
+            .unwrap_or_else(|| panic!("`{id}` in the recorded plan: {bench_ids:?}"))
+    };
+    let (prog, setup) = (index_of("prog"), index_of("setup_bench"));
+    bench_ids.swap(prog, setup);
     std::fs::write(
         &meta_path,
         serde_json::to_string_pretty(&meta).expect("serialize meta"),
@@ -2876,11 +2897,28 @@ fn clone_share_measures_annotates_and_persists() {
         tiny_pct < 5.0,
         "cheap clone must stay under the annotation threshold: {tiny_pct}"
     );
-    // No harness-managed shared input: no field at all.
+    // No harness-performed clone: no field at all. A plain attribute
+    // entry clones nothing per execution, while the `args` entries do:
+    // the u64 value stays far under the annotation threshold, and the
+    // 1 MB value dominates its trivial body.
     assert!(
-        result_by_id(&doc, "takes_n/4096")
+        result_by_id(&doc, "grp/inner")
             .get("clone_share_pct")
             .is_none()
+    );
+    let takes_n_pct = result_by_id(&doc, "takes_n/4096")["clone_share_pct"]
+        .as_f64()
+        .expect("args entries carry the share");
+    assert!(
+        takes_n_pct < 5.0,
+        "a u64 clone must stay under the annotation threshold: {takes_n_pct}"
+    );
+    let args_pct = result_by_id(&doc, "args_mb/heavy_input()")["clone_share_pct"]
+        .as_f64()
+        .expect("the args entry carries the share");
+    assert!(
+        (30.0..=110.0).contains(&args_pct),
+        "sane clone-dominated args share: {args_pct}"
     );
     // The by-ref pair arms borrow the shared input per execution, so
     // they carry no clone share at all; the pair record carries none
@@ -2908,8 +2946,16 @@ fn clone_share_measures_annotates_and_persists() {
         "clone-dominated row must annotate:\n{text}"
     );
     assert!(
+        row("args_mb").contains("clone "),
+        "clone-dominated args row must annotate:\n{text}"
+    );
+    assert!(
         !row("setup_tiny").contains("clone "),
         "cheap-clone row must stay clean:\n{text}"
+    );
+    assert!(
+        !row("takes_n/4096").contains("clone "),
+        "cheap-clone args row must stay clean:\n{text}"
     );
 
     // Run 2: every row cached. The persisted share renders without
@@ -2926,6 +2972,15 @@ fn clone_share_measures_annotates_and_persists() {
         heavy_row.contains("cached") && heavy_row.contains("clone "),
         "cached row must carry the persisted share: {heavy_row}"
     );
+    let args_row = text
+        .lines()
+        .find(|line| line.contains("args_mb"))
+        .expect("args row rendered")
+        .to_owned();
+    assert!(
+        args_row.contains("cached") && args_row.contains("clone "),
+        "cached args row must carry the persisted share: {args_row}"
+    );
     let out = ws.run(&["--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
@@ -2935,6 +2990,13 @@ fn clone_share_measures_annotates_and_persists() {
     assert_eq!(
         cached_pct, heavy_pct,
         "cached rows must not re-measure the clone"
+    );
+    let cached_args_pct = result_by_id(&doc, "args_mb/heavy_input()")["clone_share_pct"]
+        .as_f64()
+        .expect("args share persisted");
+    assert_eq!(
+        cached_args_pct, args_pct,
+        "cached args rows must not re-measure the clone"
     );
 }
 

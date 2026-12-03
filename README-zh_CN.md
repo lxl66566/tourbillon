@@ -173,7 +173,7 @@ let spec = tourbillon::bench_with_setup("setup_sum", setup, routine)
 
 速率同样带着时间估计的误差：区间较宽时表格里显示成括号（如 `625 MiB/s [618.8..631.3]`），JSON 里是 `per_sec_lo`/`per_sec_hi`；区间很窄时只显示点值，`too_fast` 条目显示破折号。
 
-克隆共享输入的条目（`bench_with_setup_mut`、`ab_pair_mut` 两个实现）的速率包含克隆开销：克隆按设计在计时循环内执行，报告的是工作加克隆的速率。`clone N%` 注记和 `clone_share_pct` JSON 字段会给出占比，无需 profiler 就能看出被克隆主导的速率。
+克隆开销计入速率的条目（`bench_with_setup_mut`、`ab_pair_mut` 两个 arm、属性 `args` 条目）的速率包含克隆开销：克隆按设计在计时循环内执行，报告的是工作加克隆的速率。`clone N%` 注记和 `clone_share_pct` JSON 字段会给出占比，无需 profiler 就能看出被克隆主导的速率。
 
 ### 测试 `src/` 中的私有函数
 

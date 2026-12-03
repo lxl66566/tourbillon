@@ -10,6 +10,10 @@ use std::{
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 
+/// Body runner produced by one clone-probe call; the plan's per-bench
+/// start thunks share the same shape.
+pub type ProbeBody = Box<dyn FnMut() + 'static>;
+
 /// Const data of one `#[bench]` registration, as emitted by the macro.
 pub struct RawBench {
     /// Module path where the bench fn lives (`module_path!()` at expansion).
@@ -28,6 +32,13 @@ pub struct RawBench {
     /// multimodal body. Rides the binary fingerprint — see
     /// `BenchSpec::min_samples` for the semantics.
     pub min_samples: Option<usize>,
+    /// Clone probe of an `args` entry: one call builds a body that
+    /// performs exactly one clone (and drop) of the entry's lazily
+    /// built value, mirroring the per-execution clone the entry fn
+    /// performs inside the timing loop, so the run can report the
+    /// clone's share of the per-iteration estimate. `None` on every
+    /// entry that clones nothing per execution.
+    pub clone_probe: Option<fn() -> ProbeBody>,
     /// Erased entry point; see `RegistryEntry::f` for the calling convention.
     pub f: fn(&mut dyn FnMut()),
 }
@@ -176,7 +187,8 @@ macro_rules! __tourbillon_register_bench {
         $name:expr,tags:
         $tags:expr,throughput:
         $throughput:expr,min_samples:
-        $min_samples:expr,f:
+        $min_samples:expr,clone_probe:
+        $clone_probe:expr,f:
         $f:expr $(,)?
     ) => {
         const _: () = {
@@ -186,9 +198,15 @@ macro_rules! __tourbillon_register_bench {
                 tags: $tags,
                 throughput: $throughput,
                 min_samples: $min_samples,
+                clone_probe: $clone_probe,
                 f: $f,
             };
 
+            // The constructor is generated machinery; its safety
+            // contract is the one documented on `push_bench`, and an
+            // in-crate expansion (the runtime crate's own unit tests)
+            // would otherwise trip `missing_safety_doc`.
+            #[allow(clippy::missing_safety_doc)]
             unsafe extern "C" fn __tourbillon_init() {
                 $crate::__private::push_bench(&RAW);
             }
@@ -242,6 +260,9 @@ macro_rules! __tourbillon_register_group {
                 throughput: $throughput,
             };
 
+            // Same generated constructor as `__tourbillon_register_bench`;
+            // see the allow there.
+            #[allow(clippy::missing_safety_doc)]
             unsafe extern "C" fn __tourbillon_init() {
                 $crate::__private::push_group(&RAW);
             }

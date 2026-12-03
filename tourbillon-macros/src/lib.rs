@@ -33,7 +33,9 @@ use syn::{
 /// - `elements = <u64 expr>`: SI elements processed per iteration (elem/s, Kelem/s, ...)
 /// - `args = [expr, ...]`: one entry per value; each call receives the value as its sole argument,
 ///   entry ids get a `/expr` suffix. Values are built once (lazily, on first use) and cloned per
-///   execution, so the value type must be `Clone + 'static`
+///   execution, so the value type must be `Clone + 'static`. The per-execution clone runs inside
+///   the timing loop, and each entry carries a clone probe, so the run reports the clone's share of
+///   the per-iteration estimate like `bench_with_setup_mut` does
 /// - `types = [T, ...]`: generic monomorphization, one entry per type, id suffix `/T`; the generic
 ///   fn takes no runtime parameters, so values it needs are created inside its body (e.g.
 ///   `T::default()`)
@@ -430,11 +432,18 @@ fn tags_expr(tags: &[LitStr]) -> TokenStream2 {
 }
 
 /// One registry entry to generate: its id, entry fn name, entry fn code,
-/// and its throughput thunk fn item.
+/// its clone-probe fn item, and its throughput thunk fn item.
 struct BenchEntry {
     id: String,
     name: proc_macro2::Ident,
     code: TokenStream2,
+    /// Clone-probe fn item for `args` entries: one call builds a body
+    /// that joins the lazily built value and performs exactly one clone
+    /// (and drop) of it per call, mirroring the timed entry fn's
+    /// per-execution clone, so the runtime can report the clone's share
+    /// of the per-iteration estimate. `None` on `types`/plain entries,
+    /// which clone nothing per execution.
+    probe: Option<TokenStream2>,
     /// Throughput thunk: `fn() -> ::tourbillon::Throughput`, evaluated by
     /// the dispatch layer at most once per process per entry, when the
     /// entry is first used. `None` when the bench declares no
@@ -621,6 +630,21 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                         ::std::hint::black_box(#fn_ident(value));
                     }
                 };
+                // The probe joins the built value at body-build time and
+                // clones (and drops) it once per call, so the probe
+                // isolates exactly the per-execution clone the entry fn
+                // above performs inside the timing loop.
+                let probe_name = format_ident!("__tourbillon_probe_{i}");
+                let probe = quote! {
+                    fn #probe_name() -> ::std::boxed::Box<dyn ::core::ops::FnMut()> {
+                        ::std::hint::black_box(&*#arg_static);
+                        ::std::boxed::Box::new(move || {
+                            ::std::hint::black_box(
+                                ::core::clone::Clone::clone(&*#arg_static),
+                            );
+                        })
+                    }
+                };
                 let tp_thunk = tp_option.map(|option| {
                     let tp_name = format_ident!("__tourbillon_tp_{i}");
                     let variant = option.variant();
@@ -646,6 +670,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                     id,
                     name,
                     code,
+                    probe: Some(probe),
                     tp_thunk,
                 }
             })
@@ -687,6 +712,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                     id,
                     name,
                     code,
+                    probe: None,
                     tp_thunk,
                 }
             })
@@ -716,6 +742,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
             id: base_name.clone(),
             name,
             code,
+            probe: None,
             tp_thunk,
         }]
     };
@@ -727,15 +754,24 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         let id = LitStr::new(&entry.id, Span::call_site());
         let name = &entry.name;
         fns.push(&entry.code);
+        if let Some(probe) = &entry.probe {
+            fns.push(probe);
+        }
         if let Some(thunk) = &entry.tp_thunk {
             fns.push(thunk);
         }
-        // A generated thunk fn item coerces to the registry's fn-pointer
-        // field; a bench without throughput registers `None` and carries
+        // Generated thunk fn items coerce to the registry's fn-pointer
+        // fields; a bench without throughput registers `None` and carries
         // no thunk at all.
         let tp_name = format_ident!("__tourbillon_tp_{i}");
         let throughput = if entry.tp_thunk.is_some() {
             quote!(::core::option::Option::Some(#tp_name))
+        } else {
+            quote!(::core::option::Option::None)
+        };
+        let probe_name = format_ident!("__tourbillon_probe_{i}");
+        let clone_probe = if entry.probe.is_some() {
+            quote!(::core::option::Option::Some(#probe_name))
         } else {
             quote!(::core::option::Option::None)
         };
@@ -751,6 +787,7 @@ fn expand_bench(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
                 tags: #tags,
                 throughput: #throughput,
                 min_samples: #min_samples,
+                clone_probe: #clone_probe,
                 f: #name,
             }
         });
@@ -1059,5 +1096,54 @@ mod tests {
         .expect("distinct args values expand");
         assert!(tokens.contains("f/Point{x:1}"), "{tokens}");
         assert!(tokens.contains("f/1+1"), "{tokens}");
+    }
+
+    #[test]
+    fn args_entries_register_a_clone_probe_and_others_register_none() {
+        // `args` entries generate a probe fn that joins the lazily built
+        // value and clones it once per call, and register it under
+        // `clone_probe`; `types` and plain entries register `None`, so
+        // the runtime reports no clone share for them.
+        let args = expand_bench_str(
+            quote!(args = [vec![1u64]]),
+            quote!(
+                fn f(v: Vec<u64>) {
+                    std::hint::black_box(v.len());
+                }
+            ),
+        )
+        .expect("args expands");
+        assert!(args.contains("__tourbillon_probe_0"), "{args}");
+        assert!(
+            args.contains(
+                "clone_probe : :: core :: option :: Option :: Some (__tourbillon_probe_0)"
+            ),
+            "the args entry registers its probe: {args}"
+        );
+        let types = expand_bench_str(
+            quote!(types = [u32]),
+            quote!(
+                fn f<T: Default>() {
+                    std::hint::black_box(T::default());
+                }
+            ),
+        )
+        .expect("types expands");
+        assert!(!types.contains("__tourbillon_probe"), "{types}");
+        assert!(
+            types.contains("clone_probe : :: core :: option :: Option :: None"),
+            "the types entry registers no probe: {types}"
+        );
+        let plain = expand_bench_str(
+            quote!(),
+            quote!(
+                fn f() {}
+            ),
+        )
+        .expect("plain expands");
+        assert!(
+            plain.contains("clone_probe : :: core :: option :: Option :: None"),
+            "the plain entry registers no probe: {plain}"
+        );
     }
 }

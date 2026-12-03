@@ -765,10 +765,7 @@ mod tests {
         ];
         for (name, spec) in &specs {
             let run = |min_samples: usize| {
-                let floored = MeasureConfig {
-                    min_samples,
-                    ..cfg
-                };
+                let floored = MeasureConfig { min_samples, ..cfg };
                 summarize(
                     (1..=TRIALS)
                         .map(|seed| replay_solo(spec, &floored, seed as u64, &SoloVariant::Shipped))

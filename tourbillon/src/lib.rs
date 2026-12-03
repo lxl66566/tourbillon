@@ -98,6 +98,14 @@ pub mod types;
 
 pub use tourbillon_macros::{bench, bench_group, main};
 
+// Macro-generated code reaches the runtime through absolute
+// `::tourbillon` paths, which do not resolve from inside the crate
+// itself; the alias makes the attribute macros usable in the crate's
+// own unit tests (the registry plan tests exercise an attribute
+// `args` entry's clone probe there).
+#[cfg(test)]
+extern crate self as tourbillon;
+
 mod environment;
 mod stdio;
 mod workspace;
@@ -845,8 +853,12 @@ pub fn main_with(builder: RegistryBuilder) {
 }
 
 /// One planned benchmark: identity plus the start thunks producing the
-/// per-iteration body runner and, for cloning shared-input entries, the
-/// clone probe (DESIGN section 4.4).
+/// per-iteration body runner and, for entries whose timed body clones a
+/// harness-built value per execution (`bench_with_setup_mut`, the
+/// `ab_pair_mut` arms, `args` attribute entries), the clone probe: one
+/// call of the probe body performs exactly one clone (and drop) of that
+/// value, so the run can report the clone's share of the per-iteration
+/// estimate. `None` for every other entry, by-ref shared input included.
 struct PlannedBench {
     meta: BenchMeta,
     /// Throughput, resolved only after selection (see
@@ -1073,7 +1085,9 @@ fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPa
             throughput: entry.throughput_thunk().map(DeferredThroughput::Thunk),
             min_samples: entry.min_samples,
             start: Box::new(move || entry.runner()),
-            clone_probe: None,
+            clone_probe: entry
+                .clone_probe()
+                .map(|probe| -> StartBody { Box::new(move || probe()) }),
         })
         .collect();
     let mut pairs: Vec<PlannedAbPair> = Vec::new();
@@ -2263,11 +2277,8 @@ fn run_ab_pairs(
         let base_iters = engine::probe_arm(&mut *base_probe[0], &pair_cfg);
         let micro = engine::pair_is_micro(cand_iters, base_iters);
         let copies = if micro && !explicit_copies { 1 } else { request };
-        let (mut cand_bodies, mut base_bodies) = if copies == 1 {
-            (cand_probe, base_probe)
-        } else {
-            start(copies)
-        };
+        let (mut cand_bodies, mut base_bodies) =
+            if copies == 1 { (cand_probe, base_probe) } else { start(copies) };
         let cand: Vec<BenchFn> = cand_bodies
             .iter_mut()
             .map(|body| &mut **body as BenchFn)
@@ -2831,6 +2842,40 @@ mod tests {
     use super::*;
     use crate::types::Timer;
 
+    /// Value counting its clones into the global below, so the args
+    /// entry's per-execution clone is observable from the test body.
+    struct CountingArg(Vec<u64>);
+
+    impl Clone for CountingArg {
+        fn clone(&self) -> Self {
+            ARGS_CLONES.fetch_add(1, Ordering::Relaxed);
+            CountingArg(self.0.clone())
+        }
+    }
+
+    static ARGS_CLONES: AtomicUsize = AtomicUsize::new(0);
+
+    #[crate::bench(args = [CountingArg(vec![1, 2, 3])])]
+    fn args_entry_clones_per_call(value: CountingArg) {
+        std::hint::black_box(value);
+    }
+
+    /// Canonical id of the attribute `args` entry above.
+    const ARGS_BENCH_ID: &str = "args_entry_clones_per_call/CountingArg(vec![1,2,3])";
+
+    /// Plan without this module's attribute entry, so tests asserting
+    /// exact plan contents see only the specs they register themselves.
+    fn own_plan(builder: RegistryBuilder) -> (Vec<PlannedBench>, Vec<PlannedAbPair>) {
+        let (benches, pairs) = plan(Some(builder));
+        (
+            benches
+                .into_iter()
+                .filter(|b| b.meta.id != ARGS_BENCH_ID)
+                .collect(),
+            pairs,
+        )
+    }
+
     #[test]
     fn bench_fn_body_runs_once_per_call() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3002,15 +3047,14 @@ mod tests {
                 std::hint::black_box(n);
             },
         ));
-        let (benches, pairs) = plan(Some(builder));
+        let (benches, pairs) = own_plan(builder);
         let ids: Vec<&str> = benches.iter().map(|b| b.meta.id.as_str()).collect();
         assert_eq!(ids, ["matrix/l3/candidate", "matrix/l3/baseline"]);
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].meta.id, "matrix/l3");
         assert_eq!(pairs[0].candidate.id, "matrix/l3/candidate");
         assert_eq!(pairs[0].baseline.id, "matrix/l3/baseline");
-        // Cloning arms carry clone probes; by-ref arms and registry
-        // entries never do.
+        // By-ref arms and plain attribute entries never carry probes.
         assert!(benches.iter().all(|b| b.clone_probe.is_none()));
         let builder = RegistryBuilder::new().ab_pair(ab_pair_mut(
             "matrix/l3",
@@ -3022,8 +3066,38 @@ mod tests {
                 std::hint::black_box(n);
             },
         ));
-        let (benches, _) = plan(Some(builder));
+        let (benches, _) = own_plan(builder);
         assert!(benches.iter().all(|b| b.clone_probe.is_some()));
+    }
+
+    #[test]
+    fn registry_args_entries_carry_a_one_clone_probe() {
+        // The attribute `args` entry registered at the top of this module:
+        // its timed body clones the built value per execution, so the
+        // plan carries a clone probe and one probe call clones exactly
+        // once, mirroring `bench_with_setup_mut`'s probe.
+        let (benches, _) = plan(None);
+        let bench = benches
+            .into_iter()
+            .find(|b| b.meta.id.starts_with("args_entry_clones_per_call"))
+            .expect("the args attribute entry is planned");
+        let probe = bench.clone_probe.expect("args entries carry a clone probe");
+        let mut probe = probe();
+        let before = ARGS_CLONES.load(Ordering::Relaxed);
+        probe();
+        probe();
+        assert_eq!(
+            ARGS_CLONES.load(Ordering::Relaxed) - before,
+            2,
+            "one clone per probe call"
+        );
+        let mut body = (bench.start)();
+        body();
+        assert_eq!(
+            ARGS_CLONES.load(Ordering::Relaxed) - before - 2,
+            1,
+            "the timed body clones once per call"
+        );
     }
 
     /// Input counting its clones into its own counter, so probe behavior
@@ -3283,7 +3357,7 @@ mod tests {
             )
             .with_arm_names("zstdx", "libzstd"),
         );
-        let (benches, pairs) = plan(Some(builder));
+        let (benches, pairs) = own_plan(builder);
         let ids: Vec<&str> = benches.iter().map(|b| b.meta.id.as_str()).collect();
         assert_eq!(ids, ["zstd/decode/zstdx", "zstd/decode/libzstd"]);
         assert_eq!(pairs[0].candidate.id, "zstd/decode/zstdx");
@@ -3395,7 +3469,7 @@ mod tests {
         let builder = RegistryBuilder::new()
             .bench(bench_fn("dup", || {}))
             .bench(bench_fn("dup", || {}));
-        let (benches, _) = plan(Some(builder));
+        let (benches, _) = own_plan(builder);
         assert_eq!(benches.len(), 2);
         assert_eq!(duplicate_id(&benches), Some("dup"));
         // A pair arm colliding with a handwritten id is caught too.
@@ -3497,7 +3571,7 @@ mod tests {
                 .min_pairs(9)
                 .confirm_draws(2),
             );
-        let (benches, pairs) = plan(Some(builder));
+        let (benches, pairs) = own_plan(builder);
         assert_eq!(benches[0].min_samples, Some(16));
         assert_eq!(
             (pairs[0].min_pairs, pairs[0].confirm_draws),
@@ -3546,7 +3620,7 @@ mod tests {
         let mut spec = bench_fn("tagged", || {});
         spec.tags = vec!["slow".to_owned()];
         let builder = RegistryBuilder::new().bench(spec);
-        let (benches, _) = plan(Some(builder));
+        let (benches, _) = own_plan(builder);
         assert_eq!(benches[0].meta.tags, vec!["slow".to_owned()]);
     }
 
@@ -3558,7 +3632,7 @@ mod tests {
         // throughput thunk (which may force its `args` value).
         let builder =
             RegistryBuilder::new().bench(bench_fn("a", || {}).throughput(Throughput::Bytes(1)));
-        let (benches, _) = plan(Some(builder));
+        let (benches, _) = own_plan(builder);
         assert_eq!(benches[0].meta.throughput, None);
         assert_eq!(
             benches[0].throughput.clone().map(DeferredThroughput::eval),

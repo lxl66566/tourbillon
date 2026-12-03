@@ -10,7 +10,9 @@
 use std::time::{Duration, Instant};
 
 use super::{rusage, stats};
-use crate::types::{BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, Note, SampleSet, Timer};
+use crate::types::{
+    BenchFn, BenchMeta, BenchOutcome, Estimate, MeasureConfig, Note, SampleSet, Timer,
+};
 
 /// Samples collected between stopping checks. Four is the smallest batch
 /// for which the t-distribution is meaningful.
@@ -78,8 +80,8 @@ pub(super) fn run(mut measure: impl FnMut(u64) -> u64, cfg: &MeasureConfig) -> B
     // keep the historical accounting: their sample values already are
     // wall time, and probe rounds stay warm-up outside the budget.
     let wall_started = Instant::now();
-    let wall_deadline = (cfg.timer == Timer::Cpu)
-        .then(|| wall_started + Duration::from_nanos(cfg.max_time_ns));
+    let wall_deadline =
+        (cfg.timer == Timer::Cpu).then(|| wall_started + Duration::from_nanos(cfg.max_time_ns));
     let iters = super::run_probe(&mut measure, cfg);
     // One measured timer tick in per-iteration units: a sample is the
     // batch total of `iters` executions, so the tick floors the

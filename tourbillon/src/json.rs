@@ -34,8 +34,9 @@
 //!   (`"bytes"` IEC 1024 | `"bytes_decimal"` SI | `"bits"` SI | `"elements"` SI), `count`,
 //!   `per_sec`, plus the rate CI `per_sec_lo`/`per_sec_hi` mapped monotonically from the time CI
 //!   when it is positive-finite), `clone_share_pct` (optional; percent of the per-iteration
-//!   estimate spent cloning the shared input, present only on cloning shared-input entries, DESIGN
-//!   4.4), and for compare runs `comparison`.
+//!   estimate spent cloning, present only on entries whose timed body clones a harness-built value
+//!   — `bench_with_setup_mut`, the `ab_pair_mut` arms, and the attribute `args` entries), and for
+//!   compare runs `comparison`.
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`

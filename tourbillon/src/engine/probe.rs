@@ -240,10 +240,7 @@ mod tests {
         // Two executions ran (priming plus round 1), so roughly 18 ms
         // of budget remain against a 1 ms wall cost per execution;
         // scheduler jitter keeps the exact count in a band.
-        assert!(
-            (1..=19).contains(&iters),
-            "iters {iters}"
-        );
+        assert!((1..=19).contains(&iters), "iters {iters}");
     }
 
     #[test]
