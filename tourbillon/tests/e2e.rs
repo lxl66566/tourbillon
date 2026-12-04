@@ -2978,8 +2978,9 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
     }
     // Without the flag the pair loop keeps its one-batch stop: the solo
     // default floor of 16 leaves the pair stop semantics untouched.
-    // Unduplicated, so the batch of four outlasts the change verdict's
-    // two-pair sweep floor instead of the sweep of eight copies.
+    // Unduplicated, so one batch completes the sweep and the change
+    // verdict stops there, where the default eight copies need a second
+    // batch.
     let out = ws.run(&["ab/asym", "--layout-copies", "0", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);

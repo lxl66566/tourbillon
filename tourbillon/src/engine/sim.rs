@@ -657,11 +657,12 @@ mod tests {
     /// placement / capped shares and the mean pair count. The
     /// assertions carry the acceptance gate at the default — a real
     /// effect settles honestly once the placement spread sits clear of
-    /// the band edge, a placement-only draw never settles changed beyond
-    /// the interval's nominal miss rate, and a spread that straddles the
-    /// band stops as `placement` far short of the cap. The four-copy
-    /// cells (three degrees of freedom, a noisier between-copy variance)
-    /// print for comparison and are not asserted.
+    /// the band edge, a 20% effect settles changed on the first sweep at
+    /// one pair per copy, a placement-only draw never settles changed
+    /// beyond the interval's nominal miss rate, and a spread that
+    /// straddles the band stops as `placement` far short of the cap. The
+    /// four-copy cells (three degrees of freedom, a noisier between-copy
+    /// variance) print for comparison and are not asserted.
     #[test]
     fn duplicated_placement_findings() {
         const PLACEMENT_TRIALS: usize = 400;
@@ -674,7 +675,7 @@ mod tests {
         let started = Instant::now();
         for copies in [8usize, 4] {
             for sigma in [0.0, 3.0, 10.0, 30.0] {
-                for delta in [0.0, 5.0, 20.0] {
+                for delta in [0.0, 5.0, 20.0, 200.0] {
                     let (mut changed, mut unchanged, mut placement, mut capped) = (0, 0, 0, 0);
                     let mut pairs_sum = 0usize;
                     for seed in 1..=PLACEMENT_TRIALS {
@@ -712,6 +713,14 @@ mod tests {
                         share(capped),
                     );
                     match (sigma, delta) {
+                        // A 20% effect, the regime of the e2e fixtures:
+                        // the first sweep's strict interval clears the
+                        // band at every placement spread, so every trial
+                        // settles changed at one pair per copy.
+                        (_, 200.0) => {
+                            assert!(changed >= 0.99, "{changed}");
+                            assert!(mean_pairs <= 8.0, "{mean_pairs}");
+                        },
                         // No placement spread: every copy reads the same
                         // diff, the verdict is the unduplicated one, and
                         // the sweep floor bounds a decisive change.

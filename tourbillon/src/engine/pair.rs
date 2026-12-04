@@ -147,13 +147,23 @@ const TRIM_MIN_PAIRS: usize = 16;
 /// spread the converged interval carries for good.
 const PLACEMENT_MIN_PAIRS_PER_COPY: usize = 8;
 
-/// Minimum pairs per layout copy before an early change verdict may
-/// stop a duplicated pair loop (`copies >= 2`). A per-copy percent
-/// effect built from a single pair is pure jitter, so the loop samples
-/// on (one more batch at the default copy count) until every copy holds
-/// at least this many pairs. The precision stop, `Unchanged`, the cap,
-/// and unduplicated draws are not gated by this.
+/// Minimum pairs per layout copy before a change verdict at the
+/// configured confidence may stop a duplicated pair loop (`copies >= 2`).
+/// Below it the only evidence is the first sweep, K single-pair copy
+/// diffs pooled into one t-interval with no within-copy variance; at
+/// the configured confidence it settled half a point to a point more
+/// false changes on quiet draws in simulation than the checks from
+/// this floor on, so under this floor a change stops only when
+/// [`FIRST_SWEEP_CONFIDENCE`] confirms it (see [`first_sweep_confirms`]).
+/// The precision stop, `Unchanged`, the cap, and unduplicated draws are
+/// not gated by this.
 const MIN_CHANGE_PAIRS_PER_COPY: usize = 2;
+
+/// Confidence a change verdict of the first sweep (one pair per copy)
+/// must also clear: the same pairs re-estimated at this level have to
+/// yield the same change verdict. A configured confidence stricter than
+/// this one is used instead.
+const FIRST_SWEEP_CONFIDENCE: f64 = 0.999;
 
 /// Interleaved paired comparison over two live worker children
 /// (replay-interleave mode).
@@ -331,10 +341,12 @@ pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
 /// the pair's cost reuses the same warm-up for the measurement instead of
 /// probing twice. Every copy is primed once — the worker path probes
 /// every copy for the same reason — so copies 1..K-1 start steady
-/// instead of warming up inside the first sampling batch; an early
-/// change verdict waits until every copy holds at least two pairs, and
-/// the pooled diff interval is the random-effects one over the per-copy
-/// means, so the between-copy spread widens it.
+/// instead of warming up inside the first sampling batch. A change
+/// verdict stops at the first sweep (one pair per copy) only when the
+/// same pairs at `FIRST_SWEEP_CONFIDENCE` verdict the same change; from
+/// two pairs per copy the configured confidence decides, and the pooled
+/// diff interval is the random-effects one over the per-copy means, so
+/// the between-copy spread widens it.
 /// Label fields are left empty; the dispatch layer fills them.
 #[must_use]
 pub fn compare_arms_probed(
@@ -667,7 +679,8 @@ pub(super) struct PairStats {
 /// 1. Precision reached (CI half-width under the target relative to the baseline mean) or early
 ///    verdict (CI entirely outside the noise band): stop with the verdict implied by the CI
 ///    position. On a duplicated draw an early change verdict additionally waits until every copy
-///    holds at least `MIN_CHANGE_PAIRS_PER_COPY` pairs. An ambiguous CI (overlapping a band edge)
+///    holds at least `MIN_CHANGE_PAIRS_PER_COPY` pairs, unless the first sweep's change also holds
+///    at `FIRST_SWEEP_CONFIDENCE` over the same pairs. An ambiguous CI (overlapping a band edge)
 ///    stops nothing; the loop samples on until the CI settles or the cap fires — except when the
 ///    draw is placement-limited (see [`placement_limited`]): the copies disagree, the interval has
 ///    converged to a width more pairs cannot shrink, and that width still straddles the band, so
@@ -748,15 +761,22 @@ pub(super) fn pair_loop(
             // The sweep is complete once every copy holds the pairs a
             // layout-based verdict rests on: one for the copy means of
             // any verdict (the sweep is the duplication's whole point),
-            // two for the per-copy means of a change verdict, eight for
-            // the between-copy spread of a placement stop.
+            // two for a change verdict at the configured confidence,
+            // eight for the between-copy spread of a placement stop. A
+            // change verdict below its floor settles only under the
+            // confirming strict interval, which costs a second estimate
+            // and is therefore not asked for once the floor is reached.
             let per_copy = log.len() / copies.max(1);
-            let swept = per_copy >= MIN_CHANGE_PAIRS_PER_COPY;
+            let threshold = cfg.noise_threshold * abs_base;
+            let change_settled = |v| {
+                per_copy >= 1
+                    && log.len() >= cfg.min_samples
+                    && (per_copy >= MIN_CHANGE_PAIRS_PER_COPY
+                        || first_sweep_confirms(&log, iqr_floor_ns, v, threshold, cfg.confidence))
+            };
             let half = (est.ci.1 - est.ci.0) / 2.0;
             match verdict {
-                Some(v @ (Verdict::Improved | Verdict::Regressed))
-                    if swept && log.len() >= cfg.min_samples =>
-                {
+                Some(v @ (Verdict::Improved | Verdict::Regressed)) if change_settled(v) => {
                     break 'stop v;
                 },
                 Some(Verdict::Unchanged)
@@ -767,7 +787,7 @@ pub(super) fn pair_loop(
                     break 'stop Verdict::Unchanged;
                 },
                 None if per_copy >= PLACEMENT_MIN_PAIRS_PER_COPY
-                    && placement_limited(&est, cfg.noise_threshold * abs_base) =>
+                    && placement_limited(&est, threshold) =>
                 {
                     placement_hit = true;
                     break 'stop Verdict::Inconclusive;
@@ -824,6 +844,23 @@ pub(super) fn pair_loop(
         wall_ns: wall_started.elapsed().as_nanos() as u64,
         copy_evidence: est.copies,
     })
+}
+
+/// Whether the first sweep's change verdict `verdict` may stop the
+/// loop: the same kept pairs re-estimated at `FIRST_SWEEP_CONFIDENCE`
+/// (or the configured confidence, when stricter) imply the same verdict
+/// relative to the noise band `threshold`. Only a check below
+/// `MIN_CHANGE_PAIRS_PER_COPY` pairs per copy calls this, so the loop
+/// pays the second estimate solely on the first sweep of a change.
+fn first_sweep_confirms(
+    log: &PairLog,
+    iqr_floor_ns: f64,
+    verdict: Verdict,
+    threshold: f64,
+    confidence: f64,
+) -> bool {
+    let strict = estimate(log, iqr_floor_ns, confidence.max(FIRST_SWEEP_CONFIDENCE));
+    verdict_from_ci(strict.ci, threshold) == Some(verdict)
 }
 
 /// One stopping check: the kept-set estimate ([`estimate`]) with the
@@ -1540,25 +1577,44 @@ mod tests {
     }
 
     #[test]
-    fn duplicated_change_verdict_waits_for_two_pairs_per_copy() {
-        // A decisive change verdict after one batch leaves one pair per
-        // copy under the default copy count; per-copy percents from a
-        // single pair are pure jitter, so the loop samples a second
-        // batch before stopping. Unduplicated draws keep the one-batch
-        // stop.
+    fn duplicated_change_verdict_settles_on_the_first_sweep_under_the_strict_interval() {
+        // A constant -200 ns diff over four copies: every interval over
+        // the first sweep's four copy diffs sits below the band, at
+        // 99.9% as at 95%, so the change verdict stops after one batch
+        // with one pair per copy. Unduplicated draws keep the one-batch
+        // stop as before.
         let mut src = MockSource::cycling(vec![(800, 1000); 8], 4);
         let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
         assert_eq!(out.verdict, Verdict::Improved);
-        assert_eq!(
-            out.pairs, 8,
-            "the change verdict waits for two pairs per copy"
-        );
+        assert_eq!(out.pairs, 4, "the strict interval confirms the first sweep");
+        let per_copy = out
+            .copy_evidence
+            .iter()
+            .map(|c| c.pairs)
+            .collect::<Vec<_>>();
+        assert_eq!(per_copy, vec![1; 4], "one pair per copy");
         let mut src = MockSource::new(vec![(800, 1000); 8]);
         let plain = pair_loop(&mut src, 1, 1, 1, &cfg(u64::MAX)).unwrap();
         assert_eq!(plain.verdict, Verdict::Improved);
         assert_eq!(
             plain.pairs, 4,
             "an unduplicated draw keeps the one-batch stop"
+        );
+
+        // Copy diffs of -30, -20, -25 and -25 ns: the 95% interval over
+        // the four diffs clears the -10 ns band edge (half-width
+        // t_{0.975, 3} * 4.08 / 2 = 6.5 ns), the 99.9% one straddles it
+        // (half-width 26.4 ns), so the first sweep does not stop and
+        // the configured confidence decides once every copy holds two
+        // pairs.
+        let round = [(970, 1000), (980, 1000), (975, 1000), (975, 1000)];
+        let pairs: Vec<(u64, u64)> = round.iter().cycle().take(8).copied().collect();
+        let mut src = MockSource::cycling(pairs, 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(
+            out.pairs, 8,
+            "an unconfirmed first sweep waits for two pairs per copy"
         );
     }
 
@@ -1656,11 +1712,12 @@ mod tests {
     #[test]
     fn duplicated_real_effect_with_placement_spread_settles_changed() {
         // Copies reading -30%, -20%, -25% and -25% of a real -25%
-        // effect: the spread widens the pooled interval to a 65 ns
-        // half-width (the copy means' variance 416.7 over K = 4), still
-        // entirely below the -10 ns band edge, so the verdict settles
-        // Improved on the placement-averaged effect at the completed
-        // two-pair sweep.
+        // effect: the 99.9% interval over the first sweep's four copy
+        // diffs straddles the band edge, so the loop samples on, and the
+        // spread widens the pooled interval to a 65 ns half-width (the
+        // copy means' variance 416.7 over K = 4), still entirely below
+        // the -10 ns band edge, so the verdict settles Improved on the
+        // placement-averaged effect at the completed two-pair sweep.
         let pairs = duplicated_pairs([[690, 795, 740, 745], [710, 805, 760, 755]], 4);
         let mut src = MockSource::cycling(pairs, 4);
         let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
