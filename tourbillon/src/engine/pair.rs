@@ -1,9 +1,8 @@
-//! Paired sampling and statistics of the interleaved A/B comparison
-//! (DESIGN section 5).
+//! Paired sampling and statistics of the interleaved A/B comparison.
 
 use std::time::{Duration, Instant};
 
-use super::{confirm::settle_copies, rusage, stats, time_n, worker::Worker};
+use super::{rusage, stats, time_n, worker::Worker};
 use crate::{
     error::Error,
     types::{
@@ -15,8 +14,8 @@ use crate::{
 /// One side of a live pair stream.
 pub(super) trait SampleClient {
     /// Time one sample of `iters` executions, in ns. `copy` names the
-    /// layout copy a copy-cycling draw requests (DESIGN section 5.3);
-    /// single-copy clients ignore it.
+    /// layout copy a copy-cycling draw requests; single-copy clients
+    /// ignore it.
     fn sample(&mut self, iters: u64, copy: usize) -> Result<u64, Error>;
     /// Ask the side to exit its serve loop.
     fn finish(&mut self) -> Result<(), Error>;
@@ -33,7 +32,7 @@ impl SampleClient for Worker {
 }
 
 /// All in-process bodies of one arm: one per layout copy for a
-/// duplicated pair (DESIGN section 5.3), a single body otherwise.
+/// duplicated pair, a single body otherwise.
 struct LocalBodies<'a> {
     bodies: Vec<BenchFn<'a>>,
     timer: Timer,
@@ -71,8 +70,7 @@ impl SampleClient for WorkerCopies {
 }
 
 /// One collected pair: both sides' sample times for `iters` executions,
-/// at the pair's layout copy (DESIGN section 5.3; copy 0 for an
-/// unduplicated pair).
+/// at the pair's layout copy (copy 0 for an unduplicated pair).
 pub(super) struct Pair {
     /// Candidate-side sample, ns.
     pub cand_ns: u64,
@@ -92,13 +90,13 @@ pub(super) trait PairSource {
 
 /// Live pair stream over two sample clients. The request order alternates
 /// every pair (candidate, baseline then baseline, candidate, ...) so order
-/// asymmetry cancels over the run (DESIGN section 5.2). The two sides may
+/// asymmetry cancels over the run. The two sides may
 /// run at different iteration counts: each side's `sample` call passes
 /// its own count, so asymmetric arms pair without forcing a shared one.
 /// A duplicated draw (`copies >= 2`) sweeps the layout placement: pair
 /// `i` measures copy `i % copies` of both arms, so the pair loop stays
 /// interleaved and drift-cancelled while the address relationship of
-/// the two arms sweeps the placement draw (DESIGN section 5.3).
+/// the two arms sweeps the placement draw.
 pub(super) struct AlternatingPairs<A, B> {
     cand: A,
     base: B,
@@ -130,7 +128,7 @@ impl<A: SampleClient, B: SampleClient> PairSource for AlternatingPairs<A, B> {
 }
 
 /// Pairs collected between stopping checks; the smallest batch for which
-/// the t-distribution is defined (DESIGN section 5.3).
+/// the t-distribution is defined.
 pub(super) const BATCH_PAIRS: usize = 4;
 
 /// Hard cap on pair count, symmetric with solo's sample cap: bounds the
@@ -142,6 +140,13 @@ const MAX_PAIRS: usize = 100_000;
 /// diffs.
 const TRIM_MIN_PAIRS: usize = 16;
 
+/// Minimum pairs per layout copy before a placement stop may end a
+/// duplicated pair loop: the between-copy variance the stop rests on
+/// is read off the copy means, and on a handful of pairs a copy whose
+/// values happen to land together away from the other copies reads as
+/// spread the converged interval carries for good.
+const PLACEMENT_MIN_PAIRS_PER_COPY: usize = 8;
+
 /// Minimum pairs per layout copy before an early change verdict may
 /// stop a duplicated pair loop (`copies >= 2`). A per-copy percent
 /// effect built from a single pair is pure jitter, so the loop samples
@@ -150,8 +155,8 @@ const TRIM_MIN_PAIRS: usize = 16;
 /// and unduplicated draws are not gated by this.
 const MIN_CHANGE_PAIRS_PER_COPY: usize = 2;
 
-/// Interleaved paired comparison over two live worker children (DESIGN
-/// sections 5.2-5.3, replay-interleave mode).
+/// Interleaved paired comparison over two live worker children
+/// (replay-interleave mode).
 ///
 /// Each side probes its own binary and the pair loop runs at the smaller
 /// iteration count. `diff = candidate - baseline` in per-iteration ns:
@@ -272,7 +277,7 @@ pub fn compare_live_copies(
     let _ = pairs.cand.finish();
     let _ = pairs.base.finish();
     // Worker rusage is unobservable from the parent, so the worker path
-    // reports no kernel share (DESIGN section 4.5).
+    // reports no kernel share.
     Ok(pair_outcome(
         stats, copies, cand_iters, base_iters, cfg, None,
     ))
@@ -293,10 +298,10 @@ const MICRO_ITERS_PER_SAMPLE: u64 = 8;
 /// the slice scale and the draw's cost sits in the fixed ceremony
 /// (spawn floors, re-probe rounds, the confirmation redraw) rather
 /// than in the measurement itself. Cheap-and-micro pairs trigger the
-/// cost-adaptive pair defaults (unduplicated layout, no confirmation
-/// redraw); slice-scale draws (one iteration per sample) always keep
-/// today's rigor. Explicit knobs (pair spec or CLI) are never adjusted
-/// by this classification — the caller owns that resolution.
+/// cost-adaptive pair default (no confirmation redraw); slice-scale
+/// draws (one iteration per sample) keep the confirmation. Explicit
+/// knobs (pair spec or CLI) are never adjusted by this classification —
+/// the caller owns that resolution.
 #[must_use]
 pub fn pair_is_micro(cand_iters: u64, base_iters: u64) -> bool {
     cand_iters >= MICRO_ITERS_PER_SAMPLE && base_iters >= MICRO_ITERS_PER_SAMPLE
@@ -326,11 +331,11 @@ pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
 /// the pair's cost reuses the same warm-up for the measurement instead of
 /// probing twice. Every copy is primed once — the worker path probes
 /// every copy for the same reason — so copies 1..K-1 start steady
-/// instead of warming up inside the first sampling batch; an early change
-/// verdict waits until every copy holds at least two pairs, and stands
-/// unless a copy's CI excludes the pooled diff behind a tolerance-level
-/// percent disagreement. Label fields are left empty; the dispatch layer
-/// fills them.
+/// instead of warming up inside the first sampling batch; an early
+/// change verdict waits until every copy holds at least two pairs, and
+/// the pooled diff interval is the random-effects one over the per-copy
+/// means, so the between-copy spread widens it.
+/// Label fields are left empty; the dispatch layer fills them.
 #[must_use]
 pub fn compare_arms_probed(
     mut cand: Vec<BenchFn<'_>>,
@@ -362,7 +367,7 @@ pub fn compare_arms_probed(
         time_n(cfg.timer, 1, &mut **body);
     }
     // Kernel-time window: the interleaved sampling, after the arm probes
-    // (warm-up, DESIGN section 4.5).
+    // (warm-up).
     let usage_before = rusage::Snapshot::take();
     let mut pairs = AlternatingPairs {
         cand: LocalBodies {
@@ -392,12 +397,10 @@ pub fn compare_arms_probed(
     )
 }
 
-/// Wrap one pair loop's statistics into an [`AbOutcome`], settling a
-/// change verdict against its per-copy evidence (DESIGN section 5.3):
-/// a change verdict stands unless a measured copy's percents disagree
-/// beyond the confirmation tolerance and its CI excludes the pooled
-/// diff, which downgrades it to `Inconclusive` with the stop reason
-/// `Placement`.
+/// Wrap one pair loop's statistics into an [`AbOutcome`]: the loop's
+/// settled verdict and stop reason as they stand, the per-copy evidence
+/// fields of a duplicated draw, and the kernel-time share over the sampling
+/// window.
 fn pair_outcome(
     stats: PairStats,
     copies: usize,
@@ -418,7 +421,6 @@ fn pair_outcome(
         Timer::Wall => sampled_wall_ns,
         Timer::Cpu => stats.wall_ns,
     };
-    let (verdict, placement) = settle_copies(stats.verdict, &stats.copy_evidence, stats.diff_mean);
     let duplicated = copies >= 2;
     AbOutcome {
         id: String::new(),
@@ -432,8 +434,8 @@ fn pair_outcome(
         pct: percent(stats.diff_mean, stats.base_mean),
         ci: stats.ci,
         confidence: cfg.confidence,
-        verdict,
-        inconclusive_reason: stats.inconclusive_reason.or(placement),
+        verdict: stats.verdict,
+        inconclusive_reason: stats.inconclusive_reason,
         confirmation: None,
         layout_copies: duplicated.then_some(copies),
         copy_pcts: duplicated.then(|| stats.copy_evidence.iter().map(|c| c.pct).collect()),
@@ -447,7 +449,7 @@ fn pair_outcome(
     }
 }
 
-/// Cross-session fallback comparison (DESIGN section 5, loaded mode):
+/// Cross-session fallback comparison (loaded mode):
 /// Welch t-interval on the stored baseline's raw samples against the
 /// fresh candidate run's raw samples, per-iteration normalized. No
 /// pairing is possible, so cross-session machine drift is not cancelled;
@@ -523,17 +525,94 @@ pub fn compare_loaded(a: &SampleSet, b: &SampleSet, cfg: &MeasureConfig) -> Comp
     }
 }
 
-/// Per-copy evidence of a duplicated draw (DESIGN section 5.3): the
-/// copy's percent effect relative to its own baseline mean, its
-/// collected pair count, and the t-CI on its per-iteration diffs. The
-/// interval is `None` with fewer than two pairs or zero variance: a
-/// single sample or a degenerate interval carries no spread
-/// information, so it can never exclude the pooled effect.
-#[derive(Debug, Clone, Copy)]
+/// Per-copy evidence of a duplicated draw over the kept pairs: the copy's
+/// percent effect relative to its own baseline
+/// mean, and its kept pair count. One entry per copy with a kept pair,
+/// in copy order.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CopyEvidence {
     pub pct: f64,
     pub pairs: usize,
-    pub ci: Option<(f64, f64)>,
+}
+
+/// One collected pair of a running loop: both sides' raw sample times
+/// and their per-iteration values.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Collected {
+    pub cand_ns: u64,
+    pub base_ns: u64,
+    /// Per-iteration candidate time, ns.
+    pub cand: f64,
+    /// Per-iteration baseline time, ns.
+    pub base: f64,
+    /// Per-iteration diff (candidate minus baseline), ns.
+    pub diff: f64,
+    /// Layout copy the pair measured.
+    pub copy: usize,
+}
+
+/// Collected pairs of one loop in pair order, with per-copy diff
+/// accumulators over every collected pair: a copy's mean centers the
+/// Tukey trim on that copy's own pairs (see [`kept_pairs`]). An
+/// unduplicated draw carries one copy.
+#[derive(Debug)]
+pub(super) struct PairLog {
+    pub pairs: Vec<Collected>,
+    /// One accumulator per layout copy of the draw.
+    pub centers: Vec<stats::Welford>,
+}
+
+impl PairLog {
+    pub(super) fn new(copies: usize) -> Self {
+        PairLog {
+            pairs: Vec::new(),
+            centers: (0..copies.max(1)).map(|_| stats::Welford::new()).collect(),
+        }
+    }
+
+    /// Collect one pair: `div_cand`/`div_base` are the sides' iteration
+    /// counts the raw samples normalize by.
+    pub(super) fn push(&mut self, pair: &Pair, div_cand: f64, div_base: f64) {
+        let cand = pair.cand_ns as f64 / div_cand;
+        let base = pair.base_ns as f64 / div_base;
+        if let Some(center) = self.centers.get_mut(pair.copy) {
+            center.push(cand - base);
+        }
+        self.pairs.push(Collected {
+            cand_ns: pair.cand_ns,
+            base_ns: pair.base_ns,
+            cand,
+            base,
+            diff: cand - base,
+            copy: pair.copy,
+        });
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pairs.len()
+    }
+}
+
+/// Estimate of the paired diffs over a kept set of pairs.
+#[derive(Debug)]
+pub(super) struct DiffEstimate {
+    /// Point estimate: the random-effects pooled mean of the per-copy
+    /// means when the draw is duplicated and at least two copies carry
+    /// spread, the trimmed pooled mean otherwise.
+    pub mean: f64,
+    /// t-interval on `mean`, `(lo, hi)`.
+    pub ci: (f64, f64),
+    /// Half-width the interval converges to as within-copy sampling
+    /// error vanishes: `Some` only when the copies demonstrably
+    /// disagree (the heterogeneity test at the 0.1% level and
+    /// DerSimonian-Laird `tau2 > 0`); `None` when every pair still
+    /// shrinks the interval or the copy means agree within their
+    /// standard errors.
+    pub converged_half: Option<f64>,
+    /// Indices of the kept pairs, ascending.
+    pub kept: Vec<usize>,
+    /// Per-copy evidence over the kept pairs; empty when unduplicated.
+    pub copies: Vec<CopyEvidence>,
 }
 
 /// Collected result of a sequential pair loop: the shared statistics of
@@ -541,15 +620,18 @@ pub struct CopyEvidence {
 /// a `ComparisonOutcome` (worker pairs) or an `AbOutcome` (in-process
 /// pairs). `cand_ns`/`base_ns` are the raw wall times per pair.
 /// `copy_evidence` carries one entry per measured layout copy of a
-/// duplicated draw (DESIGN section 5.3), in copy order; empty when the
-/// draw ran unduplicated.
+/// duplicated draw, in copy order; empty when the
+/// draw ran unduplicated. `diff_mean` and `ci` are the kept-set
+/// estimate ([`DiffEstimate`]) at the stop.
 #[derive(Debug)]
 pub(super) struct PairStats {
     pub verdict: Verdict,
     /// Stop reason when `verdict` is `Inconclusive`: `Some(Cap)` when the
-    /// sampling cap fired, `None` otherwise (an exhausted source has no
-    /// further sampling to wait for, so the loop never records the cap
-    /// for it).
+    /// sampling cap fired, `Some(Placement)` when the copies' spread
+    /// left the interval straddling the noise band with no sampling left
+    /// to shrink it (see [`placement_limited`]), `None` otherwise (an
+    /// exhausted source has no further sampling to wait for, so the loop
+    /// never records the cap for it).
     pub inconclusive_reason: Option<InconclusiveReason>,
     /// Mean per-iteration diff (candidate minus baseline), ns.
     pub diff_mean: f64,
@@ -572,25 +654,29 @@ pub(super) struct PairStats {
     pub copy_evidence: Vec<CopyEvidence>,
 }
 
-/// Sequential pair loop over an injected source (DESIGN sections
-/// 5.2-5.3): collect one batch of pairs, then check the stopping rules
+/// Sequential pair loop over an injected source: collect one batch of
+/// pairs, then check the stopping rules
 /// against the t-CI on the per-iteration diffs. Each side's sample is
 /// normalized by its own iteration count (`cand_iters`/`base_iters`,
 /// equal in the worker path, independent for cross-implementation
-/// pairs), so asymmetric arms pair per-iteration. A duplicated draw
-/// (`copies >= 2`) additionally groups the diffs per pair copy for the
-/// copy-agreement verdict rule. Stopping rules:
+/// pairs), so asymmetric arms pair per-iteration. On a duplicated draw
+/// (`copies >= 2`) the interval is the random-effects one over the
+/// per-copy means (see [`estimate`]), so the between-copy spread widens
+/// it. Stopping rules:
 ///
 /// 1. Precision reached (CI half-width under the target relative to the baseline mean) or early
 ///    verdict (CI entirely outside the noise band): stop with the verdict implied by the CI
 ///    position. On a duplicated draw an early change verdict additionally waits until every copy
 ///    holds at least `MIN_CHANGE_PAIRS_PER_COPY` pairs. An ambiguous CI (overlapping a band edge)
-///    stops nothing; the loop samples on until the CI settles or the cap fires. The trimmed
-///    estimate behind the check is recomputed on a doubling pair-count schedule (4, 8, 16, ...
-///    pairs), keeping the total analysis cost linear in the pair count. `cfg.min_samples` floors
-///    both verdict stops: a draw landing in one mode of a multimodal body settles a misleadingly
-///    tight CI on that mode alone, so the caller's floor keeps the loop sampling toward the other
-///    modes. The cap is not floored.
+///    stops nothing; the loop samples on until the CI settles or the cap fires — except when the
+///    draw is placement-limited (see [`placement_limited`]): the copies disagree, the interval has
+///    converged to a width more pairs cannot shrink, and that width still straddles the band, so
+///    the loop stops with `Inconclusive` and the stop reason `Placement` once every copy holds
+///    `PLACEMENT_MIN_PAIRS_PER_COPY` pairs. The estimate behind the check is recomputed on a
+///    doubling pair-count schedule (4, 8, 16, ... pairs), keeping the total analysis cost linear in
+///    the pair count. `cfg.min_samples` floors both verdict stops: a draw landing in one mode of a
+///    multimodal body settles a misleadingly tight CI on that mode alone, so the caller's floor
+///    keeps the loop sampling toward the other modes. The cap is not floored.
 /// 2. Hard cap on the accumulated budget, and the pair count capped at `MAX_PAIRS`: stop with
 ///    `Inconclusive`, never silently pretending confidence. On wall-clock runs the budget counts
 ///    both sides' sample times plus the parent-side overhead the sample values do not carry (worker
@@ -615,20 +701,8 @@ pub(super) fn pair_loop(
     // the coarser side's tick is the largest per-iteration quantization
     // the fences must survive.
     let iqr_floor_ns = cfg.timer_resolution_ns as f64 / cand_iters.min(base_iters).max(1) as f64;
-    let mut d: Vec<f64> = Vec::new();
-    let mut a_ns: Vec<u64> = Vec::new();
-    let mut b_ns: Vec<u64> = Vec::new();
+    let mut log = PairLog::new(copies);
     let mut base_acc = stats::Welford::new();
-    // Per-copy accumulators of a duplicated draw (DESIGN section 5.3):
-    // the diff and baseline means of each copy feed the per-copy evidence
-    // of the copy-agreement verdict rule; copies with no collected pair
-    // report no entry.
-    let mut copy_diff = (0..copies)
-        .map(|_| stats::Welford::new())
-        .collect::<Vec<_>>();
-    let mut copy_base = (0..copies)
-        .map(|_| stats::Welford::new())
-        .collect::<Vec<_>>();
     let mut elapsed_ns = 0u64;
     // Wall window of a CPU-clock run: the sample values carry CPU time,
     // so the accumulated budget caps CPU work; the window keeps the cap
@@ -643,13 +717,13 @@ pub(super) fn pair_loop(
     let mut overhead_ns = 0u64;
     // Pair count at the next stopping check (doubling schedule).
     let mut next_check = BATCH_PAIRS;
-    let mut cap_hit = false;
+    let (mut cap_hit, mut placement_hit) = (false, false);
     let verdict = 'stop: loop {
         for _ in 0..BATCH_PAIRS {
             let call = Instant::now();
             let Some(pair) = src.next_pair()? else {
                 // Source exhausted: verdict from whatever CI exists.
-                break 'stop assess(&d, &base_acc, iqr_floor_ns, cfg)
+                break 'stop assess(&log, &base_acc, iqr_floor_ns, cfg)
                     .0
                     .unwrap_or(Verdict::Inconclusive);
             };
@@ -660,63 +734,67 @@ pub(super) fn pair_loop(
                 (call.elapsed().as_nanos() as u64)
                     .saturating_sub(pair.cand_ns.saturating_add(pair.base_ns)),
             );
-            let diff = pair.cand_ns as f64 / div_cand - pair.base_ns as f64 / div_base;
-            d.push(diff);
-            a_ns.push(pair.cand_ns);
-            b_ns.push(pair.base_ns);
             base_acc.push(pair.base_ns as f64 / div_base);
-            if let Some((diff_acc, base_acc)) = copy_diff
-                .get_mut(pair.copy)
-                .zip(copy_base.get_mut(pair.copy))
-            {
-                diff_acc.push(diff);
-                base_acc.push(pair.base_ns as f64 / div_base);
-            }
+            log.push(&pair, div_cand, div_base);
             elapsed_ns = elapsed_ns
                 .saturating_add(pair.cand_ns)
                 .saturating_add(pair.base_ns);
         }
-        if d.len() >= next_check {
+        if log.len() >= next_check {
             next_check *= 2;
             let call = Instant::now();
-            let (verdict, ci, abs_base) = assess(&d, &base_acc, iqr_floor_ns, cfg);
+            let (verdict, est, abs_base) = assess(&log, &base_acc, iqr_floor_ns, cfg);
             overhead_ns = overhead_ns.saturating_add(call.elapsed().as_nanos() as u64);
+            // The sweep is complete once every copy holds the pairs a
+            // layout-based verdict rests on: one for the copy means of
+            // any verdict (the sweep is the duplication's whole point),
+            // two for the per-copy means of a change verdict, eight for
+            // the between-copy spread of a placement stop.
+            let per_copy = log.len() / copies.max(1);
+            let swept = per_copy >= MIN_CHANGE_PAIRS_PER_COPY;
+            let half = (est.ci.1 - est.ci.0) / 2.0;
             match verdict {
                 Some(v @ (Verdict::Improved | Verdict::Regressed))
-                    if d.len() / copies.max(1) >= MIN_CHANGE_PAIRS_PER_COPY
-                        && d.len() >= cfg.min_samples =>
+                    if swept && log.len() >= cfg.min_samples =>
                 {
                     break 'stop v;
                 },
                 Some(Verdict::Unchanged)
-                    if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base
-                        && d.len() >= cfg.min_samples =>
+                    if per_copy >= 1
+                        && half < cfg.precision * abs_base
+                        && log.len() >= cfg.min_samples =>
                 {
                     break 'stop Verdict::Unchanged;
+                },
+                None if per_copy >= PLACEMENT_MIN_PAIRS_PER_COPY
+                    && placement_limited(&est, cfg.noise_threshold * abs_base) =>
+                {
+                    placement_hit = true;
+                    break 'stop Verdict::Inconclusive;
                 },
                 _ => {},
             }
         }
         if elapsed_ns.saturating_add(overhead_ns) > cfg.max_time_ns
             || wall_deadline.is_some_and(|deadline| Instant::now() > deadline)
-            || d.len() > MAX_PAIRS
+            || log.len() > MAX_PAIRS
         {
             cap_hit = true;
             break 'stop Verdict::Inconclusive;
         }
     };
-    let (diff_mean, ci) = diff_estimate(&d, cfg.confidence, iqr_floor_ns);
-    // Trimmed per-arm means over the kept set (DESIGN 5.3): the kept
+    let est = assess(&log, &base_acc, iqr_floor_ns, cfg).1;
+    // Trimmed per-arm means over the kept set: the kept
     // pairs that trim the diff also trim the candidate and baseline
     // means, so an outlying pair leaves all three together instead of
     // widening the candidate interval and skewing the percent
     // denominator while the diff was already trimmed.
-    let kept = kept_by_diff_trim(&d, iqr_floor_ns);
     let mut cand_kept = stats::Welford::new();
     let mut base_kept = stats::Welford::new();
-    for &i in &kept {
-        cand_kept.push(a_ns[i] as f64 / div_cand);
-        base_kept.push(b_ns[i] as f64 / div_base);
+    for &i in &est.kept {
+        let pair = &log.pairs[i];
+        cand_kept.push(pair.cand);
+        base_kept.push(pair.base);
     }
     let cand_mean = cand_kept.mean();
     let cand_ci = match stats::t_interval(
@@ -730,95 +808,224 @@ pub(super) fn pair_loop(
         // point pair stands.
         Err(_) => (cand_mean, cand_mean),
     };
-    let copy_evidence = copy_diff
-        .iter()
-        .zip(&copy_base)
-        .filter(|(diff, _)| diff.count() > 0)
-        .map(|(diff, base)| {
-            let variance = diff.variance();
-            CopyEvidence {
-                pct: percent(diff.mean(), base.mean()),
-                pairs: diff.count() as usize,
-                ci: if variance > 0.0 {
-                    stats::t_interval(diff.mean(), variance, diff.count(), cfg.confidence).ok()
-                } else {
-                    None
-                },
-            }
-        })
-        .collect();
     Ok(PairStats {
         verdict,
-        inconclusive_reason: cap_hit.then_some(InconclusiveReason::Cap),
-        diff_mean,
-        ci,
+        inconclusive_reason: cap_hit
+            .then_some(InconclusiveReason::Cap)
+            .or(placement_hit.then_some(InconclusiveReason::Placement)),
+        diff_mean: est.mean,
+        ci: est.ci,
         base_mean: base_kept.mean(),
         cand_mean,
         cand_ci,
-        pairs: d.len(),
-        cand_ns: a_ns,
-        base_ns: b_ns,
+        pairs: log.len(),
+        cand_ns: log.pairs.iter().map(|p| p.cand_ns).collect(),
+        base_ns: log.pairs.iter().map(|p| p.base_ns).collect(),
         wall_ns: wall_started.elapsed().as_nanos() as u64,
-        copy_evidence,
+        copy_evidence: est.copies,
     })
 }
 
-/// One stopping check: the (possibly trimmed) point estimate and CI on the
-/// paired diffs, the absolute baseline per-iteration mean, and the
-/// verdict implied by the CI position relative to the noise band.
-/// `iqr_floor_ns` is the measured timer tick scaled to per-iteration
-/// units (see [`pair_loop`]).
+/// One stopping check: the kept-set estimate ([`estimate`]) with the
+/// verdict its CI implies relative to the noise band, and the absolute
+/// baseline per-iteration mean over every collected pair. `iqr_floor_ns`
+/// is the measured timer tick scaled to per-iteration units (see
+/// [`pair_loop`]).
 pub(super) fn assess(
-    d: &[f64],
+    log: &PairLog,
     base_acc: &stats::Welford,
     iqr_floor_ns: f64,
     cfg: &MeasureConfig,
-) -> (Option<Verdict>, (f64, f64), f64) {
-    let (_, ci) = diff_estimate(d, cfg.confidence, iqr_floor_ns);
+) -> (Option<Verdict>, DiffEstimate, f64) {
+    let est = estimate(log, iqr_floor_ns, cfg.confidence);
     let abs_base = base_acc.mean().abs();
     let threshold = cfg.noise_threshold * abs_base;
-    (verdict_from_ci(ci, threshold), ci, abs_base)
+    (verdict_from_ci(est.ci, threshold), est, abs_base)
 }
 
-/// Indices of the pairs kept by the symmetric Tukey trim on the paired
-/// diffs (DESIGN section 5.3), sorted by their diff value: the kept
-/// pairs select the candidate and baseline means too, so the whole
-/// reported trio (cand mean, base mean, diff) rests on one kept set.
-/// Up to `TRIM_MIN_PAIRS` raw diffs feed the interval; above that the
-/// fences trim. `iqr_floor_ns` is the measured timer tick scaled to
+/// Kept-set estimate over the collected pairs of `log`: the Tukey trim
+/// picks the kept pairs ([`kept_pairs`]) and [`estimate_kept`] pools
+/// them. `iqr_floor_ns` is the measured timer tick scaled to
+/// per-iteration units.
+fn estimate(log: &PairLog, iqr_floor_ns: f64, confidence: f64) -> DiffEstimate {
+    let kept = kept_pairs(log, iqr_floor_ns);
+    estimate_kept(log, &kept, confidence)
+}
+
+/// Indices of the pairs the symmetric Tukey trim keeps, ascending: the
+/// kept pairs select the candidate and baseline
+/// means too, so the whole reported trio (cand mean, base mean, diff)
+/// rests on one kept set. The fences judge each diff's deviation from
+/// its own copy's mean over every collected pair of that copy, so they
+/// see within-copy outliers only: a copy sitting far from the others is
+/// placement spread the pooled interval must carry, and on pooled diffs
+/// its pairs would read as a cluster of outliers and vanish. A copy with
+/// a single pair carries no within-copy reference and keeps it. An
+/// unduplicated draw (one copy) centers on the pooled mean, which the
+/// translation-invariant fences reduce to the plain trim on the diffs.
+/// Up to `TRIM_MIN_PAIRS` pairs feed the interval; above that the fences
+/// trim. `iqr_floor_ns` is the measured timer tick scaled to
 /// per-iteration units, so sub-resolution noise on near-constant diffs
 /// cannot collapse the fences.
-fn kept_by_diff_trim(d: &[f64], iqr_floor_ns: f64) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..d.len()).collect();
-    order.sort_by(|&a, &b| d[a].total_cmp(&d[b]));
-    if d.len() > TRIM_MIN_PAIRS {
-        let sorted: Vec<f64> = order.iter().map(|&i| d[i]).collect();
-        let (lo, hi) = stats::tukey_trim(&sorted, iqr_floor_ns);
-        order.drain(hi..);
-        order.drain(..lo);
+fn kept_pairs(log: &PairLog, iqr_floor_ns: f64) -> Vec<usize> {
+    let d = &log.pairs;
+    if d.len() <= TRIM_MIN_PAIRS {
+        return (0..d.len()).collect();
     }
-    order
+    let unduplicated = log.centers.len() < 2;
+    let pooled = unduplicated.then(|| {
+        let mut acc = stats::Welford::new();
+        acc.extend(&d.iter().map(|p| p.diff).collect::<Vec<_>>());
+        acc.mean()
+    });
+    let mut centered: Vec<(f64, usize)> = Vec::with_capacity(d.len());
+    let mut kept: Vec<usize> = Vec::new();
+    for (i, pair) in d.iter().enumerate() {
+        let center = pooled.or_else(|| {
+            log.centers
+                .get(pair.copy)
+                .filter(|center| center.count() >= 2)
+                .map(stats::Welford::mean)
+        });
+        match center {
+            Some(center) => centered.push((pair.diff - center, i)),
+            None => kept.push(i),
+        }
+    }
+    centered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let sorted: Vec<f64> = centered.iter().map(|&(x, _)| x).collect();
+    let (lo, hi) = stats::tukey_trim(&sorted, iqr_floor_ns);
+    kept.extend(centered[lo..hi].iter().map(|&(_, i)| i));
+    kept.sort_unstable();
+    kept
 }
 
-/// Point estimate and t-CI for the paired diffs over the kept set of
-/// [`kept_by_diff_trim`].
-fn diff_estimate(d: &[f64], confidence: f64, iqr_floor_ns: f64) -> (f64, (f64, f64)) {
-    let kept = kept_by_diff_trim(d, iqr_floor_ns);
-    let kept_values: Vec<f64> = kept.iter().map(|&i| d[i]).collect();
-    let mut acc = stats::Welford::new();
-    acc.extend(&kept_values);
-    let mean = acc.mean();
-    let ci = match stats::t_interval(mean, acc.variance(), acc.count(), confidence) {
-        Ok(ci) => ci,
-        // Fewer than two kept diffs: the interval is undefined, report the
-        // point estimate; the caller keeps sampling or exits at the cap.
-        Err(_) => (mean, mean),
+/// Estimate over the kept pairs. A duplicated draw pools the per-copy
+/// means of the kept pairs with the random-effects model: placement
+/// perturbs each copy's diff by a fixed offset, so the copy means are
+/// the K draws of a sweep and their between-copy spread is the sweep's
+/// own standard error about the placement-averaged effect — more pairs
+/// shrink each copy's sampling error and never that spread. The
+/// per-copy sampling errors come from the within-copy variance pooled
+/// over the copies, since every copy runs the same body on the same
+/// machine; the pooled mean weights each copy by `1 / (tau2 + se2_k)`
+/// and the interval is Student-t on `K - 1` degrees of freedom
+/// ([`stats::random_effects_interval`]). `converged_half` reports the
+/// width the interval converges to, and only when the copies
+/// demonstrably disagree (the heterogeneity test at the 0.1% level): a
+/// between-copy variance read off a few pairs per copy is otherwise as
+/// likely a sampling fluke, and a converged interval built on it would
+/// end agreeing copies as placement-limited. The pool needs
+/// one copy with two kept pairs (a within-copy variance) and at least
+/// two copies with a kept pair; otherwise, and on an unduplicated draw,
+/// the estimate is the trimmed pooled mean with its plain t-interval.
+fn estimate_kept(log: &PairLog, kept: &[usize], confidence: f64) -> DiffEstimate {
+    let d = &log.pairs;
+    let duplicated = log.centers.len() >= 2;
+    // Per-copy accumulators over the kept pairs: the diff side feeds the
+    // pool, the baseline side the per-copy percent.
+    let empty = || stats::Welford::new();
+    let mut copy_diff: Vec<stats::Welford> = log.centers.iter().map(|_| empty()).collect();
+    let mut copy_base: Vec<stats::Welford> = log.centers.iter().map(|_| empty()).collect();
+    let mut pooled = stats::Welford::new();
+    for &i in kept {
+        let pair = &d[i];
+        pooled.push(pair.diff);
+        if let (Some(diff), Some(base)) =
+            (copy_diff.get_mut(pair.copy), copy_base.get_mut(pair.copy))
+        {
+            diff.push(pair.diff);
+            base.push(pair.base);
+        }
+    }
+    // Pooled within-copy variance: the estimate carries the sweep's
+    // K (n_k - 1) degrees of freedom instead of each copy's n_k - 1. A
+    // two-pair variance on its own is noise, and per-copy variances
+    // would collapse the pooled interval onto whichever copy happened
+    // to draw two close pairs.
+    let within_ss: f64 = copy_diff.iter().map(stats::Welford::sum_squared_devs).sum();
+    let within_dof: u64 = copy_diff
+        .iter()
+        .map(|acc| acc.count().saturating_sub(1))
+        .sum();
+    let groups: Vec<stats::GroupMean> = if within_dof >= 1 {
+        let within_var = within_ss / within_dof as f64;
+        copy_diff
+            .iter()
+            .filter(|acc| acc.count() >= 1)
+            .map(|acc| stats::GroupMean {
+                mean: acc.mean(),
+                se2: within_var / acc.count() as f64,
+            })
+            .filter(|group| group.se2 > 0.0)
+            .collect()
+    } else {
+        Vec::new()
     };
-    (mean, ci)
+    let (mean, ci, converged_half) = match stats::random_effects_interval(&groups, confidence) {
+        Ok(re) if duplicated => {
+            let converged_half =
+                stats::heterogeneous(re.q, groups.len()).then_some(re.t * re.converged_se2.sqrt());
+            (re.mean, (re.lo, re.hi), converged_half)
+        },
+        _ => {
+            let mean = pooled.mean();
+            // Fewer than two kept diffs: the interval is undefined,
+            // report the point estimate; the caller keeps sampling or
+            // exits at the cap.
+            let ci = stats::t_interval(mean, pooled.variance(), pooled.count(), confidence)
+                .unwrap_or((mean, mean));
+            (mean, ci, None)
+        },
+    };
+    let copies = if duplicated {
+        copy_diff
+            .iter()
+            .zip(&copy_base)
+            .filter(|(diff, _)| diff.count() > 0)
+            .map(|(diff, base)| CopyEvidence {
+                pct: percent(diff.mean(), base.mean()),
+                pairs: diff.count() as usize,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    DiffEstimate {
+        mean,
+        ci,
+        converged_half,
+        kept: kept.to_vec(),
+        copies,
+    }
 }
 
-/// Verdict implied by the CI position relative to the noise band (DESIGN
-/// section 5.3): entirely below `-threshold` (candidate faster),
+/// Within-copy share of the pooled variance below which the interval has
+/// converged: one more batch halves every copy's sampling error, so at
+/// this share it shrinks the half-width by about five percent, and
+/// asymptotically toward the between-copy limit that no sampling
+/// reaches.
+const PLACEMENT_CONVERGED_SHARE: f64 = 0.20;
+
+/// Whether a straddling interval is placement-limited: the copies
+/// disagree (`converged_half` set), the interval has converged (its
+/// within-copy variance share is under `PLACEMENT_CONVERGED_SHARE`), and
+/// the converged interval itself still straddles the noise band. More
+/// sampling cannot settle such a draw, so the loop stops with
+/// `inconclusive (placement)` instead of running to the cap: a larger
+/// budget will not help, the spread is a property of the binary's
+/// layout copies.
+fn placement_limited(est: &DiffEstimate, threshold: f64) -> bool {
+    let Some(h_inf) = est.converged_half else {
+        return false;
+    };
+    let half = (est.ci.1 - est.ci.0) / 2.0;
+    h_inf * h_inf >= (1.0 - PLACEMENT_CONVERGED_SHARE) * half * half
+        && verdict_from_ci((est.mean - h_inf, est.mean + h_inf), threshold).is_none()
+}
+
+/// Verdict implied by the CI position relative to the noise band:
+/// entirely below `-threshold` (candidate faster),
 /// entirely above `+threshold`, or entirely inside the band. A CI
 /// overlapping a band edge settles nothing and returns `None`.
 fn verdict_from_ci(ci: (f64, f64), threshold: f64) -> Option<Verdict> {
@@ -1093,22 +1300,50 @@ mod tests {
         assert_eq!(out.pairs, MAX_PAIRS + BATCH_PAIRS);
     }
 
+    /// Pair log over precomputed `(candidate, baseline)` pairs at one
+    /// iteration per side, cycling `copies` like the live source.
+    fn log_of(pairs: &[(u64, u64)], copies: usize) -> PairLog {
+        let mut log = PairLog::new(copies);
+        for (i, &(cand_ns, base_ns)) in pairs.iter().enumerate() {
+            log.push(
+                &Pair {
+                    cand_ns,
+                    base_ns,
+                    copy: i % copies.max(1),
+                },
+                1.0,
+                1.0,
+            );
+        }
+        log
+    }
+
     #[test]
     fn diff_iqr_floor_scales_down_by_the_iteration_count() {
         // 5000 iterations per side on a 20 ns-tick clock: one sample
         // tick is 0.004 ns/iter. A single 5 ns/iter outlier among 32
         // diffs: the scaled floor keeps the fences tight and the outlier
         // is trimmed.
-        let mut d = vec![0.0; 32];
-        d[7] = 5.0;
-        let (mean, ci) = diff_estimate(&d, 0.95, 20.0 / 5_000.0);
-        assert_eq!(mean, 0.0);
-        assert_eq!(ci, (0.0, 0.0));
+        let mut pairs: Vec<(u64, u64)> = vec![(15_000, 15_000); 32];
+        pairs[7] = (15_000 + 5 * 5_000, 15_000);
+        let mut log = PairLog::new(1);
+        for (cand_ns, base_ns) in pairs {
+            log.push(
+                &Pair {
+                    cand_ns,
+                    base_ns,
+                    copy: 0,
+                },
+                5_000.0,
+                5_000.0,
+            );
+        }
+        assert_eq!(kept_pairs(&log, 20.0 / 5_000.0).len(), 31);
+        let est = estimate(&log, 20.0 / 5_000.0, 0.95);
+        assert_close(est.mean, 0.0, 1e-9);
         // The unscaled per-sample tick widens the fences to +-30 ns/iter
         // and keeps the outlier.
-        let (mean, ci) = diff_estimate(&d, 0.95, 20.0);
-        assert_close(mean, 5.0 / 32.0, 1e-12);
-        assert_ne!(ci, (0.0, 0.0));
+        assert_eq!(kept_pairs(&log, 20.0).len(), 32);
     }
 
     #[test]
@@ -1187,7 +1422,7 @@ mod tests {
         use std::{cell::RefCell, rc::Rc};
 
         // A duplicated draw routes pair i to copy i % copies of both arms,
-        // keeping the request order alternating per pair (DESIGN 5.3).
+        // keeping the request order alternating per pair.
         let log = Rc::new(RefCell::new(Vec::new()));
         let pairs = AlternatingPairs {
             cand: RecordingClient {
@@ -1263,10 +1498,6 @@ mod tests {
             vec![2, 2, 2, 2],
             "two pairs per copy over two sweeps"
         );
-        assert!(
-            out.copy_evidence.iter().all(|c| c.ci.is_none()),
-            "constant per-copy diffs carry no interval"
-        );
         // Unmeasured copies report no entry: five copies, one batch of
         // four pairs covers copies 0..4 only.
         let mut src = MockSource::cycling(vec![(1000, 1000); 4], 5);
@@ -1304,8 +1535,8 @@ mod tests {
         assert!(out.cand_ci.1 - out.cand_ci.0 > 0.0, "kept pairs jitter");
         // At or below the trim threshold every pair is kept, so short
         // runs report raw means.
-        let kept = kept_by_diff_trim(&[1.0, 2.0, 3.0], 0.0);
-        assert_eq!(kept, vec![0, 1, 2]);
+        let short = log_of(&[(1, 0), (2, 0), (3, 0)], 1);
+        assert_eq!(kept_pairs(&short, 0.0), vec![0, 1, 2]);
     }
 
     #[test]
@@ -1372,100 +1603,99 @@ mod tests {
         assert_close(out.copy_evidence[1].pct, 100.0, 1e-12);
     }
 
-    #[test]
-    fn duplicated_change_verdict_settles_on_a_copy_ci_excluding_the_pooled_diff() {
-        // Three copies read a -20% effect, the fourth reads +5%: when
-        // the fourth copy's two-pair interval is tight enough to
-        // exclude the pooled -137.5 ns, the sign flip is confirmed and
-        // the change verdict downgrades to `inconclusive (placement)`;
-        // when its pairs jitter wide enough for the interval to cover
-        // the pooled diff, the same sign flip stays unconfirmed noise
-        // and the verdict stands.
-        let decisive = vec![
-            (800, 1000),
-            (800, 1000),
-            (1045, 1000),
-            (800, 1000),
-            (800, 1000),
-            (800, 1000),
-            (1055, 1000),
-            (800, 1000),
-        ];
-        let mut src = MockSource::cycling(decisive, 4);
-        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
-        assert_eq!(out.verdict, Verdict::Improved);
-        assert_eq!(out.pairs, 8, "two pairs per copy before the verdict stops");
-        assert_close(out.diff_mean, -137.5, 1e-12);
-        let (verdict, placement) = settle_copies(out.verdict, &out.copy_evidence, out.diff_mean);
-        assert_eq!(
-            (verdict, placement),
-            (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
-        );
-        // The same layout with copy 2 jittering to 0% and +10%: the mean
-        // still reads +5%, but the wide interval covers the pooled
-        // effect, so the sign flip stays noise and the verdict stands.
-        let noisy = vec![
-            (800, 1000),
-            (800, 1000),
-            (1000, 1000),
-            (800, 1000),
-            (800, 1000),
-            (800, 1000),
-            (1100, 1000),
-            (800, 1000),
-        ];
-        let mut src = MockSource::cycling(noisy, 4);
-        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
-        assert_eq!(out.verdict, Verdict::Improved);
-        let (verdict, placement) = settle_copies(out.verdict, &out.copy_evidence, out.diff_mean);
-        assert_eq!((verdict, placement), (Verdict::Improved, None));
+    /// Pairs for `sweeps` rounds over four copies at a 1000 ns baseline,
+    /// alternating the two given patterns per round (`patterns[round %
+    /// 2][copy]` is the candidate time), repeated once more so a stop
+    /// pre-empts the source.
+    fn duplicated_pairs(patterns: [[u64; 4]; 2], sweeps: usize) -> Vec<(u64, u64)> {
+        let mut pairs: Vec<(u64, u64)> = (0..sweeps)
+            .flat_map(|round| patterns[round % 2].iter().map(|&cand_ns| (cand_ns, 1000)))
+            .collect();
+        let spare = pairs.clone();
+        pairs.extend(spare);
+        pairs
     }
 
     #[test]
-    fn pair_outcome_settles_agreement_and_assembles_copy_fields() {
-        // Deterministic verdict coverage for the duplicated pair path:
-        // the copy-agreement rule and the AbOutcome assembly rest on
-        // synthetic pair statistics here. Four agreeing copies keep
-        // the change verdict; a copy whose sign-flipped percent is
-        // confirmed by its own CI downgrades the pooled verdict to
-        // inconclusive (placement) while the copy fields still report
-        // the evidence.
-        let agreeing = vec![
-            CopyEvidence {
-                pct: -50.0,
-                pairs: 2,
-                ci: Some((-55.0, -45.0)),
-            },
-            CopyEvidence {
-                pct: -48.0,
-                pairs: 2,
-                ci: Some((-52.0, -44.0)),
-            },
-            CopyEvidence {
-                pct: -51.0,
-                pairs: 2,
-                ci: Some((-56.0, -46.0)),
-            },
-            CopyEvidence {
-                pct: -49.0,
-                pairs: 2,
-                ci: Some((-53.0, -45.0)),
-            },
-        ];
+    fn duplicated_placement_spread_widens_the_interval_and_stops_placement_limited() {
+        // Three copies read about -20%, the fourth about +5%, each with
+        // a two-pair jitter: the copy means disagree far beyond their
+        // sampling error, so the random-effects interval keeps the
+        // between-copy spread around the copy-mean average (-137.5 ns,
+        // the far copy's pairs included) instead of collapsing onto the
+        // -200 ns a pooled trim would leave, and it straddles the
+        // -50 ns band edge: half-width t_{0.975, 3} * sqrt(se2) =
+        // 198.9 ns, the copy means' variance over K. More pairs cannot
+        // shrink the spread, so once every copy holds the eight pairs
+        // the placement stop rests on the loop stops with
+        // `inconclusive (placement)` rather than running to the cap.
+        let pairs = duplicated_pairs([[790, 795, 1040, 798], [810, 805, 1060, 802]], 8);
+        let mut src = MockSource::cycling(pairs, 4);
+        let wide = MeasureConfig {
+            noise_threshold: 0.05,
+            ..cfg(u64::MAX)
+        };
+        let out = pair_loop(&mut src, 1, 1, 4, &wide).unwrap();
+        assert_eq!(out.verdict, Verdict::Inconclusive);
+        assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Placement));
+        assert_eq!(
+            out.pairs, 32,
+            "the placement stop waits for eight pairs per copy"
+        );
+        assert_close(out.diff_mean, -137.5, 1e-9);
+        let half = (out.ci.1 - out.ci.0) / 2.0;
+        assert_close(half, 198.9, 1e-3);
+        assert!(
+            out.ci.0 < -50.0 && out.ci.1 > -50.0,
+            "straddles the band: {:?}",
+            out.ci
+        );
+        assert_close(out.copy_evidence[2].pct, 5.0, 1e-9);
+    }
+
+    #[test]
+    fn duplicated_real_effect_with_placement_spread_settles_changed() {
+        // Copies reading -30%, -20%, -25% and -25% of a real -25%
+        // effect: the spread widens the pooled interval to a 65 ns
+        // half-width (the copy means' variance 416.7 over K = 4), still
+        // entirely below the -10 ns band edge, so the verdict settles
+        // Improved on the placement-averaged effect at the completed
+        // two-pair sweep.
+        let pairs = duplicated_pairs([[690, 795, 740, 745], [710, 805, 760, 755]], 4);
+        let mut src = MockSource::cycling(pairs, 4);
+        let out = pair_loop(&mut src, 1, 1, 4, &cfg(u64::MAX)).unwrap();
+        assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.inconclusive_reason, None);
+        assert_eq!(out.pairs, 8);
+        assert_close(out.diff_mean, -250.0, 1e-9);
+        let half = (out.ci.1 - out.ci.0) / 2.0;
+        assert_close(half, 64.96, 1e-3);
+        assert!(out.ci.1 < -10.0, "clears the band: {:?}", out.ci);
+        let pcts = out.copy_evidence.iter().map(|c| c.pct).collect::<Vec<_>>();
+        assert_close(pcts[0], -30.0, 1e-9);
+        assert_close(pcts[1], -20.0, 1e-9);
+    }
+
+    #[test]
+    fn pair_outcome_assembles_copy_fields() {
+        // Deterministic assembly coverage for the duplicated pair path:
+        // the AbOutcome carries the per-copy evidence fields of a
+        // duplicated draw and the loop's verdict as it stands.
+        let copies = [-50.0, -48.0, -51.0, -49.0].map(|pct| CopyEvidence { pct, pairs: 2 });
         let out = pair_outcome(
             PairStats {
                 verdict: Verdict::Improved,
                 inconclusive_reason: None,
-                diff_mean: -500.0,
-                ci: (-560.0, -440.0),
+                diff_mean: -495.0,
+                ci: (-560.0, -430.0),
                 base_mean: 1000.0,
-                cand_mean: 500.0,
+                cand_mean: 505.0,
                 cand_ci: (460.0, 540.0),
                 pairs: 8,
                 cand_ns: vec![5_000; 8],
                 base_ns: vec![10_000; 8],
                 wall_ns: 0,
-                copy_evidence: agreeing,
+                copy_evidence: copies.to_vec(),
             },
             4,
             10,
@@ -1474,60 +1704,36 @@ mod tests {
             None,
         );
         assert_eq!(out.verdict, Verdict::Improved);
+        assert_eq!(out.inconclusive_reason, None);
         assert_eq!(out.layout_copies, Some(4));
         assert_eq!(out.copy_pcts, Some(vec![-50.0, -48.0, -51.0, -49.0]));
         assert_eq!(out.copy_pairs, Some(vec![2, 2, 2, 2]));
         assert_eq!(out.cand_iters, 10);
         assert_eq!(out.base_iters, 20);
-        assert_close(out.diff_mean, -500.0, 1e-12);
-        assert_close(out.pct, -50.0, 1e-12);
+        assert_close(out.diff_mean, -495.0, 1e-12);
+        assert_close(out.pct, -49.5, 1e-12);
         assert_eq!(out.pairs, 8);
         assert_eq!(out.cand_samples, vec![5_000; 8]);
         assert_eq!(out.base_samples, vec![10_000; 8]);
-        assert_eq!(out.inconclusive_reason, None);
         assert_eq!(out.confirmation, None);
         assert!(out.id.is_empty() && out.candidate.is_empty() && out.baseline.is_empty());
         assert_eq!(out.kernel_share, None, "no rusage window was passed");
 
-        // Copy 2's percent sign flips and its tight two-pair CI
-        // excludes the pooled diff, so the pooled change verdict
-        // downgrades and names the placement.
-        let disagreeing = vec![
-            CopyEvidence {
-                pct: -20.0,
-                pairs: 2,
-                ci: Some((-25.0, -15.0)),
-            },
-            CopyEvidence {
-                pct: -20.0,
-                pairs: 2,
-                ci: Some((-25.0, -15.0)),
-            },
-            CopyEvidence {
-                pct: 5.0,
-                pairs: 2,
-                ci: Some((4.5, 5.5)),
-            },
-            CopyEvidence {
-                pct: -20.0,
-                pairs: 2,
-                ci: Some((-25.0, -15.0)),
-            },
-        ];
+        // A placement stop carries its reason into the outcome.
         let out = pair_outcome(
             PairStats {
-                verdict: Verdict::Improved,
-                inconclusive_reason: None,
-                diff_mean: -137.5,
-                ci: (-200.0, -75.0),
+                verdict: Verdict::Inconclusive,
+                inconclusive_reason: Some(InconclusiveReason::Placement),
+                diff_mean: -137.95,
+                ci: (-260.4, -15.5),
                 base_mean: 1000.0,
-                cand_mean: 862.5,
+                cand_mean: 862.05,
                 cand_ci: (800.0, 925.0),
                 pairs: 8,
                 cand_ns: vec![900; 8],
                 base_ns: vec![1000; 8],
                 wall_ns: 0,
-                copy_evidence: disagreeing,
+                copy_evidence: copies.to_vec(),
             },
             4,
             1,
@@ -1537,7 +1743,6 @@ mod tests {
         );
         assert_eq!(out.verdict, Verdict::Inconclusive);
         assert_eq!(out.inconclusive_reason, Some(InconclusiveReason::Placement));
-        assert_eq!(out.copy_pcts, Some(vec![-20.0, -20.0, 5.0, -20.0]));
 
         // An unduplicated draw reports no copy fields.
         let out = pair_outcome(

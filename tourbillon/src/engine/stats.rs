@@ -1,5 +1,6 @@
-//! Hand-rolled statistics: Welford, R-7 quantiles, MAD, Tukey fences, and
-//! t confidence intervals (DESIGN section 4.3).
+//! Hand-rolled statistics: Welford, R-7 quantiles, MAD, Tukey fences,
+//! t confidence intervals, and the DerSimonian-Laird random-effects
+//! pool.
 //!
 //! NaN/Inf discipline: `Welford` is the single filtering point. Non-finite
 //! samples are dropped at entry and reported via `Welford::filtered`, so
@@ -21,10 +22,12 @@ use std::fmt;
 pub(super) enum StatsError {
     /// `confidence` outside the open interval `(0, 1)`.
     InvalidConfidence(f64),
-    /// Fewer than 2 samples where 2 or more are required.
+    /// Fewer than 2 samples (or groups) where 2 or more are required.
     TooFewSamples(u64),
     /// A scalar input (mean or variance) is not finite, or variance < 0.
     NonFiniteInput,
+    /// A group mean carries a zero standard error: no spread to pool.
+    ZeroStandardError,
 }
 
 impl fmt::Display for StatsError {
@@ -38,6 +41,9 @@ impl fmt::Display for StatsError {
             },
             StatsError::NonFiniteInput => {
                 write!(f, "mean or variance input is not finite")
+            },
+            StatsError::ZeroStandardError => {
+                write!(f, "a group mean carries a zero standard error")
             },
         }
     }
@@ -119,6 +125,13 @@ impl Welford {
     /// Sample variance (n-1 denominator); 0.0 when fewer than 2 samples.
     pub(super) fn variance(&self) -> f64 {
         if self.n < 2 { 0.0 } else { self.m2 / (self.n - 1) as f64 }
+    }
+
+    /// Sum of squared deviations from the mean; 0.0 when fewer than 2
+    /// samples. The numerator a pooled variance sums over several
+    /// accumulators.
+    pub(super) fn sum_squared_devs(&self) -> f64 {
+        if self.n < 2 { 0.0 } else { self.m2 }
     }
 }
 
@@ -406,6 +419,131 @@ pub(super) fn welch_interval(
         lo: diff - half,
         hi: diff + half,
         df,
+    })
+}
+
+/// One group's mean summary feeding [`random_effects_interval`]: the
+/// sample mean and its squared standard error (`variance / n`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct GroupMean {
+    pub mean: f64,
+    pub se2: f64,
+}
+
+/// Upper 0.1% critical values of the chi-square distribution on 1 to
+/// `MAX_LAYOUT_COPIES - 1` degrees of freedom: the heterogeneity
+/// statistic `Q` of a pool of `K` groups exceeds the `K - 1` entry when
+/// the group means differ beyond what their standard errors explain at
+/// a level a repeated stopping check can lean on.
+pub(super) const HETEROGENEITY_Q_CRITICAL: [f64; 7] =
+    [10.828, 13.816, 16.266, 18.467, 20.515, 22.458, 24.322];
+const _: () = assert!(HETEROGENEITY_Q_CRITICAL.len() == crate::layout::MAX_LAYOUT_COPIES - 1);
+
+/// Whether `q` rejects equal group means for a pool of `k >= 2` groups:
+/// the heterogeneity test on `k - 1` degrees of freedom against
+/// [`HETEROGENEITY_Q_CRITICAL`]. A `k` beyond the table (more copies
+/// than the binary compiles) reads the last entry.
+pub(super) fn heterogeneous(q: f64, k: usize) -> bool {
+    q > HETEROGENEITY_Q_CRITICAL[k.clamp(2, HETEROGENEITY_Q_CRITICAL.len() + 1) - 2]
+}
+
+/// Random-effects pooled estimate of `K >= 2` group means.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RandomEffectsInterval {
+    /// Inverse-variance weighted mean under the random-effects model.
+    pub mean: f64,
+    pub lo: f64,
+    pub hi: f64,
+    /// Heterogeneity statistic: the weighted squared spread of the
+    /// group means around the fixed-effects mean, chi-square on `K - 1`
+    /// degrees of freedom when the groups agree.
+    pub q: f64,
+    /// DerSimonian-Laird between-group variance: `0.0` when the group
+    /// means agree within their standard errors.
+    pub tau2: f64,
+    /// Variance of `mean`: `1 / sum(1 / (tau2 + se2_k))`.
+    pub se2: f64,
+    /// Variance `se2` converges to as the groups' own standard errors
+    /// vanish with more sampling: `tau2 / K`. Sampling shrinks the
+    /// interval toward it and never below.
+    pub converged_se2: f64,
+    /// Student-t multiplier the interval carries: the `(1 + confidence)`
+    /// / 2 quantile on `K - 1` degrees of freedom.
+    pub t: f64,
+}
+
+/// Random-effects interval on the mean of `K >= 2` group means
+/// (DerSimonian-Laird): the between-group variance `tau2` is estimated
+/// from the fixed-effects heterogeneity statistic `Q` and truncates at
+/// zero; the pooled mean weights each group by `1 / (tau2 + se2_k)`;
+/// the interval is Student-t on `K - 1` degrees of freedom, the
+/// uncertainty the K groups carry about `tau2` itself. Every group needs
+/// a finite mean and a finite positive `se2` (a group without spread
+/// cannot inform the pool); anything else returns `StatsError`.
+///
+/// With agreeing groups (`tau2 == 0`) the weights are the fixed-effects
+/// ones and the t multiplier still exceeds the normal quantile: the
+/// interval stays continuous in `tau2` and never narrows abruptly when
+/// a heterogeneity estimate truncates to zero at a stopping check.
+pub(super) fn random_effects_interval(
+    groups: &[GroupMean],
+    confidence: f64,
+) -> Result<RandomEffectsInterval, StatsError> {
+    if !(0.0 < confidence && confidence < 1.0) {
+        return Err(StatsError::InvalidConfidence(confidence));
+    }
+    let k = groups.len();
+    if k < 2 {
+        return Err(StatsError::TooFewSamples(k as u64));
+    }
+    if groups
+        .iter()
+        .any(|g| !g.mean.is_finite() || !g.se2.is_finite() || g.se2 < 0.0)
+    {
+        return Err(StatsError::NonFiniteInput);
+    }
+    if groups.iter().any(|g| g.se2 == 0.0) {
+        return Err(StatsError::ZeroStandardError);
+    }
+    // Fixed-effects weights: the pooled mean and the heterogeneity of
+    // the group means around it, in standard-error units.
+    let fe_weights: Vec<f64> = groups.iter().map(|g| 1.0 / g.se2).collect();
+    let fe_sum = fe_weights.iter().sum::<f64>();
+    let fe_mean = groups
+        .iter()
+        .zip(&fe_weights)
+        .map(|(g, w)| w * g.mean)
+        .sum::<f64>()
+        / fe_sum;
+    let q: f64 = groups
+        .iter()
+        .zip(&fe_weights)
+        .map(|(g, w)| w * (g.mean - fe_mean) * (g.mean - fe_mean))
+        .sum();
+    // `C` normalizes the excess of `Q` over its expectation `K - 1`
+    // under homogeneity into a variance; positive for `K >= 2`.
+    let c = fe_sum - fe_weights.iter().map(|w| w * w).sum::<f64>() / fe_sum;
+    let tau2 = ((q - (k as f64 - 1.0)) / c).max(0.0);
+    let re_weights: Vec<f64> = groups.iter().map(|g| 1.0 / (tau2 + g.se2)).collect();
+    let re_sum = re_weights.iter().sum::<f64>();
+    let mean = groups
+        .iter()
+        .zip(&re_weights)
+        .map(|(g, w)| w * g.mean)
+        .sum::<f64>()
+        / re_sum;
+    let se2 = 1.0 / re_sum;
+    let t = t_quantile(f64::midpoint(1.0, confidence), k as f64 - 1.0);
+    let half = t * se2.sqrt();
+    Ok(RandomEffectsInterval {
+        mean,
+        lo: mean - half,
+        hi: mean + half,
+        q,
+        tau2,
+        se2,
+        converged_se2: tau2 / k as f64,
+        t,
     })
 }
 
@@ -756,6 +894,111 @@ mod tests {
         assert_eq!(
             welch_interval(&a, &b, 0.0),
             Err(StatsError::InvalidConfidence(0.0))
+        );
+    }
+
+    #[test]
+    fn random_effects_matches_hand_computation() {
+        let group = |mean, se2| GroupMean { mean, se2 };
+        // Four balanced groups (se2 = 1) at 10, 12, 11, 13: fixed-effects
+        // mean 11.5, Q = 5, C = 3, tau2 = (5 - 3) / 3 = 2/3; equal
+        // random-effects weights 0.6 leave the mean at 11.5 with
+        // se2 = 1 / 2.4; the half-width is t_{0.975, 3} * sqrt(1 / 2.4).
+        let re = random_effects_interval(
+            &[
+                group(10.0, 1.0),
+                group(12.0, 1.0),
+                group(11.0, 1.0),
+                group(13.0, 1.0),
+            ],
+            0.95,
+        )
+        .unwrap();
+        assert_close(re.tau2, 2.0 / 3.0, 1e-12);
+        assert_close(re.mean, 11.5, 1e-12);
+        assert_close(re.se2, 1.0 / 2.4, 1e-12);
+        assert_close(re.converged_se2, 1.0 / 6.0, 1e-12);
+        assert_close(
+            (re.hi - re.lo) / 2.0,
+            3.182_45 * (1.0 / 2.4f64).sqrt(),
+            1e-4,
+        );
+        assert_close(f64::midpoint(re.lo, re.hi), 11.5, 1e-12);
+        // Q = 5 on three degrees of freedom is a positive tau2 the
+        // truncation keeps, yet far from heterogeneity at the 0.1%
+        // level (critical 16.266): a placement stop needs the test,
+        // not tau2.
+        assert_close(re.q, 5.0, 1e-12);
+        assert!(!heterogeneous(re.q, 4));
+        assert!(heterogeneous(HETEROGENEITY_Q_CRITICAL[2] + 1e-3, 4));
+        assert!(heterogeneous(HETEROGENEITY_Q_CRITICAL[0] + 1e-3, 2));
+        // Seven degrees of freedom is the table's last entry; a pool
+        // beyond it reads the same value.
+        assert!(!heterogeneous(HETEROGENEITY_Q_CRITICAL[6], 8));
+        assert!(heterogeneous(HETEROGENEITY_Q_CRITICAL[6] + 1e-3, 8));
+
+        // Agreeing groups: Q below K - 1 truncates tau2 to zero, the
+        // weights turn fixed-effects, and the t multiplier on K - 1
+        // degrees of freedom still exceeds the normal quantile.
+        let agree = random_effects_interval(
+            &[
+                group(10.0, 1.0),
+                group(10.2, 1.0),
+                group(9.9, 1.0),
+                group(10.1, 1.0),
+            ],
+            0.95,
+        )
+        .unwrap();
+        assert_eq!(agree.tau2, 0.0);
+        assert_close(agree.mean, 10.05, 1e-12);
+        assert_close(agree.se2, 0.25, 1e-12);
+        assert_eq!(agree.converged_se2, 0.0);
+        assert!((agree.hi - agree.lo) / 2.0 > 1.96 * 0.5);
+
+        // Two groups, K - 1 = 1 degree of freedom: t_{0.975, 1} = 12.706.
+        // The precise group dominates: Q stays under 1, tau2 truncates
+        // to zero, and the interval is the fixed-effects one widened by
+        // the one-degree-of-freedom multiplier.
+        let two = random_effects_interval(&[group(10.0, 1.0), group(20.0, 100.0)], 0.95).unwrap();
+        assert_eq!(two.tau2, 0.0);
+        assert_close(two.mean, 10.2 / 1.01, 1e-12);
+        assert_close(two.se2, 1.0 / 1.01, 1e-12);
+        assert_close(
+            (two.hi - two.lo) / 2.0,
+            12.706_20 * (1.0 / 1.01f64).sqrt(),
+            1e-4,
+        );
+    }
+
+    #[test]
+    fn random_effects_validates_input() {
+        let group = |mean, se2| GroupMean { mean, se2 };
+        let good = [group(1.0, 1.0), group(2.0, 1.0)];
+        assert_eq!(
+            random_effects_interval(&good, 1.0),
+            Err(StatsError::InvalidConfidence(1.0))
+        );
+        assert_eq!(
+            random_effects_interval(&good[..1], 0.95),
+            Err(StatsError::TooFewSamples(1))
+        );
+        assert_eq!(
+            random_effects_interval(&[], 0.95),
+            Err(StatsError::TooFewSamples(0))
+        );
+        assert_eq!(
+            random_effects_interval(&[group(f64::NAN, 1.0), group(2.0, 1.0)], 0.95),
+            Err(StatsError::NonFiniteInput)
+        );
+        assert_eq!(
+            random_effects_interval(&[group(1.0, -1.0), group(2.0, 1.0)], 0.95),
+            Err(StatsError::NonFiniteInput)
+        );
+        // A group without spread cannot inform the pool.
+        assert_eq!(
+            random_effects_interval(&[group(1.0, 0.0), group(2.0, 1.0)], 0.95),
+            Err(StatsError::ZeroStandardError)
         );
     }
 

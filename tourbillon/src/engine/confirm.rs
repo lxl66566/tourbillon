@@ -1,16 +1,14 @@
-//! Confirmation draws and per-copy agreement of the comparison engine
-//! (DESIGN sections 5.3 and 5.5).
+//! Confirmation draws and per-copy agreement of the comparison engine.
 
-use super::pair::CopyEvidence;
 use crate::{
     error::Error,
-    types::{ConfirmDraw, Confirmation, InconclusiveReason, MeasureConfig, Verdict},
+    types::{ConfirmDraw, Confirmation, MeasureConfig, Verdict},
 };
 
-/// Magnitude agreement of two percent effects (DESIGN section 5.3):
+/// Magnitude agreement of two percent effects:
 /// `|a - b| <= CONFIRM_MAGNITUDE_TOL * max(|a|, |b|)`, the shared
-/// predicate of the confirmation draw between processes and the
-/// copy-agreement rule within one duplicated draw. A zero baseline
+/// predicate of the confirmation draw between processes and of the
+/// table's copy-range hint within one duplicated draw. A zero baseline
 /// mean degenerates both percents to zero, and zero against zero
 /// agrees, leaving the sign check to decide.
 fn magnitudes_agree(a: f64, b: f64) -> bool {
@@ -21,9 +19,9 @@ fn magnitudes_agree(a: f64, b: f64) -> bool {
 /// same sign (zero agrees with any sign) and magnitudes within the
 /// confirmation tolerance of the largest. This is the table's
 /// layout-sensitivity hint (the `copies range` annotation), a
-/// descriptive heuristic; verdict settling is
-/// [`settle_copies`], which requires a copy's CI to exclude the pooled
-/// effect. An empty or single-entry list agrees.
+/// descriptive heuristic; the verdict rests on the random-effects
+/// interval over the per-copy means, which carries the between-copy
+/// spread. An empty or single-entry list agrees.
 #[must_use]
 pub fn copies_agree(pcts: &[f64]) -> bool {
     let Some(&largest) = pcts.iter().max_by(|a, b| a.abs().total_cmp(&b.abs())) else {
@@ -44,40 +42,6 @@ pub fn copies_range(pcts: &[f64]) -> (f64, f64) {
     };
     pcts.iter()
         .fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)))
-}
-
-/// Settle a duplicated draw's change verdict against its per-copy
-/// evidence (DESIGN section 5.3): placement bias perturbs a copy's
-/// percents the way a fresh process perturbs the whole draw, so a
-/// change verdict requires the pooled effect to survive every measured
-/// copy. A copy contradicts it when the per-copy percents disagree in
-/// sign or magnitude (the confirmation tolerance, as rendered by
-/// [`copies_agree`]) and the copy's own CI statistically confirms the
-/// disagreement by fully excluding the pooled diff. Both halves are
-/// load-bearing: per-copy point estimates built from a handful of
-/// pairs jitter far beyond the tolerance, and downgrading on jitter
-/// alone turns real regressions into silent `inconclusive (placement)`
-/// rows, while a tight CI alone flags the small per-copy divergences
-/// that every duplicated draw carries. `Unchanged` and `Inconclusive`
-/// verdicts stand, and an unduplicated draw (no copy evidence) is
-/// untouched.
-#[must_use]
-pub(super) fn settle_copies(
-    verdict: Verdict,
-    copies: &[CopyEvidence],
-    pooled_diff: f64,
-) -> (Verdict, Option<InconclusiveReason>) {
-    let pcts: Vec<f64> = copies.iter().map(|copy| copy.pct).collect();
-    let contradicts = !copies_agree(&pcts)
-        && copies.iter().any(|copy| {
-            copy.ci
-                .is_some_and(|(lo, hi)| hi < pooled_diff || lo > pooled_diff)
-        });
-    if matches!(verdict, Verdict::Improved | Verdict::Regressed) && contradicts {
-        (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
-    } else {
-        (verdict, None)
-    }
 }
 
 /// Fraction of `max_time_ns` a first draw may cost to earn a
@@ -240,70 +204,6 @@ mod tests {
         assert_eq!(copies_range(&[]), (0.0, 0.0));
         assert_eq!(copies_range(&[7.0]), (7.0, 7.0));
         assert_eq!(copies_range(&[10.0, -40.0, 12.0]), (-40.0, 12.0));
-    }
-
-    /// One per-copy evidence entry, for `settle_copies` assertions.
-    fn copy(pct: f64, pairs: usize, ci: Option<(f64, f64)>) -> CopyEvidence {
-        CopyEvidence { pct, pairs, ci }
-    }
-
-    #[test]
-    fn settle_copies_downgrades_change_verdicts_a_copy_ci_excludes() {
-        // A copy whose CI fully excludes the pooled diff contradicts
-        // the pooled effect: the change verdict downgrades and names
-        // the reason.
-        let copies = &[
-            copy(10.0, 8, Some((9.0, 11.0))),
-            copy(-2.0, 8, Some((-2.5, -1.5))),
-        ];
-        assert_eq!(
-            settle_copies(Verdict::Regressed, copies, 1.0),
-            (Verdict::Inconclusive, Some(InconclusiveReason::Placement))
-        );
-        // A copy whose CI still covers the pooled effect does not
-        // contradict it, however far its point estimate drifted: the
-        // sign and magnitude tolerance alone never downgrades.
-        let copies = &[
-            copy(-10.0, 8, Some((-50.0, 30.0))),
-            copy(12.0, 8, Some((10.0, 14.0))),
-        ];
-        assert_eq!(
-            settle_copies(Verdict::Regressed, copies, 11.0),
-            (Verdict::Regressed, None)
-        );
-        // And a tight CI alone does not either: a copy whose percent
-        // stays within the tolerance keeps the verdict even when its
-        // interval excludes the pooled effect.
-        let copies = &[
-            copy(12.0, 8, Some((11.9, 12.1))),
-            copy(10.0, 8, Some((9.9, 10.1))),
-        ];
-        assert_eq!(
-            settle_copies(Verdict::Regressed, copies, 11.0),
-            (Verdict::Regressed, None)
-        );
-        // Copies without an interval (a single pair, or a zero variance)
-        // carry no spread information and never downgrade.
-        let copies = &[copy(10.0, 1, None), copy(-10.0, 2, None)];
-        assert_eq!(
-            settle_copies(Verdict::Regressed, copies, 1.0),
-            (Verdict::Regressed, None)
-        );
-        // Non-change verdicts stand without a reason, and an
-        // unduplicated draw carries no copy evidence and is untouched.
-        let copies = &[copy(-10.0, 8, Some((-11.0, -9.0)))];
-        assert_eq!(
-            settle_copies(Verdict::Unchanged, copies, 1.0),
-            (Verdict::Unchanged, None)
-        );
-        assert_eq!(
-            settle_copies(Verdict::Inconclusive, copies, 1.0),
-            (Verdict::Inconclusive, None)
-        );
-        assert_eq!(
-            settle_copies(Verdict::Regressed, &[], 1.0),
-            (Verdict::Regressed, None)
-        );
     }
 
     #[test]

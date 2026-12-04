@@ -132,7 +132,7 @@ fn main() {
 
 One registration expands into three things: `<id>/candidate` and `<id>/baseline` are ordinary solo benches — measured, persisted, resumed as `cached`, filterable, comparable with `--compare`; the pair itself is measured fresh in every run that selects it (each arm probes independently, then the two bodies sample in lock-step, alternating order per pair), and its verdict is an interleaved ratio, never a difference of cached arm results — pairs never resume, `--no-ab` skips the pair measurements while the arms still report as solo benches, and pair records go to the run document's `ab` array only. Filters select pairs by pair id with the same pattern semantics as bench ids.
 
-Per-pair rigor knobs on the `AbPairSpec` override the CLI flags and the cost-adaptive defaults (see [fine-control.md](fine-control.md)): `.layout_copies(K)`, `.confirm_draws(K)` (a skip by the adaptive default is annotated `skipped-for-cost`; an explicit `0` is the caller's choice, unannotated), and `.min_pairs(N)` (the pair loop's sample floor).
+Per-pair rigor knobs on the `AbPairSpec` override the CLI flags and the cost-adaptive confirmation default (see [fine-control.md](fine-control.md)): `.layout_copies(K)`, `.confirm_draws(K)` (a skip by the adaptive default is annotated `skipped-for-cost`; an explicit `0` is the caller's choice, unannotated), and `.min_pairs(N)` (the pair loop's sample floor).
 
 ### Stateful arms: `ab_pair_state`
 

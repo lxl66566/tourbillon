@@ -1875,8 +1875,8 @@ sort
         // A duplicated pair whose per-copy effects exceed the magnitude
         // tolerance appends the copy range to the delta cell as a
         // layout-sensitivity hint; agreeing copies and unduplicated
-        // pairs stay clean. The note is display-only: verdict settling
-        // is the CI rule in `settle_copies`.
+        // pairs stay clean. The note is display-only: the verdict rests
+        // on the random-effects interval over the copy means.
         let mut downgraded = ab_table_rows(-40.0, Verdict::Inconclusive);
         downgraded.1.inconclusive_reason = Some(InconclusiveReason::Placement);
         downgraded.1.layout_copies = Some(4);

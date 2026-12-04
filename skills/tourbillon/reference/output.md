@@ -38,9 +38,9 @@ The table sheds width in value order: `note`, then `samples`, then `throughput`,
 
 - `improved` / `regressed`: CI outside the noise band in that direction.
 - `unchanged`: CI inside the noise band.
-- `inconclusive`: the time cap hit first (`cap`), a change verdict failed its layout confirmation (`unconfirmed`), or a duplicated pair's per-copy effects disagreed beyond the tolerance with confirmed intervals (`placement`). The reason appears as the table parenthetical and as `inconclusive_reason` in JSON; a larger budget helps the cap, never a layout reason.
+- `inconclusive`: the time cap hit first (`cap`), a change verdict failed its layout confirmation (`unconfirmed`), or a duplicated pair's copies disagree so widely that the pooled interval converged onto a width that still straddles the noise band (`placement`). The reason appears as the table parenthetical and as `inconclusive_reason` in JSON; a larger budget helps the cap, never a layout reason.
 
-A change verdict on a cheap-and-micro A/B pair settles without the confirmation redraw (cost-adaptive default), annotated `(confirm skipped)` / `skipped-for-cost`; an explicit `--confirm-draws 0` is the caller's choice and carries no annotation. The machinery: [fine-control.md](fine-control.md).
+A change verdict on a cheap-and-micro A/B pair settles without the confirmation redraw (cost-adaptive confirmation default), annotated `(confirm skipped)` / `skipped-for-cost`; an explicit `--confirm-draws 0` is the caller's choice and carries no annotation. The machinery: [fine-control.md](fine-control.md).
 
 ## Run-level stderr lines
 

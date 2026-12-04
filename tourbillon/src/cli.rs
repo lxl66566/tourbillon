@@ -98,11 +98,9 @@ Benchmark harness options:
                             measured share); analysis-only, never hashed into
                             config_hash
   --layout-copies <n>       Layout copies each A/B pair arm is measured
-                            at: samples the link-time placement; pairs
-                            require copy agreement for a change verdict
-                            (default: adaptive — 4 unless the pair's
-                            probes classify it cheap-and-micro, then
-                            unduplicated; 0 disables, max 8)
+                            at: samples the link-time placement, and the
+                            copies' spread widens the verdict interval
+                            (default: 8; 0 disables)
   --confirm-draws <n>       Confirmation draws settling a change verdict
                             (default: adaptive — 1, skipped on a
                             cheap-and-micro pair; 0 disables, max 16)
@@ -134,10 +132,14 @@ pub enum ColorMode {
 pub const DEFAULT_SLICE: Duration = Duration::from_millis(5);
 
 /// Default layout-copy count of an A/B pair when neither the pair spec
-/// nor the CLI sets one: the cost-adaptive resolution starts from this
-/// count and drops it on a cheap-and-micro pair (see the pair engine's
-/// `pair_is_micro`).
-pub const DEFAULT_LAYOUT_COPIES: usize = 4;
+/// nor the CLI sets one. The pair engine's random-effects interval is
+/// Student-t on `K - 1` degrees of freedom, so the count is the compiled
+/// maximum: eight copies leave seven degrees of freedom, where the
+/// multiplier sits near 2.4 instead of 3.2 at four and the sweep
+/// settles a quiet pair on fewer pairs in total (engine/sim.rs,
+/// `duplicated_placement_findings`), and the copy-mean average of the
+/// placement offsets shrinks with `sqrt(K)`.
+pub const DEFAULT_LAYOUT_COPIES: usize = 8;
 
 /// Default confirmation-draw count when neither the pair spec nor the
 /// CLI sets one: the cost-adaptive resolution skips the confirmation on
@@ -258,8 +260,8 @@ pub struct Cli {
     /// `--layout-copies <n>`: layout copies each A/B pair arm is
     /// measured at; 0 disables duplication.
     /// `None` when the flag was not passed: the pair's own spec wins
-    /// over an explicit flag, and an unset pair resolves cost-adaptively
-    /// (a cheap-and-micro pair drops the sweep). Analysis-only: never
+    /// over an explicit flag, and an unset pair takes
+    /// [`DEFAULT_LAYOUT_COPIES`]. Analysis-only: never
     /// hashed into `config_hash` — pairs are always re-measured, so the
     /// knob never invalidates cached solo results.
     pub layout_copies: Option<usize>,

@@ -866,8 +866,8 @@ fn run_tests() -> i32 {
             min_samples_floor_covers_solo_and_pair_loops,
         ),
         (
-            "micro_pair_grid_drops_the_fixed_ceremony",
-            micro_pair_grid_drops_the_fixed_ceremony,
+            "micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation",
+            micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation,
         ),
         (
             "clone_share_measures_annotates_and_persists",
@@ -2810,30 +2810,32 @@ fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("`{id}` missing from doc: {doc}"))
 }
 
-/// Cost-adaptive pair defaults through the full CLI-to-JSON path: with
-/// no explicit knob, a pair whose arms probe cheap-and-micro runs
-/// unduplicated and its change verdict settles without the
-/// confirmation redraw (annotated `skipped-for-cost`, never silent);
-/// an expensive pair keeps today's rigor (four copies, one confirmed
-/// draw). Explicit flags override the adaptive scheme in both
-/// directions.
+/// Layout copies and the confirmation skip through the full CLI-to-JSON
+/// path: with no explicit knob every pair runs the default sweep (eight
+/// copies, the micro pairs included — the random-effects interval
+/// carries the between-copy spread, so the sweep cannot collapse a tiny
+/// effect into `inconclusive (placement)`); a cheap-and-micro pair's
+/// change verdict settles without the confirmation redraw (annotated
+/// `skipped-for-cost`, never silent); an expensive pair confirms its
+/// change verdict. Explicit flags override the defaults.
 fn layout_copies_pairs_run_and_report() {
     let ws = TempWorkspace::new("ab-copies");
-    // Default run: the micro pairs (popcount-scale arms, thousands of
-    // iterations per sample) drop the sweep; the cloning pair (a heapsort
-    // arm costing most of the test slice, probing to a couple of
-    // iterations per sample) keeps it and confirms.
-    let out = ws.run(&["--json", "-"]);
+    // Default run: every pair duplicated, every copy read. The cap is
+    // raised so the expensive pair's confirmation fits its budget rule
+    // on a slow runner too (the redraw floors scale with the copies).
+    let out = ws.run(&["--max-time", "4s", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
-    for id in ["ab/asym", "ab/env", "ab/layout"] {
-        let record = ab_record(&doc, id);
-        assert!(record.get("layout_copies").is_none(), "{record}");
-        assert!(record.get("copy_pcts").is_none(), "{record}");
+    for record in ab_records(&doc) {
+        assert_eq!(record["layout_copies"], 8, "{record}");
+        let pcts = record["copy_pcts"].as_array().expect("copy pcts");
+        assert!(!pcts.is_empty(), "at least one copy measured: {record}");
+        assert!(record["copy_pct_spread"].as_f64().is_some(), "{record}");
     }
-    // The equal-work micro pair still settles unchanged, and the
-    // genuinely different one keeps its change verdict — the skip
-    // leaves the first-draw verdict standing, annotated.
+    // The equal-work micro pair settles unchanged, and the genuinely
+    // different one keeps its change verdict — the cost-adaptive skip
+    // leaves the first-draw verdict standing, annotated, and every
+    // copy reads the real difference.
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
     let asym = ab_record(&doc, "ab/asym");
     assert_eq!(asym["verdict"], "improved", "{asym}");
@@ -2841,23 +2843,26 @@ fn layout_copies_pairs_run_and_report() {
         asym["confirmation"]["status"], "skipped-for-cost",
         "the adaptive skip must be its own annotation: {asym}"
     );
-    // The expensive pair keeps today's rigor: duplicated at the
-    // default four copies, change verdict confirmed in fresh workers.
+    assert!(
+        asym["copy_pcts"]
+            .as_array()
+            .expect("copy pcts")
+            .iter()
+            .all(|pct| pct.as_f64().expect("pct") < -50.0),
+        "every copy reads the real difference: {asym}"
+    );
+    // The expensive pair confirms its change verdict in fresh workers.
     let heavy = ab_record(&doc, "ab/mut");
-    assert_eq!(heavy["layout_copies"], 4, "{heavy}");
+    assert_eq!(heavy["layout_copies"], 8, "{heavy}");
     assert_eq!(heavy["confirmation"]["status"], "confirmed", "{heavy}");
-    let pcts = heavy["copy_pcts"].as_array().expect("copy pcts");
-    assert!(!pcts.is_empty(), "at least one copy measured: {heavy}");
-    // An explicit flag is never adjusted by the adaptive scheme: four
-    // copies force the sweep even on the micro pairs.
+    // An explicit count is never adjusted by the default.
     let out = ws.run(&["--layout-copies", "4", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
     for record in ab_records(&doc) {
         assert_eq!(record["layout_copies"], 4, "{record}");
         let pcts = record["copy_pcts"].as_array().expect("copy pcts");
-        assert!(!pcts.is_empty(), "at least one copy measured: {record}");
-        assert!(record["copy_pct_spread"].as_f64().is_some(), "{record}");
+        assert_eq!(pcts.len(), 4, "every copy measured: {record}");
     }
     let asym = ab_record(&doc, "ab/asym");
     assert!(
@@ -2870,14 +2875,7 @@ fn layout_copies_pairs_run_and_report() {
     );
     // An explicit confirmation flag also wins: the micro pair's change
     // verdict is confirmed in fresh workers instead of skipped.
-    let out = ws.run(&[
-        "--layout-copies",
-        "4",
-        "--confirm-draws",
-        "1",
-        "--json",
-        "-",
-    ]);
+    let out = ws.run(&["--confirm-draws", "1", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
     let asym = ab_record(&doc, "ab/asym");
@@ -2904,10 +2902,22 @@ fn layout_copies_pairs_run_and_report() {
 
 /// The `--confirm-draws` knob through the full CLI-to-JSON path: K
 /// requested draws all run, the record lists each one, and `second_*`
-/// describe the last; `0` disables the confirmation entirely.
+/// describe the last; `0` disables the confirmation entirely. The
+/// explicit knob overrides the cost-adaptive skip; the cap is raised
+/// because the redraw's spawn and probe floors scale with the eight
+/// default copies (336 ms per draw) and two draws must fit a quarter of
+/// the cap.
 fn confirm_draws_knob_runs_and_lists_every_requested_draw() {
     let ws = TempWorkspace::new("confirm-draws");
-    let out = ws.run(&["ab/asym", "--confirm-draws", "2", "--json", "-"]);
+    let out = ws.run(&[
+        "ab/asym",
+        "--confirm-draws",
+        "2",
+        "--max-time",
+        "4s",
+        "--json",
+        "-",
+    ]);
     assert_success(&out);
     let doc = json_stdout(&out);
     let asym = ab_record(&doc, "ab/asym");
@@ -2939,12 +2949,19 @@ fn confirm_draws_knob_runs_and_lists_every_requested_draw() {
 /// stop early on a tight body.
 fn min_samples_floor_covers_solo_and_pair_loops() {
     let ws = TempWorkspace::new("min-samples");
-    let out = ws.run(&["ab/asym", "--min-samples", "8", "--json", "-"]);
+    let out = ws.run(&[
+        "ab/asym",
+        "--layout-copies",
+        "0",
+        "--min-samples",
+        "8",
+        "--json",
+        "-",
+    ]);
     assert_success(&out);
     let doc = json_stdout(&out);
     // The pair loop keeps pairing until the floor is covered: the
-    // decisive micro pair would otherwise settle after one batch of
-    // four.
+    // decisive pair would otherwise settle after one batch of four.
     let asym = ab_record(&doc, "ab/asym");
     assert!(
         asym["pairs"].as_u64().expect("pairs") >= 8,
@@ -2961,7 +2978,9 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
     }
     // Without the flag the pair loop keeps its one-batch stop: the solo
     // default floor of 16 leaves the pair stop semantics untouched.
-    let out = ws.run(&["ab/asym", "--json", "-"]);
+    // Unduplicated, so the batch of four outlasts the change verdict's
+    // two-pair sweep floor instead of the sweep of eight copies.
+    let out = ws.run(&["ab/asym", "--layout-copies", "0", "--json", "-"]);
     assert_success(&out);
     let doc = json_stdout(&out);
     let asym = ab_record(&doc, "ab/asym");
@@ -2972,27 +2991,18 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
     );
 }
 
-/// Cost-adaptive pair defaults on a micro pair grid (the
-/// microsecond-scale `ab` pairs stand in for AbsoluteX's grid): one pass
-/// over the grid with the adaptive defaults must drop the fixed
-/// ceremony — a micro pair runs unduplicated (so the copy-agreement
-/// collapse that produced the high inconclusive rate cannot fire: no
-/// `placement` reason is structurally possible) and settles change
-/// verdicts without the confirmation redraw (annotated, never silent).
-/// The ceremony's price is counted structurally, not by wall time: only
-/// the confirmation redraw spawns worker processes, so the adaptive
-/// pass's spawn count must beat the forced ceremony's.
-fn micro_pair_grid_drops_the_fixed_ceremony() {
+/// Pair defaults on a micro pair grid (the microsecond-scale `ab` pairs
+/// stand in for AbsoluteX's grid): the adaptive default pass keeps the
+/// copy sweep on every pair — the random-effects interval carries the
+/// between-copy spread, so the historical `inconclusive (placement)`
+/// collapse of the copy-agreement veto must not recur — and settles
+/// change verdicts without the confirmation redraw (annotated, never
+/// silent). The ceremony's price is counted structurally, not by wall
+/// time: only the confirmation redraw spawns worker processes, so the
+/// adaptive pass's spawn count must beat the forced ceremony's.
+fn micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation() {
     let ws = TempWorkspace::new("micro-grid");
-    let out = ws.run(&[
-        "ab",
-        "--layout-copies",
-        "4",
-        "--confirm-draws",
-        "1",
-        "--json",
-        "-",
-    ]);
+    let out = ws.run(&["ab", "--confirm-draws", "1", "--json", "-"]);
     assert_success(&out);
     let forced_doc = json_stdout(&out);
 
@@ -3000,23 +3010,18 @@ fn micro_pair_grid_drops_the_fixed_ceremony() {
     assert_success(&out);
     let doc = json_stdout(&out);
     for record in ab_records(&doc) {
-        // The micro pairs drop the sweep; a placement downgrade is
-        // structurally impossible on an unduplicated draw.
-        if record["id"].as_str().expect("id") != "ab/mut" {
-            assert!(record.get("layout_copies").is_none(), "{record}");
-            assert_ne!(record["inconclusive_reason"], "placement", "{record}");
-        }
+        assert_eq!(record["layout_copies"], 8, "{record}");
+        assert_ne!(record["inconclusive_reason"], "placement", "{record}");
+        let pcts = record["copy_pcts"].as_array().expect("copy pcts");
+        assert_eq!(pcts.len(), 8, "every copy measured: {record}");
     }
     let asym = ab_record(&doc, "ab/asym");
     assert_eq!(
         asym["confirmation"]["status"], "skipped-for-cost",
         "the adaptive skip is its own annotation: {asym}"
     );
-    // The ceremony the forced pass still pays: every pair duplicated,
-    // the change verdicts confirmed through worker redraws.
-    for record in ab_records(&forced_doc) {
-        assert_eq!(record["layout_copies"], 4, "{record}");
-    }
+    // The ceremony the forced pass still pays: the change verdicts
+    // confirmed through worker redraws.
     assert_eq!(
         ab_record(&forced_doc, "ab/asym")["confirmation"]["status"],
         "confirmed",

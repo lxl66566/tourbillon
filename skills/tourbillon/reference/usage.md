@@ -116,7 +116,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--noise-threshold <pct>` | verdict noise band (default 1%) |
 | `--share-threshold <pct>` | note band for clone/kernel shares (default 5%) |
 | `--min-samples <n>` | floor on samples (solo) or pairs before stopping (default 16) |
-| `--layout-copies <n>` | layout copies per A/B pair arm (default adaptive; `0` disables) |
+| `--layout-copies <n>` | layout copies per A/B pair arm (default 8; `0` disables) |
 | `--confirm-draws <n>` | confirmation draws per change verdict (default adaptive; `0` disables) |
 | `--no-ab` | skip the A/B pair measurements; arms still report as solo benches |
 | `--max-time <dur>` | wall-time cap per bench (default 10s) |

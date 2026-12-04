@@ -427,25 +427,34 @@ impl PairGen {
 fn replay_pair(seed: u64, delta: f64, cfg: &MeasureConfig) -> Option<(usize, (f64, f64))> {
     let mut stream = PairGen::new(seed, delta);
     let iqr_floor_ns = cfg.timer_resolution_ns as f64 / PAIR_ITERS as f64;
-    let mut d: Vec<f64> = Vec::new();
+    let mut log = pair::PairLog::new(1);
     let mut base_acc = stats::Welford::new();
     let mut next_check = pair::BATCH_PAIRS;
     loop {
         for _ in 0..pair::BATCH_PAIRS {
             let (cand_ns, base_ns) = stream.draw();
-            d.push(cand_ns as f64 / PAIR_ITERS as f64 - base_ns as f64 / PAIR_ITERS as f64);
+            log.push(
+                &pair::Pair {
+                    cand_ns,
+                    base_ns,
+                    copy: 0,
+                },
+                PAIR_ITERS as f64,
+                PAIR_ITERS as f64,
+            );
             base_acc.push(base_ns as f64 / PAIR_ITERS as f64);
         }
-        if d.len() > SAMPLE_BOUND {
+        if log.len() > SAMPLE_BOUND {
             return None;
         }
-        if d.len() >= next_check {
+        if log.len() >= next_check {
             next_check *= 2;
-            let (verdict, ci, abs_base) = pair::assess(&d, &base_acc, iqr_floor_ns, cfg);
+            let (verdict, est, abs_base) = pair::assess(&log, &base_acc, iqr_floor_ns, cfg);
+            let ci = est.ci;
             match verdict {
-                Some(Verdict::Improved | Verdict::Regressed) => return Some((d.len(), ci)),
+                Some(Verdict::Improved | Verdict::Regressed) => return Some((log.len(), ci)),
                 Some(Verdict::Unchanged) if (ci.1 - ci.0) / 2.0 < cfg.precision * abs_base => {
-                    return Some((d.len(), ci));
+                    return Some((log.len(), ci));
                 },
                 _ => {},
             }
@@ -477,6 +486,7 @@ mod tests {
     use crate::{
         engine::pair::{Pair, PairSource},
         error::Error,
+        types::InconclusiveReason,
     };
 
     fn assert_close(actual: f64, expected: f64, rel: f64) {
@@ -601,6 +611,158 @@ mod tests {
             assert_close(replay.1.0, out.ci.0, 1e-9);
             assert_close(replay.1.1, out.ci.1, 1e-9);
         }
+    }
+
+    /// Duplicated pair stream over a live generator: pair `i` measures
+    /// copy `i mod copies`, and every copy carries a fixed placement
+    /// offset on the diff, drawn once per trial from `N(0, sigma)`: the
+    /// link-time placement lottery the compiled copy sweep samples.
+    struct PlacementSource {
+        stream: PairGen,
+        offsets: Vec<f64>,
+        pos: usize,
+    }
+
+    impl PlacementSource {
+        fn new(seed: u64, delta: f64, copies: usize, sigma: f64) -> Self {
+            let mut rng = Rng::seeded(seed.rotate_left(17) ^ 0x51ed_2701);
+            let offsets = (0..copies.max(1)).map(|_| sigma * rng.gauss()).collect();
+            PlacementSource {
+                stream: PairGen::new(seed, delta),
+                offsets,
+                pos: 0,
+            }
+        }
+    }
+
+    impl PairSource for PlacementSource {
+        fn next_pair(&mut self) -> Result<Option<Pair>, Error> {
+            let copy = self.pos % self.offsets.len();
+            self.pos += 1;
+            let (cand_ns, base_ns) = self.stream.draw();
+            let cand = cand_ns as f64 + self.offsets[copy] * PAIR_ITERS as f64;
+            Ok(Some(Pair {
+                cand_ns: cand.round() as u64,
+                base_ns,
+                copy,
+            }))
+        }
+    }
+
+    /// Placement findings for the duplicated pair loop, the production
+    /// `pair::pair_loop` driven over `PlacementSource`: the verdict
+    /// tally over a (placement sigma, true diff) grid measures what the
+    /// random-effects interval buys at the default eight copies and,
+    /// for comparison, at four. Printed per cell: changed / unchanged /
+    /// placement / capped shares and the mean pair count. The
+    /// assertions carry the acceptance gate at the default — a real
+    /// effect settles honestly once the placement spread sits clear of
+    /// the band edge, a placement-only draw never settles changed beyond
+    /// the interval's nominal miss rate, and a spread that straddles the
+    /// band stops as `placement` far short of the cap. The four-copy
+    /// cells (three degrees of freedom, a noisier between-copy variance)
+    /// print for comparison and are not asserted.
+    #[test]
+    fn duplicated_placement_findings() {
+        const PLACEMENT_TRIALS: usize = 400;
+        // The production cap in pair-count terms: two slice-scale
+        // samples per pair, so the budget of `SAMPLE_BOUND` pairs.
+        let cfg = MeasureConfig {
+            max_time_ns: 2 * SAMPLE_BOUND as u64 * SLICE_NS,
+            ..sim_cfg(0.02)
+        };
+        let started = Instant::now();
+        for copies in [8usize, 4] {
+            for sigma in [0.0, 3.0, 10.0, 30.0] {
+                for delta in [0.0, 5.0, 20.0] {
+                    let (mut changed, mut unchanged, mut placement, mut capped) = (0, 0, 0, 0);
+                    let mut pairs_sum = 0usize;
+                    for seed in 1..=PLACEMENT_TRIALS {
+                        let mut src = PlacementSource::new(seed as u64, delta, copies, sigma);
+                        let out = pair::pair_loop(&mut src, PAIR_ITERS, PAIR_ITERS, copies, &cfg)
+                            .expect("in-process pairs cannot fail");
+                        pairs_sum += out.pairs;
+                        match (out.verdict, out.inconclusive_reason) {
+                            (Verdict::Improved | Verdict::Regressed, _) => changed += 1,
+                            (Verdict::Unchanged, _) => unchanged += 1,
+                            (Verdict::Inconclusive, Some(InconclusiveReason::Placement)) => {
+                                placement += 1;
+                            },
+                            (Verdict::Inconclusive, _) => capped += 1,
+                        }
+                    }
+                    let share = |n: usize| n as f64 / PLACEMENT_TRIALS as f64;
+                    let mean_pairs = pairs_sum as f64 / PLACEMENT_TRIALS as f64;
+                    eprintln!(
+                        "placement K={copies} sigma={sigma} delta={delta}: changed {} unchanged \
+                         {} placement {} capped {} mean pairs {:.0}",
+                        fmt_pct(share(changed)),
+                        fmt_pct(share(unchanged)),
+                        fmt_pct(share(placement)),
+                        fmt_pct(share(capped)),
+                        mean_pairs
+                    );
+                    if copies != 8 {
+                        continue;
+                    }
+                    let (changed, unchanged, placement, capped) = (
+                        share(changed),
+                        share(unchanged),
+                        share(placement),
+                        share(capped),
+                    );
+                    match (sigma, delta) {
+                        // No placement spread: every copy reads the same
+                        // diff, the verdict is the unduplicated one, and
+                        // the sweep floor bounds a decisive change.
+                        (0.0, 20.0) => {
+                            assert!(changed >= 0.97, "{changed}");
+                            assert!(mean_pairs <= 128.0, "{mean_pairs}");
+                        },
+                        (0.0, _) => assert!(unchanged >= 0.97, "{unchanged}"),
+                        // A spread well inside the band leaves the verdict
+                        // to the effect: a diff clear of the band edge
+                        // settles changed, one inside it settles unchanged.
+                        (3.0, 20.0) => assert!(changed >= 0.95, "{changed}"),
+                        (3.0, 5.0) => {
+                            assert!(unchanged >= 0.90, "{unchanged}");
+                            assert!(capped <= 0.05, "{capped}");
+                        },
+                        (3.0, 0.0) => assert!(unchanged >= 0.95, "{unchanged}"),
+                        // Placement-only draws never settle changed beyond
+                        // the nominal miss rate: the random-effects interval
+                        // carries the copy spread, however wide.
+                        (10.0 | 30.0, 0.0) => {
+                            assert!(changed <= 0.03, "{changed}");
+                            assert!(capped <= 0.03, "{capped}");
+                        },
+                        // A spread that straddles the band edge settles the
+                        // effect or stops as placement — both honest — never
+                        // by the cap, and the stop comes far short of it.
+                        (10.0, 5.0) => {
+                            assert!(placement + unchanged >= 0.95, "{placement} {unchanged}");
+                            assert!(capped <= 0.05, "{capped}");
+                        },
+                        (10.0, 20.0) => {
+                            assert!(placement + changed >= 0.95, "{placement} {changed}");
+                            assert!(capped <= 0.03, "{capped}");
+                        },
+                        (30.0, 5.0) => {
+                            assert!(placement >= 0.90, "{placement}");
+                            assert!(capped <= 0.03, "{capped}");
+                            assert!(mean_pairs <= 256.0, "{mean_pairs}");
+                        },
+                        (30.0, 20.0) => {
+                            assert!(placement + changed >= 0.95, "{placement} {changed}");
+                            assert!(capped <= 0.03, "{capped}");
+                            assert!(mean_pairs <= 256.0, "{mean_pairs}");
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        eprintln!("placement findings took {:?}", started.elapsed());
     }
 
     /// Headline solo coverage table: the reported CI's realized coverage

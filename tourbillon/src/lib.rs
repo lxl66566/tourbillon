@@ -2267,16 +2267,17 @@ fn compare_bench(
 /// bounds.
 ///
 /// Rigor resolution per pair, in the established ownership order — the
-/// pair's explicit spec knob, an explicit CLI flag, then the
-/// cost-adaptive default:
+/// pair's explicit spec knob, an explicit CLI flag, then the default:
 ///
-/// - Layout copies: built at the requested count (spec, flag, or the CLI default of 4); when
-///   neither knob is set and both arms probe cheap-and-micro ([`engine::pair_is_micro`]), the draw
-///   runs unduplicated — the unused copies are simply never measured, so the copy-agreement rule
-///   cannot collapse a tiny real effect into `inconclusive (placement)`.
-/// - Confirmation draws: the spec count, the flag, else 1 — skipped on a cheap-and-micro pair,
-///   where the redraw's fixed ceremony (worker spawns, re-probes) would dominate the measurement.
-///   The skip is recorded in the outcome (`Confirmation::SkippedForCost`), never silent.
+/// - Layout copies: the requested count at every cost class (spec, flag, or
+///   [`cli::DEFAULT_LAYOUT_COPIES`]). The pair engine's random-effects interval carries the
+///   between-copy spread, so the sweep widens a tiny effect's interval honestly instead of
+///   collapsing it into `inconclusive (placement)`, and a micro pair's sweep costs its sampling
+///   floor alone.
+/// - Confirmation draws: the spec count, the flag, else 1 — skipped on a cheap-and-micro pair
+///   ([`engine::pair_is_micro`]), where the redraw's fixed ceremony (worker spawns, re-probes)
+///   would dominate the measurement. The skip is recorded in the outcome
+///   (`Confirmation::SkippedForCost`), never silent.
 ///
 /// The cost estimate is free: both arms probe before the pair loop
 /// anyway, and the probe results feed the pair draw directly
@@ -2330,26 +2331,24 @@ fn run_ab_pairs(
         // semantics, so only a flag the user passed reaches it.
         let mut pair_cfg = *cfg;
         pair_cfg.min_samples = cli.min_samples.unwrap_or(0).max(min_pairs.unwrap_or(0));
-        // Requested copy count and whether an explicit knob set it:
-        // the adaptive resolution never adjusts an explicit value.
-        let request = layout_copies
+        // Copy count: the pair spec, an explicit flag, or the default;
+        // 0 disables the sweep.
+        let copies = layout_copies
             .or(cli.layout_copies)
             .unwrap_or(cli::DEFAULT_LAYOUT_COPIES)
             .max(1);
-        let explicit_copies = layout_copies.is_some() || cli.layout_copies.is_some();
         // Probe one body per arm before materializing the sweep: the
-        // classification runs on the probe results, so a pair that will
-        // run unduplicated builds one body per arm instead of a full
-        // sweep it immediately truncates. An unduplicated draw reuses
-        // the probed bodies and keeps their warm-up; a duplicated draw
-        // builds a fresh sweep whose every copy starts from the same
-        // unmeasured state, with the copy priming inside the pair loop
-        // settling steady state.
+        // cost classification runs on the probe results, and an
+        // unduplicated draw (an explicit count of 1) reuses the probed
+        // bodies and their warm-up. A duplicated draw builds a fresh
+        // sweep whose every copy starts from the same unmeasured state,
+        // with the copy priming inside the pair loop settling steady
+        // state — the probed body would otherwise carry a longer warm-up
+        // than the other copies.
         let (mut cand_probe, mut base_probe) = start(1);
         let cand_iters = engine::probe_arm(&mut *cand_probe[0], &pair_cfg);
         let base_iters = engine::probe_arm(&mut *base_probe[0], &pair_cfg);
         let micro = engine::pair_is_micro(cand_iters, base_iters);
-        let copies = if micro && !explicit_copies { 1 } else { request };
         let (mut cand_bodies, mut base_bodies) =
             if copies == 1 { (cand_probe, base_probe) } else { start(copies) };
         let cand: Vec<BenchFn> = cand_bodies
