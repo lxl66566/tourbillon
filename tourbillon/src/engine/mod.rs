@@ -1,4 +1,4 @@
-//! Measurement engine: solo and comparison flows (DESIGN sections 4-5).
+//! Measurement engine: solo and comparison flows.
 
 // The engine converts integer nanosecond samples to f64 statistics and back;
 // the cast lints flag precision trade-offs that are inherent to the domain.
@@ -138,7 +138,7 @@ pub(crate) fn validate_cfg(cfg: &MeasureConfig) -> Result<(), Error> {
     Ok(())
 }
 
-/// Measure one benchmark solo (DESIGN section 4). The config is
+/// Measure one benchmark solo. The config is
 /// validated first (see [`validate_cfg`]): a programmatic caller with
 /// an invalid knob gets an error instead of a silently degenerate
 /// estimate.
@@ -152,7 +152,7 @@ pub fn measure(
 }
 
 /// Raw and Tukey-fenced per-iteration sample extremes of a raw sample
-/// set, `(min, max, fenced_lo, fenced_hi)` (DESIGN section 4.2). History
+/// set, `(min, max, fenced_lo, fenced_hi)`. History
 /// backfill uses this to derive the estimate's extreme fields for
 /// records written before they existed, with the run's persisted timer
 /// resolution reproducing the fresh one-tick floor (`resolution / iters`);
@@ -199,7 +199,7 @@ pub fn halves_ratio(ns: &[u64]) -> Option<f64> {
 }
 
 /// Measure the per-call cost of one shared-input clone with the same
-/// probe machinery as a solo run (DESIGN section 4.4). One call of `f`
+/// probe machinery as a solo run. One call of `f`
 /// must perform exactly one clone (and drop) of the shared input.
 pub fn measure_clone_cost(f: BenchFn<'_>, cfg: &MeasureConfig) -> f64 {
     solo::clone_cost(f, cfg)

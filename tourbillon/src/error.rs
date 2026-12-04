@@ -1,4 +1,4 @@
-//! Harness error type (DESIGN section 12). No anyhow, no panics on user input.
+//! Harness error type. No anyhow, no panics on user input.
 
 use std::fmt;
 
@@ -15,7 +15,7 @@ pub enum Error {
     Compare(String),
     /// Worker subprocess failure (crash, read timeout).
     Worker(String),
-    /// Worker protocol version mismatch (DESIGN section 5.1): the caller
+    /// Worker protocol version mismatch: the caller
     /// falls back to a loaded comparison instead of aborting.
     Protocol(String),
     /// Invalid measurement configuration (programmatic misuse of the

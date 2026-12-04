@@ -1,5 +1,5 @@
-//! Shared contract types, frozen during the parallel implementation phase
-//! (DESIGN section 8). Interface changes go through the supervisor.
+//! Shared contract types, frozen during the parallel implementation phase.
+//! Interface changes go through the supervisor.
 
 /// Point estimate of the per-iteration time, in nanoseconds.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,8 +55,8 @@ pub struct BenchOutcome {
     pub halves_ratio: Option<f64>,
     /// Clone share of the per-iteration estimate: the fraction of one
     /// measured iteration spent cloning the shared input, for entries
-    /// whose bodies consume a fresh clone per execution (DESIGN section
-    /// 4.4). `None` for entries that do not receive a fresh clone
+    /// whose bodies consume a fresh clone per execution.
+    /// `None` for entries that do not receive a fresh clone
     /// (by-ref shared input included) and when the estimate is
     /// degenerate (`Note::TooFast`).
     /// Informational only: it never adjusts the estimate.
@@ -72,7 +72,7 @@ pub struct BenchOutcome {
     /// body. Informational only: it never adjusts the estimate.
     pub kernel_share: Option<f64>,
     /// Provenance: true when this run loaded the outcome from the
-    /// fingerprint history instead of measuring it (DESIGN section 6.4).
+    /// fingerprint history instead of measuring it.
     /// The note keeps the original measurement quality (`imprecise`,
     /// `too_fast`), so a quality warning survives a cached render; it is
     /// never persisted — every stored record was measured once.
@@ -119,12 +119,12 @@ pub struct ComparisonOutcome {
     pub confidence: f64,
     pub verdict: Verdict,
     pub mode: CompareMode,
-    /// Stop reason when `verdict` is `Inconclusive` (DESIGN section 5.3):
+    /// Stop reason when `verdict` is `Inconclusive`:
     /// the sampling cap, or the layout confirmation downgrade. `None`
     /// when no reason was recorded (a verdict other than `Inconclusive`,
     /// or a degenerate interval with no further sampling).
     pub inconclusive_reason: Option<InconclusiveReason>,
-    /// Record of the layout confirmation draw (DESIGN section 5.3):
+    /// Record of the layout confirmation draw:
     /// `None` when no confirmation was attempted (the first verdict was
     /// not a change verdict).
     pub confirmation: Option<Confirmation>,
@@ -221,8 +221,8 @@ pub enum Verdict {
     Inconclusive,
 }
 
-/// Why a comparison stopped at [`Verdict::Inconclusive`] (DESIGN section
-/// 5.3). The three call for different actions: a larger budget can help
+/// Why a comparison stopped at [`Verdict::Inconclusive`].
+/// The three call for different actions: a larger budget can help
 /// the cap, never an unconfirmed or placement-disagreement draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InconclusiveReason {
@@ -232,7 +232,7 @@ pub enum InconclusiveReason {
     /// reproduce it.
     Unconfirmed,
     /// A change verdict was downgraded: the per-copy layout effects of
-    /// a duplicated A/B pair disagreed (DESIGN section 5.3).
+    /// a duplicated A/B pair disagreed.
     Placement,
 }
 
@@ -268,7 +268,7 @@ impl From<&AbOutcome> for ConfirmDraw {
 }
 
 /// Record of the layout confirmation draw on a comparison or A/B pair
-/// outcome (DESIGN section 5.3): what happened when the change verdict
+/// outcome: what happened when the change verdict
 /// was re-measured in fresh processes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Confirmation {
@@ -321,7 +321,7 @@ pub enum CompareMode {
 }
 
 /// Result of an interleaved A/B measurement of two implementations in
-/// one process (DESIGN section 5.5). Unlike [`ComparisonOutcome`], the
+/// one process. Unlike [`ComparisonOutcome`], the
 /// two sides run at independent per-arm iteration counts, so the raw
 /// samples are normalized by their own arm's count.
 #[derive(Debug, Clone, PartialEq)]
@@ -355,8 +355,8 @@ pub struct AbOutcome {
     /// Record of the layout confirmation draw; same meaning as on
     /// [`ComparisonOutcome`].
     pub confirmation: Option<Confirmation>,
-    /// Number of layout copies the pair ran each arm at (DESIGN section
-    /// 5.3): `Some(copies)` for a duplicated draw, `None` when the pair
+    /// Number of layout copies the pair ran each arm at:
+    /// `Some(copies)` for a duplicated draw, `None` when the pair
     /// ran unduplicated.
     pub layout_copies: Option<usize>,
     /// Per-copy percent effects of a duplicated draw, one entry per

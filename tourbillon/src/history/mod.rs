@@ -1,5 +1,5 @@
-//! Persistent history façade: load/save/resume/gc and the binary cache
-//! (DESIGN section 6). Storage lives in the machine-local user cache,
+//! Persistent history façade: load/save/resume/gc and the binary cache.
+//! Storage lives in the machine-local user cache,
 //! never under `target/` or in the repo.
 
 mod fingerprint;
@@ -23,8 +23,7 @@ use crate::{
     types::{BenchOutcome, ComparisonOutcome, SampleSet, Timer},
 };
 
-/// Identity of an executable: xxh3-128 over the masked binary
-/// (DESIGN section 6.1).
+/// Identity of an executable: xxh3-128 over the masked binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint(pub u128);
 
@@ -36,8 +35,8 @@ impl Fingerprint {
     }
 }
 
-/// xxh3-128 of the canonical bench id; its hex form is the results filename
-/// (DESIGN section 6.2), so user strings never touch the filesystem.
+/// xxh3-128 of the canonical bench id; its hex form is the results filename,
+/// so user strings never touch the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BenchKey(pub u128);
 
@@ -49,7 +48,7 @@ impl BenchKey {
     }
 }
 
-/// xxh3-128 of the measurement-affecting knobs (DESIGN section 6.2). Two
+/// xxh3-128 of the measurement-affecting knobs. Two
 /// results are comparable for resume only when their `ConfigHash` matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConfigHash(pub u128);
@@ -78,7 +77,7 @@ impl EnvHash {
     }
 }
 
-/// One persisted benchmark result (DESIGN section 6.3 results file): the
+/// One persisted benchmark result (the results file): the
 /// measured outcome plus the storage fields. Raw samples are stored
 /// untrimmed so analysis knobs can be recomputed without re-measuring.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,8 +85,8 @@ pub struct StoredResult {
     pub outcome: BenchOutcome,
     /// Canonical bench id; the file itself is named by the hashed id.
     pub id: String,
-    /// Config the result was measured under; the resume check (DESIGN
-    /// section 6.4) compares it with the current `ConfigHash`.
+    /// Config the result was measured under; the resume check
+    /// compares it with the current `ConfigHash`.
     pub config_hash: ConfigHash,
     /// Tracked-environment hash (`--track-env`) of the run that measured
     /// this result; `None` when that run tracked no keys. Checked in
@@ -97,13 +96,13 @@ pub struct StoredResult {
     pub started_at: u64,
     /// Measurement wall time, ns.
     pub duration_ns: u64,
-    /// Measured timer resolution of the run, ns (DESIGN section 4.1) —
+    /// Measured timer resolution of the run, ns —
     /// persisted so the backfill of additive estimate fields reproduces
     /// the fresh run's one-tick IQR floor (`resolution / iters`).
     /// `None` on records written before the field existed.
     pub timer_resolution_ns: Option<u64>,
-    /// Clock the samples were measured on (`wall` or `cpu`, DESIGN
-    /// section 4.1): a loaded comparison refuses to pair samples of one
+    /// Clock the samples were measured on (`wall` or `cpu`):
+    /// a loaded comparison refuses to pair samples of one
     /// clock with the other. Defaults to `Wall` on records written
     /// before the field existed.
     pub timer: Timer,
@@ -144,7 +143,7 @@ impl StoredResult {
         self
     }
 
-    /// Pinned consumption contract (DESIGN section 8): a loaded result
+    /// Pinned consumption contract: a loaded result
     /// keeps its original note (`imprecise`, `too_fast` — the quality
     /// warning must survive a cached render) and flags
     /// `BenchOutcome::cached`, the separate provenance marker.
@@ -165,7 +164,7 @@ pub struct StoredComparison {
 }
 
 /// Run metadata persisted as `meta.json`; informational only, never part
-/// of any key (DESIGN section 6.3). Toolchain and host facts are
+/// of any key. Toolchain and host facts are
 /// best-effort: the caller passes what it can observe.
 #[derive(Debug, Clone)]
 pub struct RunMeta {
@@ -194,8 +193,8 @@ pub struct RunMeta {
     /// knob itself is hashed into `config_hash`, the annotation travels
     /// here so an archived run says what its numbers mean.
     pub timer: Timer,
-    /// Measured timer resolution, ns — a host fact of the measurement
-    /// (DESIGN section 4.1), never part of any key: results hashed from
+    /// Measured timer resolution, ns — a host fact of the measurement,
+    /// never part of any key: results hashed from
     /// the requested knobs stay comparable while the effective slice a
     /// coarse clock raises differs from the requested one.
     pub timer_resolution_ns: u64,
@@ -203,8 +202,8 @@ pub struct RunMeta {
     /// the clock floor on a coarse machine. Informational host fact,
     /// never part of any key.
     pub effective_slice_ns: u64,
-    /// Environment warnings from the run-start census (DESIGN section
-    /// 3.1), e.g. an active CPU frequency scaling policy. Informational
+    /// Environment warnings from the run-start census, e.g. an active
+    /// CPU frequency scaling policy. Informational
     /// only: absent (empty) on a quiet machine and on non-Linux.
     pub environment_warnings: Vec<String>,
     /// Rows served from cache this run; `None` while the run is in
@@ -220,7 +219,7 @@ pub struct RunMeta {
     pub git: Option<GitFacts>,
 }
 
-/// Best-effort git checkout annotation of a run (DESIGN section 6.3):
+/// Best-effort git checkout annotation of a run:
 /// the checked-out branch and commit id, informational only, never part
 /// of any key. Computed by the caller from the workspace root and
 /// persisted with the run.
@@ -250,7 +249,7 @@ pub struct RunSummary {
     pub argv: Vec<String>,
 }
 
-/// Newest cached executables kept by [`History::gc`] (DESIGN section 6.5).
+/// Newest cached executables kept by [`History::gc`].
 pub const DEFAULT_KEEP_BINS: usize = 8;
 
 /// Handle to the workspace-scoped history store.
@@ -268,8 +267,8 @@ pub struct History {
 /// `LOCALAPPDATA` on Windows, else `XDG_CACHE_HOME`, else
 /// `~/Library/Caches` on macOS and `~/.cache` elsewhere. A cache
 /// created on another machine is refused: timing results are machine
-/// state, so the marker's host identity gates every reuse (DESIGN
-/// section 2 non-goals — the cross-machine refusal).
+/// state, so the marker's host identity gates every reuse
+/// (the cross-machine refusal).
 pub fn open(workspace: Option<PathBuf>) -> io::Result<History> {
     let cache = user_cache_dir().ok_or_else(|| {
         io::Error::other("no user cache directory: set LOCALAPPDATA, XDG_CACHE_HOME, or HOME")
@@ -326,7 +325,7 @@ fn open_at(cache_root: &Path, workspace: Option<PathBuf>) -> io::Result<History>
         root,
         warned: Mutex::new(HashSet::new()),
     };
-    // Audit record, written once per workspace (DESIGN section 6.3). A
+    // Audit record, written once per workspace. A
     // marker from another machine refuses the whole store — the run
     // degrades to stateless with a warning instead of silently reusing
     // another machine's timings; a marker written before host ids
@@ -346,7 +345,7 @@ fn open_at(cache_root: &Path, workspace: Option<PathBuf>) -> io::Result<History>
     Ok(history)
 }
 
-/// Enforce the workspace marker's host identity (DESIGN section 6.3):
+/// Enforce the workspace marker's host identity:
 /// a marker recording a different host refuses the store; a marker
 /// written before host ids existed is adopted (the field is added, the
 /// other fields preserved); a missing marker passes and the caller
@@ -376,7 +375,7 @@ impl History {
     }
 
     /// Load a persisted result; `None` when absent, corrupt, or of an
-    /// unknown schema version (DESIGN section 6.4). A present-but-unusable
+    /// unknown schema version. A present-but-unusable
     /// file warns once per process — corrupt JSON, a newer schema
     /// version, or fields that cannot describe a real measurement
     /// (`iters == 0`, empty samples) — and the bench re-measures; a
@@ -427,7 +426,7 @@ impl History {
     }
 
     /// Persist one benchmark result immediately after it is measured, so
-    /// interrupted runs resume (DESIGN section 6.4).
+    /// interrupted runs resume.
     pub fn save_result(
         &self,
         fp: &Fingerprint,
@@ -450,8 +449,8 @@ impl History {
         )
     }
 
-    /// Cache the measured executable for replay interleave (DESIGN
-    /// section 6.3). A copy already present under `fp` is reused: the
+    /// Cache the measured executable for replay interleave.
+    /// A copy already present under `fp` is reused: the
     /// fingerprint is the content identity, so a fully-cached run costs
     /// no large-file I/O. A fresh copy lands in a temp file whose masked
     /// hash is verified against `fp` before installation — a binary
@@ -494,8 +493,8 @@ impl History {
         }
     }
 
-    /// Cached executable of a run for replay interleave (DESIGN section
-    /// 6.6); `None` when the copy is absent (gc'd, oversized, or never
+    /// Cached executable of a run for replay interleave;
+    /// `None` when the copy is absent (gc'd, oversized, or never
     /// cached), which selects the loaded cross-session comparison.
     #[must_use]
     pub fn cached_executable(&self, fp: &Fingerprint) -> Option<PathBuf> {
@@ -534,7 +533,7 @@ impl History {
             .is_ok_and(|mut entries| entries.next().is_some())
     }
 
-    /// Resolve `--compare <fp-prefix|latest>` (DESIGN section 6.6).
+    /// Resolve `--compare <fp-prefix|latest>`.
     /// `latest` picks the run with the newest session end among runs that
     /// have a `meta.json`; a hex prefix must match exactly one run or the
     /// error lists the candidates.
@@ -577,7 +576,7 @@ impl History {
     }
 
     /// Every recorded run of the workspace, newest `latest` rank first
-    /// (the `--log` view, DESIGN section 6.6 browsing): one entry per run
+    /// (the `--log` view): one entry per run
     /// directory with a readable `meta.json`.
     #[must_use]
     pub fn run_summaries(&self) -> Vec<RunSummary> {
@@ -626,7 +625,7 @@ impl History {
     }
 
     /// Prune cached executable copies (`runs/<fp>/bin/`), keeping the
-    /// newest `keep_bins` (DESIGN section 6.5); ordering uses the cached
+    /// newest `keep_bins`; ordering uses the cached
     /// executable's mtime. Corrupt or unreadable entries are skipped
     /// silently. Deletion goes through a tombstone rename, so a
     /// concurrent run that already resolved the bin path sees either
@@ -682,7 +681,7 @@ impl History {
         pruned
     }
 
-    /// Acquire the workspace's measurement lock (DESIGN section 6.5): one
+    /// Acquire the workspace's measurement lock: one
     /// run measures at a time per workspace, so concurrent `cargo bench`
     /// invocations cannot contaminate each other's numbers or fight over
     /// the same result files. Advisory by design: a held lock never
@@ -774,7 +773,7 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
-/// Guard of the workspace measurement lock (DESIGN section 6.5): removes
+/// Guard of the workspace measurement lock: removes
 /// the lock file on drop. A crash leaves it behind, where the stale-pid
 /// reclaim of [`History::try_acquire_measure_lock`] picks it up.
 #[must_use = "dropping the guard immediately releases the measurement lock"]
@@ -835,7 +834,7 @@ fn user_cache_dir() -> Option<PathBuf> {
     Some(if cfg!(target_os = "macos") { home.join("Library/Caches") } else { home.join(".cache") })
 }
 
-/// Stable identity of the measuring machine (DESIGN section 6.3): OS,
+/// Stable identity of the measuring machine: OS,
 /// arch, hostname, and CPU model, each best-effort. Stable across reboots
 /// — a reboot must not invalidate a machine's own history — and distinct
 /// between machines, so a cache directory shared across hosts (NFS,
@@ -907,13 +906,13 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Write one JSON document atomically (DESIGN section 6.3).
+/// Write one JSON document atomically.
 fn write_json_atomic(path: &Path, value: &serde_json::Value) -> io::Result<()> {
     write_bytes_atomic(path, &serde_json::to_vec_pretty(value)?)
 }
 
 /// Temp file in the destination directory, then rename over the
-/// destination (DESIGN section 6.3). A process crash at any point leaves
+/// destination. A process crash at any point leaves
 /// either the old file or a complete new one (rename atomicity — the
 /// files are not fsynced, so a power loss may lose both; crash-durability
 /// would cost a sync per result write for a cache that re-measures on
@@ -1237,7 +1236,7 @@ mod tests {
             .expect("save result");
         let loaded = history.load_result(&fp, &key).expect("load result");
         assert_eq!(loaded, stored);
-        // Resume semantics (DESIGN section 6.4): a matching config_hash
+        // Resume semantics: a matching config_hash
         // loads back, and the pinned consumption contract flags the
         // cached provenance while preserving the note.
         assert_eq!(loaded.config_hash, stored.config_hash);

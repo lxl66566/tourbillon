@@ -1,5 +1,4 @@
-//! K-address arm duplication for A/B pairs (DESIGN sections 5.3 and
-//! 5.5).
+//! K-address arm duplication for A/B pairs.
 //!
 //! A component of the two bodies' placement is fixed at link time —
 //! loop alignment, instruction-cache sets, predictor aliasing — so it
@@ -40,7 +39,7 @@ pub const MAX_LAYOUT_COPIES: usize = 8;
 const _: () = assert!(MAX_LAYOUT_COPIES == 8);
 
 /// Internal environment key selecting the layout copy a spawned worker
-/// serves (DESIGN section 5.3): the redraw spawn sites set it to one
+/// serves: the redraw spawn sites set it to one
 /// copy index, so a worker process serves that copy of a duplicated arm.
 /// The `__TOURBILLON_` prefix is reserved for the harness and rejected
 /// by `--worker-env`. Unset, malformed, or out of range: the plain,

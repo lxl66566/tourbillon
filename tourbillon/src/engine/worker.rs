@@ -1,4 +1,4 @@
-//! Line-JSON worker RPC of the comparison engine (DESIGN section 5.1).
+//! Line-JSON worker RPC of the comparison engine.
 
 use std::{
     fmt,
@@ -30,7 +30,7 @@ pub const WORKER_ARG: &str = "__tourbillon-worker";
 /// Line-JSON protocol version, exchanged in both directions at startup.
 /// Version 2 added the canonical bench id to the `hello` handshake: each
 /// side verifies it, so a plan index can never silently address the
-/// wrong bench body (DESIGN section 5.1). Version 3 token-frames every
+/// wrong bench body. Version 3 token-frames every
 /// protocol line (see [`Frame`]): only framed lines carry commands and
 /// replies, so stray worker output can never corrupt the channel. A
 /// version mismatch selects the loaded fallback, never an unverified
@@ -231,7 +231,7 @@ pub fn worker_read_timeout(cfg: &MeasureConfig) -> Duration {
     READ_TIMEOUT_FLOOR.max(Duration::from_nanos(scaled_ns))
 }
 
-/// RPC message discriminants (DESIGN section 5.1). Plain strings on the
+/// RPC message discriminants. Plain strings on the
 /// wire; the enum keeps command dispatch exhaustive at compile time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Msg {
@@ -309,7 +309,7 @@ impl Worker {
     /// `pad_len` additionally applies the per-draw layout pad (see
     /// [`LayoutPadRng`]) — both workers of a draw pass the same length;
     /// `arm_copy` selects the layout copy of a duplicated A/B pair arm the
-    /// child serves (DESIGN section 5.3) — `None` serves the plain body,
+    /// child serves — `None` serves the plain body,
     /// and the two workers of an unduplicated draw pass the same `None`.
     /// `read_timeout` bounds each reply wait (see [`worker_read_timeout`]).
     pub fn spawn(
@@ -942,7 +942,7 @@ mod tests {
         assert_eq!(kind(&replies[0]), "hello");
         assert_eq!(replies[0]["version"], 3);
         // The hello reply identifies the served bench, so the parent can
-        // verify the pairing (DESIGN section 5.1).
+        // verify the pairing.
         assert_eq!(replies[0]["bench_id"], "prog");
         assert_eq!(kind(&replies[1]), "probe_result");
         // A no-op body reports sub-microsecond timings, so the probe

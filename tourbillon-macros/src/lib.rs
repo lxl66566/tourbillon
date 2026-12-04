@@ -1,4 +1,4 @@
-//! Attribute macros for tourbillon (DESIGN section 10).
+//! Attribute macros for tourbillon.
 //!
 //! Generated code references the runtime crate through absolute
 //! `::tourbillon` paths: a rename of the `tourbillon` dependency is not

@@ -1,5 +1,5 @@
 //! Redirection of the process's standard streams away from the bench
-//! bodies' reach (DESIGN section 5.1): the worker RPC rides the worker's
+//! bodies' reach: the worker RPC rides the worker's
 //! real stdin/stdout, and a body's own I/O must never reach that channel;
 //! solo runs must keep stdout a single report document. Both are one
 //! primitive: duplicate the original stream for private use, then point

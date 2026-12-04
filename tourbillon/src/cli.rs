@@ -329,7 +329,7 @@ impl Default for Cli {
 }
 
 impl Cli {
-    /// Measurement-affecting knobs (DESIGN section 6.2): the inputs of the
+    /// Measurement-affecting knobs: the inputs of the
     /// history `config_hash`. Analysis-only knobs are excluded. The clock
     /// granularity is left at 0 here; the run start measures it and fills
     /// `timer_resolution_ns` (and, on a coarse clock, the default slice)
@@ -670,7 +670,7 @@ fn parse_pct(flag: &str, raw: &str, zero: bool) -> Result<f64, Error> {
 /// Parse a duration like `10ms`, `5s`, `1.5s`, `100us`, or a plain number
 /// (seconds). NaN, infinities, non-positive, and out-of-range values are
 /// rejected with a friendly error; `Duration::from_secs_f64` panics are
-/// forbidden (DESIGN section 9), so `try_from_secs_f64` is used.
+/// forbidden, so `try_from_secs_f64` is used.
 fn parse_duration(flag: &str, raw: &str) -> Result<Duration, Error> {
     let numeric = |c: char| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E');
     let split = raw.find(|c: char| !numeric(c)).unwrap_or(raw.len());

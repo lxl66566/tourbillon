@@ -1,10 +1,10 @@
-//! Sequential sampling for a single benchmark (DESIGN section 4).
+//! Sequential sampling for a single benchmark.
 //!
 //! The timing loop lives in the harness: the erased bench body `f` is
 //! invoked `iters` times per sample and everything the body does is
 //! measured. Bench bodies must not be optimized away; the macro layer
-//! wraps inputs and outputs in `black_box` at the boundary (DESIGN section
-//! 10). No `black_box` is needed here, the `dyn FnMut` closure boundary
+//! wraps inputs and outputs in `black_box` at the boundary.
+//! No `black_box` is needed here, the `dyn FnMut` closure boundary
 //! already defeats inlining for typical bodies.
 
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use crate::types::{
 /// for which the t-distribution is meaningful.
 pub(super) const BATCH_LEN: usize = 4;
 
-/// Hard cap on sample count (DESIGN section 4.2).
+/// Hard cap on sample count.
 const MAX_SAMPLES: usize = 100_000;
 
 /// Tukey trimming on the per-iteration samples engages only above this
@@ -28,14 +28,14 @@ const MAX_SAMPLES: usize = 100_000;
 /// uses the raw samples.
 const TRIM_MIN_SAMPLES: usize = 16;
 
-/// Iteration-count ceiling for the clone-cost probe (DESIGN section 4.4):
+/// Iteration-count ceiling for the clone-cost probe:
 /// a clone below timer resolution drives the doubling search to its own
 /// saturation point, and one capped batch still resolves per-clone
 /// nanoseconds from a sample of at most `slice_ns` scale.
 const CLONE_COST_ITERS_CAP: u64 = 10_000_000;
 
 /// Measure one benchmark solo: probe, then batched sampling under the
-/// sequential stopping rules (DESIGN sections 4.1-4.2).
+/// sequential stopping rules.
 ///
 /// `meta` is reserved for per-bench diagnostics; it does not affect the
 /// measurement.
@@ -44,7 +44,7 @@ pub(super) fn sample(_meta: &BenchMeta, f: BenchFn<'_>, cfg: &MeasureConfig) -> 
     let measure = |iters: u64| super::time_n(cfg.timer, iters, f);
     run(measure, cfg)
 }
-/// Per-call cost of one shared-input clone (DESIGN section 4.4): the
+/// Per-call cost of one shared-input clone: the
 /// same probe machinery as a solo run sizes a batch of clones against
 /// `slice_ns`, then one batch of `BATCH_LEN` samples feeds the per-clone
 /// median. One call of `f` must perform exactly one clone (and drop) of

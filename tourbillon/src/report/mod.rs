@@ -234,7 +234,7 @@ fn note_present(outcome: &BenchOutcome, share_threshold: f64) -> bool {
             .is_some_and(|ratio| (ratio - 1.0).abs() >= DRIFT_NOTE_THRESHOLD)
 }
 
-/// Verdict cell for the compare and pair tables (DESIGN section 5.3):
+/// Verdict cell for the compare and pair tables:
 /// the verdict word plus separate annotation spans — the `inconclusive`
 /// stop reason (the cap and a failed layout confirmation call for
 /// different actions) and a failed-confirmation marker. The
@@ -285,7 +285,7 @@ fn delta_percent_ci(comparison: &ComparisonOutcome) -> String {
 }
 
 /// [`delta_percent_ci`] over the raw fields, shared by comparison records
-/// and A/B pair records (same diff/pct/ci conventions, DESIGN 5.5).
+/// and A/B pair records (same diff/pct/ci conventions).
 fn delta_pct_ci(diff_mean: f64, pct: f64, ci: (f64, f64)) -> String {
     let base = (diff_mean * 100.0 / pct).abs();
     if !base.is_finite() || base == 0.0 {
@@ -924,7 +924,7 @@ fn compare_table(rows: &[CompareRow], baseline_label: &str, opts: TableOpts) -> 
     (table, cross_session)
 }
 
-/// Render the A/B pair section (DESIGN section 5.5): one row per pair —
+/// Render the A/B pair section: one row per pair —
 /// the candidate arm's interleaved time/iter with its CI, the ratio
 /// against the baseline arm with a CI bracket, the verdict, and the pair
 /// count. Pairs are their own table below the solo or comparison table
@@ -1033,7 +1033,7 @@ fn ab_table(rows: &[(BenchMeta, AbOutcome)]) -> Table {
             );
             // A duplicated pair whose per-copy effects exceed the
             // magnitude tolerance appends the copy range to the delta
-            // cell (DESIGN 5.3): the spread is the visible face of the
+            // cell: the spread is the visible face of the
             // placement disagreement behind a placement verdict.
             let copy_note = outcome
                 .copy_pcts

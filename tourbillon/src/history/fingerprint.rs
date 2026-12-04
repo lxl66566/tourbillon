@@ -1,5 +1,4 @@
-//! Normalized self-hash of the running executable, plus the derived keys
-//! (DESIGN sections 6.1-6.2).
+//! Normalized self-hash of the running executable, plus the derived keys.
 
 use std::{hash::Hasher, io, path::Path};
 
@@ -22,14 +21,14 @@ pub fn hash_executable(exe: &Path) -> io::Result<Fingerprint> {
     Ok(Fingerprint(xxh3_128(&bytes)))
 }
 
-/// xxh3-128 of the canonical bench id; its hex form is the results filename
-/// (DESIGN section 6.2), so user strings never touch the filesystem.
+/// xxh3-128 of the canonical bench id; its hex form is the results filename,
+/// so user strings never touch the filesystem.
 #[must_use]
 pub fn bench_key(id: &str) -> BenchKey {
     BenchKey(xxh3_128(id.as_bytes()))
 }
 
-/// xxh3-128 over the measurement-affecting knobs (DESIGN section 6.2).
+/// xxh3-128 over the measurement-affecting knobs.
 /// Floats are hashed as bit patterns, not values, so the hash is exact:
 /// `0.02` hashes identically across platforms and `NaN` payloads cannot
 /// alias real configurations. Analysis-only knobs are excluded. The

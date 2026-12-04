@@ -53,17 +53,10 @@ const CONFIRM_BUDGET_DIVISOR: u64 = 4;
 /// the first draw's wall time in the confirmation budget: every redraw
 /// spawns its workers fresh — exec, dynamic linking, plan construction
 /// and the hello handshake — before the first sample, whatever the arms
-/// measure. Measured on 2026-12-05 on an idle Linux machine (32 cores)
-/// as the median over nine repetitions of spawn plus handshake plus the
-/// priming `run(1)` of the 16 workers of an eight-copy redraw: 1.4-1.8
-/// ms per copy for the release example binary (a nanosecond body and a
-/// 250 µs body alike) and 1.8-2.3 ms for the unoptimized e2e binary.
-/// The floor sits about ten times above that to hold on the CI
-/// platforms, where process creation is several times slower than on
-/// Linux (most of all on Windows) and slower again under load; at that
-/// margin a redraw's real spawn cost stays under the projection while
-/// eight copies add 120 ms per draw, so under a 2 s cap a first draw up
-/// to about 380 ms still confirms.
+/// measure. Measured at about 1-2 ms per copy on Linux (repeated
+/// eight-copy redraws, release and unoptimized binaries alike); held
+/// roughly ten times above that because CI platforms create processes
+/// several times slower (most of all on Windows).
 const SPAWN_FLOOR_NS: u64 = 15_000_000;
 
 /// Magnitude tolerance of the confirmation: the two draws agree when

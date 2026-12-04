@@ -162,10 +162,10 @@ pub struct BenchSpec {
     /// Optional per-iteration work volume for throughput reporting.
     pub throughput: Option<Throughput>,
     runner: Box<dyn FnOnce() -> Body>,
-    /// Clone probe of a cloning shared-input entry (DESIGN section 4.4):
-    /// the start thunk joins the built input, and one call of the
-    /// returned body performs exactly one clone (and drop) of it. `None`
-    /// for every other entry, by-ref shared input included.
+    /// Clone probe of a cloning shared-input entry: the start thunk joins
+    /// the built input, and one call of the returned body performs exactly
+    /// one clone (and drop) of it. `None` for every other entry, by-ref
+    /// shared input included.
     clone_probe: Option<StartBody>,
     /// Per-bench sample floor: keeps the sampling loop running past a
     /// misleadingly tight CI on a multimodal body (see
@@ -194,20 +194,16 @@ impl BenchSpec {
     }
 
     /// Set this bench's floor on collected samples before the sequential
-    /// precision rule may stop the sampling loop. A workload whose draws
-    /// can land in distinct modes (bimodal channels, allocator warm-up)
-    /// otherwise stops on whichever mode the first draws hit — that mode
-    /// is itself stable, so 4-8 samples meet the precision target and
-    /// the loop ends with a misleadingly tight CI before the other modes
-    /// are ever sampled. The floor keeps the loop sampling toward them;
-    /// it costs wall time on every well-behaved run, so raising it above
-    /// the CLI's default floor is the author's opt-in. The floor only
-    /// raises the effective floor: 0 leaves it at the CLI's value, so
-    /// disabling entirely is the CLI's `--min-samples 0`. Combines with
-    /// the CLI `--min-samples` floor by maximum, and rides the binary
-    /// fingerprint: changing it rebuilds and re-fingerprints the binary,
-    /// so no `config_hash` churn. The cap is not floored — the loop
-    /// still exits `imprecise` when the budget runs out under the floor.
+    /// precision rule may stop the sampling loop. A multimodal body
+    /// (bimodal channels, allocator warm-up) otherwise stops on whichever
+    /// mode the first draws hit, ending with a misleadingly tight CI
+    /// before the other modes are sampled. The floor costs wall time on
+    /// every well-behaved run, so raising it above the CLI's default is
+    /// the author's opt-in. Combines with the CLI `--min-samples` floor
+    /// by maximum, and rides the binary fingerprint instead of the
+    /// `config_hash`. The cap is not floored — the loop still exits
+    /// `imprecise` when the budget runs out under the floor; disabling
+    /// entirely is the CLI's `--min-samples 0`.
     #[must_use]
     pub fn min_samples(mut self, samples: usize) -> Self {
         self.min_samples = Some(samples);
@@ -255,7 +251,7 @@ pub fn bench_fn(id: &str, f: impl FnMut() + 'static) -> BenchSpec {
 /// the input in place need a fresh clone per execution and belong in
 /// [`bench_with_setup_mut`] (the clone is then part of the honest
 /// measurement, and the entry carries a clone probe so the run reports
-/// the clone's share of the per-iteration estimate, DESIGN section 4.4);
+/// the clone's share of the per-iteration estimate);
 /// read-only bodies belong here, so the clone cost, memory traffic, and
 /// allocator walk never enter the measurement.
 pub fn bench_with_setup<I>(
@@ -329,10 +325,10 @@ impl RegistryBuilder {
         self
     }
 
-    /// Register one A/B pair (DESIGN section 5.5). The pair expands into
-    /// the two solo arm benches (`<id>/candidate`, `<id>/baseline`, or
-    /// the pair's custom arm names) plus the interleaved pair
-    /// measurement reported under `id`.
+    /// Register one A/B pair. The pair expands into the two solo arm
+    /// benches (`<id>/candidate`, `<id>/baseline`, or the pair's custom
+    /// arm names) plus the interleaved pair measurement reported under
+    /// `id`.
     #[must_use]
     pub fn ab_pair(mut self, spec: AbPairSpec) -> Self {
         self.pairs.push(spec);
@@ -340,8 +336,8 @@ impl RegistryBuilder {
     }
 }
 
-/// Lazily built input shared by all entries of one A/B pair (DESIGN
-/// section 5.5): the first entry to start runs `setup` once; by-value
+/// Lazily built input shared by all entries of one A/B pair: the first
+/// entry to start runs `setup` once; by-value
 /// entries then clone the built value per execution, by-ref entries
 /// borrow it, so both arms provably consume identical input bytes even
 /// when `setup` is expensive.
@@ -406,16 +402,16 @@ pub struct AbPairSpec {
     pub throughput: Option<Throughput>,
     candidate: StartBody,
     baseline: StartBody,
-    /// Clone probes of the two arms (DESIGN section 4.4). Both arms
-    /// clone the same shared input, so the probes measure the same
-    /// clone; each arm reports its own share against its own estimate.
-    /// By-ref arms clone nothing, so they carry no probe.
+    /// Clone probes of the two arms. Both arms clone the same shared
+    /// input, so the probes measure the same clone; each arm reports its
+    /// own share against its own estimate. By-ref arms clone nothing, so
+    /// they carry no probe.
     candidate_probe: Option<StartBody>,
     baseline_probe: Option<StartBody>,
     pair: StartPair,
-    /// Explicit layout-copy count of this pair (DESIGN section 5.3):
-    /// `None` follows the CLI default (`--layout-copies`), `Some(0)`
-    /// disables duplication, `Some(k)` duplicates at `k` addresses.
+    /// Explicit layout-copy count of this pair: `None` follows the CLI
+    /// default (`--layout-copies`), `Some(0)` disables duplication,
+    /// `Some(k)` duplicates at `k` addresses.
     layout_copies: Option<usize>,
     /// Explicit floor on collected pairs: keeps the pair loop sampling
     /// past a misleadingly tight CI on a multimodal body (see
@@ -454,9 +450,9 @@ impl AbPairSpec {
         self
     }
 
-    /// Set the number of layout copies this pair measures each arm at
-    /// (DESIGN section 5.3): both arms are compiled into `copies`
-    /// physically distinct code copies, and one pair draw measures pair
+    /// Set the number of layout copies this pair measures each arm at:
+    /// both arms are compiled into `copies` physically distinct code
+    /// copies, and one pair draw measures pair
     /// `i` at copy `i % copies` of both arms, so the verdict samples the
     /// placement component fixed at link time. `0` disables duplication
     /// for this pair; an unset pair follows the CLI default
@@ -478,17 +474,15 @@ impl AbPairSpec {
     }
 
     /// Set this pair's floor on collected pairs before the sequential
-    /// stopping rules may stop the pair loop. A pair whose draws can
-    /// land in distinct modes of a multimodal body otherwise settles a
-    /// verdict on whichever mode the first pairs hit — that mode is
-    /// stable, so 4-8 pairs meet the CI rules and the loop ends without
-    /// the other mode ever sampled. The floor keeps the loop pairing
-    /// toward the other modes; it scales the pair's cost linearly and
-    /// buys evidence, never a guaranteed mode hit, so it is the
-    /// author's opt-in. Combines with the CLI `--min-samples` floor by
-    /// maximum and rides the binary fingerprint. The cap is not
-    /// floored — the loop still exits `inconclusive (cap)` when the
-    /// budget runs out under the floor.
+    /// stopping rules may stop the pair loop. A multimodal body
+    /// otherwise settles a verdict on whichever mode the first pairs hit,
+    /// ending with a misleadingly tight CI before the other modes are
+    /// sampled. The floor scales the pair's cost linearly and buys
+    /// evidence, never a guaranteed mode hit, so it is the author's
+    /// opt-in. Combines with the CLI `--min-samples` floor by maximum and
+    /// rides the binary fingerprint. The cap is not floored — the loop
+    /// still exits `inconclusive (cap)` when the budget runs out under
+    /// the floor.
     #[must_use]
     pub fn min_pairs(mut self, pairs: usize) -> Self {
         self.min_pairs = Some(pairs);
@@ -566,8 +560,7 @@ where
 /// Start thunk of one arm: builds the plain body when no layout copy is
 /// requested (solo runs, pairs running unduplicated), else the requested
 /// copy — the confirmation-redraw spawn sites set the copy key so a
-/// worker process serves one fixed copy of a duplicated arm (DESIGN
-/// section 5.3).
+/// worker process serves one fixed copy of a duplicated arm.
 fn arm_start<I, F>(input: Arc<SharedInput<I>>, f: Arc<F>) -> StartBody
 where
     I: 'static,
@@ -608,7 +601,7 @@ where
 }
 
 /// Start thunk of the interleaved pair measurement: builds both arms'
-/// bodies for a sweep of `copies` layout addresses (DESIGN section 5.3),
+/// bodies for a sweep of `copies` layout addresses,
 /// one plain body per arm when the pair runs unduplicated. Both arms
 /// share one input build.
 fn pair_start<I, FC, FB>(input: Arc<SharedInput<I>>, cand: Arc<FC>, base: Arc<FB>) -> StartPair
@@ -719,10 +712,9 @@ where
     })
 }
 
-/// Clone-probe start thunk for one shared input (DESIGN section 4.4):
-/// joins the built input at entry start, then performs exactly one
-/// clone (and drop) of it per call, mirroring the per-execution clone
-/// the timed body performs.
+/// Clone-probe start thunk for one shared input: joins the built input
+/// at entry start, then performs exactly one clone (and drop) of it per
+/// call, mirroring the per-execution clone the timed body performs.
 fn clone_probe_start<I>(input: Arc<SharedInput<I>>) -> StartBody
 where
     I: Clone + 'static,
@@ -733,8 +725,8 @@ where
     })
 }
 
-/// Register an A/B pair of two implementations of the same workload
-/// (DESIGN section 5.5). `setup` builds the shared input once, lazily,
+/// Register an A/B pair of two implementations of the same workload.
+/// `setup` builds the shared input once, lazily,
 /// outside every timing loop; `candidate` and `baseline` each receive a
 /// `black_box`ed reference to the same built value per execution, so
 /// both arms provably consume identical input bytes, nothing is cloned
@@ -901,7 +893,7 @@ pub fn main() {
     std::process::exit(run(None));
 }
 
-/// [`main`] with programmatically registered benchmarks appended after the
+/// [`fn@main`] with programmatically registered benchmarks appended after the
 /// statically registered ones. The builder must produce the same benches
 /// and pairs on every run: worker subprocesses re-execute the same entry
 /// point and rely on identical plan indexes.
@@ -955,7 +947,7 @@ impl DeferredThroughput {
     }
 }
 
-/// One planned A/B pair (DESIGN section 5.5): the pair's own identity, the
+/// One planned A/B pair: the pair's own identity, the
 /// two arm identities (ordinary planned benches, measured and cached like
 /// any other), and the start thunk building both arms' bodies for the
 /// interleaved measurement. The pair itself is not worker-addressable: it
@@ -965,8 +957,8 @@ struct PlannedAbPair {
     candidate: BenchMeta,
     baseline: BenchMeta,
     start: StartPair,
-    /// Explicit layout-copy count of the pair (DESIGN section 5.3);
-    /// `None` follows the CLI default.
+    /// Explicit layout-copy count of the pair; `None` follows the CLI
+    /// default.
     layout_copies: Option<usize>,
     /// Explicit floor on collected pairs (see [`AbPairSpec::min_pairs`]).
     min_pairs: Option<usize>,
@@ -975,7 +967,7 @@ struct PlannedAbPair {
 }
 
 /// Dispatch the process: worker mode first (hidden argv marker), then the
-/// normal run. Returns the process exit code (DESIGN section 9): 0 normal,
+/// normal run. Returns the process exit code: 0 normal,
 /// 1 when any comparison regressed, 2 on usage/IO errors.
 fn run(builder: Option<RegistryBuilder>) -> i32 {
     let mut argv = std::env::args().skip(1);
@@ -1049,8 +1041,8 @@ fn run(builder: Option<RegistryBuilder>) -> i32 {
     run_benches(&cli, benches, pairs)
 }
 
-/// Worker mode: serve a single benchmark over the compare RPC (DESIGN
-/// section 5.1). `index` addresses the full, unfiltered plan, so parent and
+/// Worker mode: serve a single benchmark over the compare RPC.
+/// `index` addresses the full, unfiltered plan, so parent and
 /// worker agree without sharing CLI state. The plan holds benches only:
 /// A/B pairs are not worker-addressable, though their arm benches are.
 fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
@@ -1077,16 +1069,15 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
         }),
         Err(_) => engine::Timer::Wall,
     };
-    // Body I/O isolation, before any body code can run (DESIGN section
-    // 5.1): the real stdin/stdout — the parent's RPC pipes — are
-    // duplicated for the protocol, stdin points at the null device and
-    // stdout at stderr. A bench body that prints reaches the user on
-    // stderr instead of corrupting the channel, and one that reads stdin
-    // sees EOF instead of consuming `probe`/`run` commands or
-    // deadlocking on the global stdin lock. The frame token passed by
-    // the parent (engine `Frame`) keeps stray output on the channel
-    // itself — code that ran before this entry point — from being parsed
-    // as protocol either.
+    // Body I/O isolation, before any body code can run: the real
+    // stdin/stdout — the parent's RPC pipes — are duplicated for the
+    // protocol, stdin points at the null device and stdout at stderr.
+    // A bench body that prints reaches the user on stderr instead of
+    // corrupting the channel, and one that reads stdin sees EOF instead
+    // of consuming `probe`/`run` commands or deadlocking on the global
+    // stdin lock. The frame token passed by the parent (engine `Frame`)
+    // keeps stray output on the channel itself — code that ran before
+    // this entry point — from being parsed as protocol either.
     let frame = engine::Frame::from_env();
     let isolated = stdio::isolate_worker_stdio();
     let mut body = (bench.start)();
@@ -1123,14 +1114,13 @@ fn run_worker(index: Option<&str>, builder: Option<RegistryBuilder>) -> i32 {
     }
 }
 
-/// The full run plan (DESIGN section 3): all benchmarks in dispatch order —
+/// The full run plan: all benchmarks in dispatch order —
 /// statically registered entries first, then programmatic ones, then the
 /// arm benches of the registered A/B pairs (candidate before baseline) —
 /// plus the A/B pairs themselves. The order is deterministic for a given
 /// binary and builder, so parent and worker processes agree on plan
 /// indexes. Pair ids are not part of the bench plan: the recorded plan is
-/// the worker-addressable surface, which pairs never are (DESIGN sections
-/// 5.5 and 6.3).
+/// the worker-addressable surface, which pairs never are.
 fn plan(builder: Option<RegistryBuilder>) -> (Vec<PlannedBench>, Vec<PlannedAbPair>) {
     // Registry entries carry a deferred throughput thunk: the plan's
     // meta holds the identity only, and the dispatch layer resolves
@@ -1270,7 +1260,7 @@ fn order_for_report(rows: &mut [BenchRow], ab_rows: &mut [(BenchMeta, AbOutcome)
     ab_rows.sort_by(|a, b| a.0.group.cmp(&b.0.group).then_with(|| a.0.id.cmp(&b.0.id)));
 }
 
-/// Run document metadata (DESIGN 7.2): the same best-effort annotations
+/// Run document metadata: the same best-effort annotations
 /// as `meta.json`, plus the resolved and user-facing baseline labels of
 /// a compare run. All informational; none participates in any key.
 fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
@@ -1302,7 +1292,7 @@ fn json_run_info(inputs: RunInfoInputs<'_>, cli: &cli::Cli) -> json::RunInfo {
     }
 }
 
-/// Report a fatal error and produce exit code 2 (DESIGN section 9).
+/// Report a fatal error and produce exit code 2.
 fn report_fatal(err: &Error, color: cli::ColorMode) -> i32 {
     let _ = report::report_error(&mut std::io::stderr(), err, color);
     2
@@ -1350,7 +1340,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         );
     }
 
-    // Run-start environment census (DESIGN section 3.1): one warning line
+    // Run-start environment census: one warning line
     // per unstable CPU frequency policy, once per run, on stderr; the
     // warnings also persist with the run (meta.json, run document).
     let env_warnings = environment::collect();
@@ -1360,11 +1350,10 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     let resolution_ns = engine::measure_resolution(cli.timer);
     let cfg = run_measure_config(cli, resolution_ns);
-    // The cache key hashes the knobs the user requested (DESIGN section
-    // 6.2): the effective slice raised on a coarse clock is measured
-    // machine state — like `timer_resolution_ns` itself, re-measuring
-    // the clock must not invalidate cached results. The effective
-    // values persist with the run (meta.json, run document) instead.
+    // The cache key hashes the knobs the user requested; the
+    // effective values persist with the run (meta.json, run document)
+    // instead, so re-measuring the clock never invalidates cached
+    // results.
     let chash = run_cache_hash(cli);
     // Tracked-environment identity (`--track-env`): the recorded values
     // persist with the run's metadata, the hash gates resume and compare
@@ -1380,7 +1369,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     let (exe, fp, ws_root, history) = discover_run_state();
 
-    // Comparison target (DESIGN section 6.6), resolved before the loop so
+    // Comparison target, resolved before the loop so
     // `latest` names a run completed before this one. A missing `latest`
     // is a normal cold start — the run measures solo with a warning —
     // while an unmatched or ambiguous fingerprint prefix is a usage
@@ -1393,7 +1382,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         },
     };
 
-    // Run-start persistence (DESIGN sections 6.3-6.5): the in-progress
+    // Run-start persistence: the in-progress
     // `meta.json` (session_end null) keeps an interrupted run
     // discoverable by `--compare latest` and usable as a replay
     // baseline, and the executable is cached under the fingerprint the
@@ -1429,7 +1418,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
         target.cand_exe = cached;
     }
 
-    // Measurement lock (DESIGN section 6.5): one run measures at a time
+    // Measurement lock: one run measures at a time
     // per workspace, so concurrent runs cannot contaminate each other's
     // numbers or race the same result files. Advisory: a held lock
     // means this run proceeds contended, warned once here.
@@ -1515,13 +1504,9 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
 
     // The plan ids feed the JSON run document, which records the full plan.
     let plan_ids_for_json = plan_ids.clone();
-    // A/B pairs (DESIGN section 5.5): every selected pair measures fresh,
-    // interleaved in this process, regardless of `--compare` — the pair
-    // ratio is its own question (arm vs arm), independent of the
-    // build-vs-build comparison, and cached arm results never stand in
-    // for it. The pair record goes to the run document only: the arms
-    // persist their solo results like any bench, and the ratio itself is
-    // meaningless to resume (always re-measured).
+    // A/B pairs: every selected pair measures fresh,
+    // interleaved in this process, regardless of `--compare`; the pair
+    // record goes to the run document only (see `run_ab_pairs`).
     let mut ab_rows = run_ab_pairs(
         cli,
         selected_pairs,
@@ -1540,7 +1525,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     // the summary line below.
     let cached_rows = rows.iter().filter(|row| row.outcome.cached).count();
 
-    // Run-end bookkeeping (DESIGN sections 6.3-6.5): the session end is
+    // Run-end bookkeeping: the session end is
     // recorded after the A/B pairs — the pairs are part of the run —
     // and the opportunistic bin gc follows. Warnings only: cache
     // problems never fail a run.
@@ -1675,7 +1660,7 @@ fn run_benches(cli: &cli::Cli, benches: Vec<PlannedBench>, pairs: Vec<PlannedAbP
     exit
 }
 
-/// Run-start clock calibration (DESIGN section 4.1): the measured
+/// Run-start clock calibration: the measured
 /// granularity feeds the probe clamp, the Tukey IQR floor, and the
 /// `too_fast` detection; the default slice follows the clock on a
 /// coarse machine, an explicit `--slice` stands as parsed.
@@ -1688,7 +1673,7 @@ fn run_measure_config(cli: &cli::Cli, resolution_ns: u64) -> MeasureConfig {
     cfg
 }
 
-/// Cache key of the run (DESIGN section 6.2): the measurement-affecting
+/// Cache key of the run: the measurement-affecting
 /// knobs the user requested. The effective slice a coarse clock raises
 /// and the measured resolution are host facts — they persist with the
 /// run instead of entering the key, so re-measuring the clock never
@@ -1842,8 +1827,7 @@ fn measurement_stdout_guard() -> Option<stdio::StdoutRedirect> {
     }
 }
 
-/// Attach the clone share of a cloning shared-input entry (DESIGN
-/// section 4.4):
+/// Attach the clone share of a cloning shared-input entry:
 /// measure the per-execution clone cost once with the same probe
 /// machinery as the solo run and record its share of the per-iteration
 /// estimate. The measurement stays work+clone; the share informs, it
@@ -1903,7 +1887,7 @@ fn selected_by(cli: &cli::Cli, meta: &BenchMeta) -> bool {
     true
 }
 
-/// Validated baseline entry of one bench (DESIGN section 6.6): the
+/// Validated baseline entry of one bench: the
 /// stored record must carry this bench's id and a resolvable timing.
 /// A degenerate (`too_fast`) baseline has a zero mean, and any positive
 /// candidate mean would fake a regressed verdict against it; an id
@@ -2013,8 +1997,8 @@ fn resolve_comparison(
     }
 }
 
-/// Resolve `--compare <fp-prefix|latest>` into a [`CompareTarget`]
-/// (DESIGN section 6.6). Comparison needs the candidate's own identity,
+/// Resolve `--compare <fp-prefix|latest>` into a [`CompareTarget`].
+/// Comparison needs the candidate's own identity,
 /// so a stateless run (no history or fingerprint) cannot compare.
 fn compare_target(
     history: Option<&history::History>,
@@ -2035,7 +2019,7 @@ fn compare_target(
     };
     let fp = history.resolve_compare(spec)?;
     Ok(CompareTarget {
-        // `--no-replay` forces the loaded comparison (DESIGN section 6.6):
+        // `--no-replay` forces the loaded comparison:
         // restricted CI environments may not execute cached binaries.
         exe: if no_replay { None } else { history.cached_executable(&fp) },
         bench_ids: history.run_bench_ids(&fp),
@@ -2112,8 +2096,8 @@ fn compare_label(cli: &cli::Cli) -> &str {
         .unwrap_or("")
 }
 
-/// Compare one bench against its stored baseline entry (DESIGN sections 5
-/// and 6.6): replay interleave when the baseline executable is cached,
+/// Compare one bench against its stored baseline entry:
+/// replay interleave when the baseline executable is cached,
 /// otherwise the loaded cross-session fallback. `Ok(None)` leaves the
 /// bench without a comparison for this run — a degenerate side, or a
 /// fallback that would pair two stored records — so the row renders
@@ -2124,11 +2108,11 @@ fn compare_label(cli: &cli::Cli) -> &str {
 /// the baseline run's recorded plan, never borrowed from the candidate:
 /// a plan change between builds must re-pair by id, not mispair by
 /// position. Both workers then identify the served bench in the `hello`
-/// handshake (DESIGN section 5.1), so a desynced index is rejected loudly.
+/// handshake, so a desynced index is rejected loudly.
 /// A protocol mismatch — including a bench the recorded plan does not
 /// list, a plan that disagrees with the cached executable, or a spawn
-/// failure — downgrades to the loaded fallback with a warning (DESIGN
-/// 5.1), never to an unverified pairing. `worker_env` overrides apply to
+/// failure — downgrades to the loaded fallback with a warning, never to
+/// an unverified pairing. `worker_env` overrides apply to
 /// the candidate worker only, so the replayed baseline keeps the
 /// parent's environment; they have no effect in the loaded fallback,
 /// where the candidate side is the parent's own fresh run.
@@ -2142,7 +2126,7 @@ fn compare_bench(
     layout_pad: &mut engine::LayoutPadRng,
     confirm_draws: usize,
 ) -> Result<Option<ComparisonOutcome>, Error> {
-    // Loaded cross-session fallback (DESIGN section 6.6). Both sides
+    // Loaded cross-session fallback. Both sides
     // must be real measurements: sub-resolution (`too_fast`) samples
     // carry no resolvable timing against the other side, and a resumed
     // candidate would pair two stored records — the run re-measures
@@ -2191,8 +2175,8 @@ fn compare_bench(
         );
         return Ok(loaded());
     };
-    // Both workers identify the served bench in the hello handshake
-    // (DESIGN section 5.1). A protocol mismatch — a desynced plan, a
+    // Both workers identify the served bench in the hello handshake.
+    // A protocol mismatch — a desynced plan, a
     // baseline built by an older protocol — falls back to the labeled
     // loaded comparison with a warning instead of failing the run;
     // wrong bodies can never reach the pairing loop.
@@ -2255,31 +2239,23 @@ fn compare_bench(
 }
 
 /// The A/B pair section of one run: every selected pair measures fresh,
-/// interleaved in this process, regardless of `--compare` — the pair ratio is its own question
-/// (arm vs arm), independent of the build-vs-build comparison, and cached arm results never stand
-/// in for it. The pair record goes to the run document only: the arms persist their solo results
-/// like any bench, and the ratio itself is meaningless to resume (always re-measured). Pairs are
-/// whole-suite-budget items like benches: once the `--max-suite-time` cap fires, a not-yet-started
-/// pair is skipped and named, because its fresh interleaved measurement is exactly the kind of work
-/// the budget bounds.
+/// interleaved in this process, regardless of `--compare` — the pair ratio
+/// is its own question (arm vs arm), and the record goes to the run
+/// document only: the arms persist their solo results like any bench, and
+/// the ratio is meaningless to resume. Pairs are whole-suite-budget items
+/// like benches: once the `--max-suite-time` cap fires, a not-yet-started
+/// pair is skipped and named.
 ///
-/// Rigor resolution per pair, in the established ownership order — the
-/// pair's explicit spec knob, an explicit CLI flag, then the default:
+/// Rigor resolution per pair, in the ownership order — the pair's
+/// explicit spec knob, an explicit CLI flag, then the default:
 ///
 /// - Layout copies: the requested count at every cost class (spec, flag, or
-///   [`cli::DEFAULT_LAYOUT_COPIES`]). The pair engine's random-effects interval carries the
-///   between-copy spread, so the sweep widens a tiny effect's interval honestly instead of
-///   collapsing it into `inconclusive (placement)`, and a micro pair's sweep costs its sampling
-///   floor alone.
+///   [`cli::DEFAULT_LAYOUT_COPIES`]). The sweep's between-copy spread widens a tiny effect's
+///   interval honestly instead of collapsing it into `inconclusive (placement)`.
 /// - Confirmation draws: the spec count, the flag, else 1 — skipped on a cheap-and-micro pair
-///   ([`engine::pair_is_micro`]), where the redraw's fixed ceremony (worker spawns, priming) would
-///   dominate the measurement. The skip is recorded in the outcome
-///   (`Confirmation::SkippedForCost`), never silent.
+///   ([`engine::pair_is_micro`]), recorded as `Confirmation::SkippedForCost`, never silent.
 /// - Sample budget: a cheap-and-micro pair samples each arm at the scaled budget
-///   ([`engine::micro_sample_iters`]): one sample lasts about a [`engine::MICRO_SAMPLE_DIVISOR`]-th
-///   of the slice, never under the clock's thousand-tick floor, because the full-slice probe
-///   over-delivers precision on a micro body and the loop's cost is its sampling time. Any other
-///   pair samples at its full probe count.
+///   ([`engine::micro_sample_iters`]); any other pair samples at its full probe count.
 ///
 /// The cost estimate is free: both arms probe before the pair loop
 /// anyway, and the probe results classify the pair, size its samples and
@@ -2326,11 +2302,10 @@ fn run_ab_pairs(
             continue;
         }
         let item_started = Instant::now();
-        // Effective pair floor: an explicit `--min-samples` value raised
-        // by the pair's own opt-in (which rides the binary fingerprint).
-        // The CLI default solo floor resolves inside measure_config and
-        // stops at the solo loop: the pair path keeps its own stop
-        // semantics, so only a flag the user passed reaches it.
+        // Effective pair floor: an explicit `--min-samples` value raised by
+        // the pair's own opt-in. The CLI default solo floor resolves inside
+        // measure_config and stops at the solo loop, so only an explicit
+        // flag reaches the pair path.
         let mut pair_cfg = *cfg;
         pair_cfg.min_samples = cli.min_samples.unwrap_or(0).max(min_pairs.unwrap_or(0));
         // Copy count: the pair spec, an explicit flag, or the default;
@@ -2418,7 +2393,7 @@ fn confirm_draws_resolution(pair: Option<usize>, cli: Option<usize>, micro: bool
     if micro { (0, true) } else { (cli::DEFAULT_CONFIRM_DRAWS, false) }
 }
 
-/// One bench of the run (DESIGN sections 6.4-6.6): resume-or-measure,
+/// One bench of the run: resume-or-measure,
 /// checkpoint the result, pair it against its stored baseline, and
 /// enrich the persisted record with the comparison. Returns the bench's
 /// row record (`comparison` `None` when the row renders without one);
@@ -2436,9 +2411,8 @@ fn measure_bench(
 ) -> Result<BenchRow, Error> {
     // Effective sample floor of this bench: the CLI's resolved floor raised
     // by the bench's own opt-in, which rides the binary fingerprint and
-    // never enters the config hash. The pair loop below builds its own
-    // floor from the explicit flag and the bench opt-in: the CLI default
-    // resolves for the solo loop only.
+    // never enters the config hash. The comparison's pair loop below builds
+    // its own floor from the explicit flag and this opt-in.
     let bench_min_samples = bench.min_samples;
     let cfg = bench_measure_config(cfg, bench.min_samples);
     // Selection is past, so the deferred throughput can resolve
@@ -2448,7 +2422,7 @@ fn measure_bench(
     let mut meta = bench.meta;
     meta.throughput = throughput;
     let key = history::bench_key(&meta.id);
-    // Stored baseline entry of this bench (DESIGN section 6.6), read
+    // Stored baseline entry of this bench, read
     // before the resume decision: a loaded cross-session comparison
     // needs the candidate freshly measured. The entry must record
     // this bench's id and carry a resolvable timing — a degenerate
@@ -2462,13 +2436,13 @@ fn measure_bench(
     );
     // A loaded comparison pairs this run's fresh samples with the
     // stored baseline; a resumed outcome would pair two stored
-    // records, so such a bench re-measures (DESIGN section 6.6).
+    // records, so such a bench re-measures.
     let loaded_compare = baseline.is_some()
         && compare.is_some_and(|target| {
             target.exe.is_none() || target.base_index(&meta.id, meta.index).is_none()
         });
     let mut stored_result: Option<history::StoredResult> = None;
-    // Resume (DESIGN section 6.4): a stored result under the same
+    // Resume: a stored result under the same
     // fingerprint and measurement config renders as cached;
     // `--no-resume` and `--rerun` force re-measurement.
     let outcome = if !cli.no_resume
@@ -2507,20 +2481,19 @@ fn measure_bench(
         }
         outcome
     };
-    // Pairing (DESIGN sections 5-6.6): only benches with a stored
+    // Pairing: only benches with a stored
     // baseline result are compared; the others render as added rows.
     // A worker failure during sampling costs exactly one row's
     // comparison — a dash where the verdict would sit — never the
-    // whole run (DESIGN section 12).
+    // whole run.
     let mut comparison = None;
     let mut baseline_iters = 0;
     if let (Some(target), Some(stored)) = (compare, baseline.as_ref()) {
         baseline_iters = stored.outcome.samples.iters;
         // Comparison pair-loop floor: an explicit `--min-samples` value
         // raised by the bench's own opt-in (the comparison samples the
-        // same body). The CLI default solo floor resolves inside
-        // measure_config and stops at the solo loop, so the pair path
-        // keeps its own stop semantics.
+        // same body). Like the pair path, only an explicit flag reaches
+        // here, not the CLI default solo floor.
         let pair_cfg = MeasureConfig {
             min_samples: cli
                 .min_samples
@@ -2582,7 +2555,7 @@ fn measure_bench(
         }
     }
     // The comparison record persists with the per-bench result file
-    // (DESIGN section 6.3), raw paired samples included, so later runs
+    // (raw paired samples included), so later runs
     // can re-analyze the pairing. The plain result was already
     // checkpointed for resume; this enriching rewrite is a cache
     // problem at worst.
@@ -2736,7 +2709,7 @@ fn bench_measure_config(cfg: &MeasureConfig, min_samples: Option<usize>) -> Meas
     cfg
 }
 
-/// Comparison table rows (DESIGN section 5): both-sided rows with their
+/// Comparison table rows: both-sided rows with their
 /// comparison, current-only benches as added, baseline-only ids as
 /// removed.
 fn report_rows(rows: &[BenchRow], removed: &[String]) -> Vec<report::CompareRow> {
@@ -2834,7 +2807,7 @@ fn run_start_meta(
     }
 }
 
-/// Run-start bookkeeping (DESIGN sections 6.3-6.5): the in-progress
+/// Run-start bookkeeping: the in-progress
 /// `meta.json` (`session_end: null`, the session start stands in for
 /// `latest` ordering while the run is open) and the verified executable
 /// copy for replay interleave. Warnings only: cache problems never
@@ -2908,7 +2881,7 @@ fn elapsed_ns(started: SystemTime) -> u64 {
 }
 
 /// The `--log` view: every recorded run of this workspace, newest
-/// first, on stdout (DESIGN section 6.6 browsing). One line per run:
+/// first, on stdout. One line per run:
 /// fingerprint, session end, bench count, cached-executable marker,
 /// warning count, and the recorded argv.
 fn print_run_log() {

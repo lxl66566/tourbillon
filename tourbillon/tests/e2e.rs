@@ -175,7 +175,7 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             LazyLock::force(&INIT);
             black_box(0u64);
         }))
-        // Clone-share visibility (DESIGN 4.4): a nanosecond-scale body
+        // Clone-share visibility: a nanosecond-scale body
         // over a 4 MB shared input is clone-dominated, while a u64 input
         // with a microsecond-scale body stays far under the annotation
         // threshold.
@@ -220,7 +220,7 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
             }
             black_box(acc);
         }))
-        // Cross-implementation A/B pairs (DESIGN 5.5). Both pairs share
+        // Cross-implementation A/B pairs. Both pairs share
         // one input build; both arms count the set bits of identical
         // input bytes by genuinely different implementations: popcount
         // vs a divide-by-two loop (~75x slower, so the arms probe to
@@ -505,8 +505,8 @@ fn sift_down<T: Ord>(v: &mut [T], root: usize, len: usize) {
     }
 }
 
-// Fast, noise-immune knobs for every child run (DESIGN section 12:
-// real timing only where unavoidable, wide tolerances). The 25%
+// Fast, noise-immune knobs for every child run: real timing only
+// where unavoidable, wide tolerances. The 25%
 // noise band absorbs per-process layout bias (each worker side draws
 // its own ASLR, which can shift hot-loop alignment by >5%) and CI
 // contention bursts on the microsecond-scale bodies; verdict
@@ -933,7 +933,7 @@ fn list_lists_all_benches() {
     let out = ws.run(&["--list"]);
     assert_success(&out);
     let text = stdout(&out);
-    // Tree listing (DESIGN 7.1): group headers plus leaf lines, with
+    // Tree listing: group headers plus leaf lines, with
     // declared tags appended in brackets.
     for token in [
         "takes_n/4096",
@@ -1420,7 +1420,7 @@ fn compare_latest_replays_interleave() {
         );
     }
     // The comparison record persists in the per-bench results file,
-    // raw paired samples included (DESIGN section 6.3).
+    // raw paired samples included.
     let results_dir = ws.run_dir().join("results");
     let files: Vec<_> = std::fs::read_dir(&results_dir)
         .expect("results dir")

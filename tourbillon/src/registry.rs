@@ -1,5 +1,4 @@
-//! Static benchmark registry collected by pre-main constructors
-//! (DESIGN section 10).
+//! Static benchmark registry collected by pre-main constructors.
 //!
 //! Generated `#[used]` statics are pushed onto atomic linked lists by
 //! constructors in the platform init section (`.CRT$XCU` on windows-msvc,

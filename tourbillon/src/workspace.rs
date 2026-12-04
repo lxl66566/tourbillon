@@ -3,8 +3,8 @@
 
 use crate::history;
 
-/// Best-effort git checkout annotation of the workspace root `root`
-/// (DESIGN section 6.3): the branch and commit of `.git/HEAD` and the
+/// Best-effort git checkout annotation of the workspace root `root`:
+/// the branch and commit of `.git/HEAD` and the
 /// ref it names, through the `gitdir:` pointer of a linked worktree.
 /// Informational only, never part of any key. The caller passes the
 /// same root it opened the history with, so the root is discovered

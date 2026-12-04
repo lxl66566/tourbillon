@@ -1,7 +1,7 @@
 //! Versioned JSON (de)serialization of runs and results, serde_json
-//! `Value`-based, no derive (DESIGN section 6.3).
+//! `Value`-based, no derive.
 //!
-//! Field names are a machine-readability contract (DESIGN section 7.2):
+//! Field names are a machine-readability contract:
 //! renames require a schema version bump. Reads tolerate unknown fields;
 //! `schema_version != 1` and corrupt or missing fields are treated as
 //! absent, so a broken history re-measures instead of failing the run.
@@ -21,7 +21,7 @@ pub const SCHEMA_VERSION: u64 = 1;
 ///
 /// Takes the full `StoredResult` rather than `(config_hash, outcome)`,
 /// because the persisted file also carries the id, wall start, duration,
-/// and the optional comparison record (DESIGN section 6.3).
+/// and the optional comparison record.
 pub fn result_to_json(result: &StoredResult) -> serde_json::Value {
     let outcome = &result.outcome;
     let estimate = &outcome.estimate;
@@ -544,7 +544,7 @@ fn inconclusive_reason_str(reason: InconclusiveReason) -> &'static str {
     match reason {
         InconclusiveReason::Cap => "cap",
         InconclusiveReason::Unconfirmed => "unconfirmed",
-        // Pair-only reason (DESIGN 5.3); pair outcomes never persist, so
+        // Pair-only reason; pair outcomes never persist, so
         // it only serializes defensively on comparison records.
         InconclusiveReason::Placement => "placement",
     }

@@ -1,4 +1,4 @@
-//! Duration and percentage formatting, display width (DESIGN section 7.1).
+//! Duration and percentage formatting, display width.
 //!
 //! Width helpers take UNCOLORED strings: the table layer measures, pads, and
 //! truncates on the plain text and applies ANSI color after padding.

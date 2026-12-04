@@ -1,6 +1,6 @@
 //! serde_json `Value`-based writer and reader helpers (no derive).
 //!
-//! Run document field names are a contract (DESIGN section 7.2): renames
+//! Run document field names are a contract: renames
 //! require a `schema_version` bump. Layout of the run document:
 //!
 //! - top level: `schema_version` (1), `session_start` (unix seconds, `null` when unknown),
@@ -11,16 +11,15 @@
 //!   knobs), `share_threshold` (the analysis-only `--share-threshold` fraction behind the note
 //!   column's clone/kernel share annotations; never hashed into `config_hash`), `compare_baseline`
 //!   (label or `null`), `config`, `results`, and `environment_warnings` (array, present only when
-//!   the run-start census found something, DESIGN 3.1). Compare runs carry `compare_baseline_label`
-//!   (the user-facing `--compare` spec or `--compare-bin` path) and, when the baseline held benches
+//!   the run-start census found something). Compare runs carry `compare_baseline_label` (the
+//!   user-facing `--compare` spec or `--compare-bin` path) and, when the baseline held benches
 //!   absent from the current plan, a `removed` array of baseline-only bench ids. A run cut short by
 //!   the `--max-suite-time` budget carries a `skipped` array of the bench and pair ids that never
 //!   ran. Run metadata mirrors `meta.json`; unlike the per-run file the document is the CI archive,
-//!   so results and comparisons carry their raw sample arrays (DESIGN 7.2).
+//!   so results and comparisons carry their raw sample arrays.
 //! - `config`: `slice_ns`, `precision`, `confidence`, `max_time_ns`, `noise_threshold`,
 //!   `min_samples`, `timer` (`"wall"` | `"cpu"`, the clock the samples measure on),
-//!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity,
-//!   DESIGN 4.1).
+//!   `timer_resolution_ns` (mirrors `MeasureConfig`; the last is the measured clock granularity).
 //! - `results[i]`: `id`, `provenance` (`"measured"` | `"cached"`), `tags` (optional; the tags
 //!   declared on the bench and its enclosing groups, present only when the bench declares any),
 //!   `estimate` (`mean_ns`, `median_ns`, `mad_ns`, `min_ns`, `max_ns`, `fenced_lo_ns`,
@@ -40,32 +39,31 @@
 //! - `comparison`: `candidate`, `baseline`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`,
 //!   `confidence_level`, `verdict` (`"improved"` | `"regressed"` | `"unchanged"` |
 //!   `"inconclusive"`), `mode` (`"replay_interleave"` | `"loaded_cross_session"`), `confidence`
-//!   (`"high"` | `"low"`; low when loaded cross-session, DESIGN 6.6), `pairs`, `iters`,
-//!   `a_samples`/`b_samples` (the raw per-pair wall times of both sides, so the pairing can be
-//!   re-analyzed without the history store), two optional baseline-annotation fields —
-//!   `baseline_note` (the stored baseline record's quality note, same labels as `note`) and
-//!   `baseline_config_hash` (hex of the measurement config the baseline was measured under),
-//!   present only on comparisons that paired against a stored record — plus two optional
-//!   layout-confirmation fields (DESIGN 5.3): `inconclusive_reason` (`"cap"` | `"unconfirmed"` |
-//!   `"placement"`, present when an `inconclusive` verdict records its stop reason) and
-//!   `confirmation` (present when a change verdict was confirmed or its confirmation was skipped:
-//!   `{status: "confirmed", second_pct, second_ci}` | `{status: "unconfirmed", second_verdict,
-//!   second_pct, second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}` | `{status:
-//!   "skipped-for-cost"}`, the last when the cost-adaptive pair default skipped the confirmation of
-//!   a cheap-and-micro pair), plus the optional `baseline_config_differs` (`true` when the baseline
-//!   run's `config_hash` differs from the current run's).
-//! - `ab` (present only when the run measured A/B pairs, DESIGN 5.5): one record per pair — `id`,
-//!   `candidate`, `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci`
-//!   as `[lo, hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus
-//!   the same optional `inconclusive_reason` and `confirmation` fields as `comparison`, plus the
-//!   copy sweep of a duplicated pair (DESIGN 5.3): `layout_copies` (the copy count), `copy_pcts`
-//!   (one percent effect per measured copy), `copy_pairs` (the pair count per measured copy,
-//!   aligned with `copy_pcts`), `copy_pct_spread` (largest minus smallest), all four absent on
-//!   unduplicated pairs. Also carries `pairs`, `throughput` (optional; same object as the results'
-//!   `throughput`, rate derived from the candidate arm), `kernel_share_pct` (optional; percent of
-//!   the pair's sampled wall time spent in kernel mode, DESIGN 4.5), `cand_samples`, `base_samples`
-//!   (raw per-pair wall times; pairs persist nowhere else, so the run document carries the raw
-//!   data).
+//!   (`"high"` | `"low"`; low when loaded cross-session), `pairs`, `iters`, `a_samples`/`b_samples`
+//!   (the raw per-pair wall times of both sides, so the pairing can be re-analyzed without the
+//!   history store), two optional baseline-annotation fields — `baseline_note` (the stored baseline
+//!   record's quality note, same labels as `note`) and `baseline_config_hash` (hex of the
+//!   measurement config the baseline was measured under), present only on comparisons that paired
+//!   against a stored record — plus two optional layout-confirmation fields: `inconclusive_reason`
+//!   (`"cap"` | `"unconfirmed"` | `"placement"`, present when an `inconclusive` verdict records its
+//!   stop reason) and `confirmation` (present when a change verdict was confirmed or its
+//!   confirmation was skipped: `{status: "confirmed", second_pct, second_ci}` | `{status:
+//!   "unconfirmed", second_verdict, second_pct, second_ci}` | `{status: "failed", reason}` |
+//!   `{status: "skipped"}` | `{status: "skipped-for-cost"}`, the last when the cost-adaptive pair
+//!   default skipped the confirmation of a cheap-and-micro pair), plus the optional
+//!   `baseline_config_differs` (`true` when the baseline run's `config_hash` differs from the
+//!   current run's).
+//! - `ab` (present only when the run measured A/B pairs): one record per pair — `id`, `candidate`,
+//!   `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci` as `[lo,
+//!   hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus the same
+//!   optional `inconclusive_reason` and `confirmation` fields as `comparison`, plus the copy sweep
+//!   of a duplicated pair: `layout_copies` (the copy count), `copy_pcts` (one percent effect per
+//!   measured copy), `copy_pairs` (the pair count per measured copy, aligned with `copy_pcts`),
+//!   `copy_pct_spread` (largest minus smallest), all four absent on unduplicated pairs. Also
+//!   carries `pairs`, `throughput` (optional; same object as the results' `throughput`, rate
+//!   derived from the candidate arm), `kernel_share_pct` (optional; percent of the pair's sampled
+//!   wall time spent in kernel mode), `cand_samples`, `base_samples` (raw per-pair wall times;
+//!   pairs persist nowhere else, so the run document carries the raw data).
 
 use std::{
     io::{self, Write},
@@ -84,7 +82,7 @@ use crate::types::{
 pub const SCHEMA_VERSION: u64 = 1;
 
 /// Run-level metadata for the run document. All fields are informational;
-/// none participate in any key (DESIGN section 6.3).
+/// none participate in any key.
 pub struct RunInfo {
     /// Wall-clock time the run started.
     pub session_start: Option<SystemTime>,
@@ -119,8 +117,8 @@ pub struct RunInfo {
     pub share_threshold: f64,
     /// Measurement configuration summary.
     pub config: MeasureConfig,
-    /// Environment warnings from the run-start census (DESIGN section
-    /// 3.1). The field appears only when the census found something, so
+    /// Environment warnings from the run-start census.
+    /// The field appears only when the census found something, so
     /// quiet-machine documents keep their exact shape.
     pub environment_warnings: Vec<String>,
     /// Ids of the benches and A/B pairs the `--max-suite-time` budget
@@ -143,7 +141,7 @@ pub struct ReportEntry<'a> {
     pub throughput: Option<Throughput>,
 }
 
-/// Build the run document (DESIGN section 7.2).
+/// Build the run document.
 #[must_use]
 pub fn run_document_with_ab(
     info: &RunInfo,
@@ -259,13 +257,12 @@ fn result_value(entry: &ReportEntry<'_>) -> Value {
     }
     if let Some(share) = outcome.clone_share {
         // Percent units, matching the document's `pct` fields; the
-        // persisted record stores the fraction (DESIGN section 4.4).
+        // persisted record stores the fraction.
         value["clone_share_pct"] = json!(share * 100.0);
     }
     if let Some(share) = outcome.kernel_share {
-        // Percent of the sampled wall time spent in kernel mode (DESIGN
-        // section 4.5); percent units for consistency with the other
-        // shares.
+        // Percent of the sampled wall time spent in kernel mode;
+        // percent units for consistency with the other shares.
         value["kernel_share_pct"] = json!(share * 100.0);
     }
     if let Some(comparison) = entry.comparison {
@@ -455,7 +452,7 @@ fn throughput_value(tp: Throughput, per_sec: Option<f64>, per_sec_ci: Option<(f6
     value
 }
 
-/// A/B pair record in the run document (DESIGN section 5.5). The raw
+/// A/B pair record in the run document. The raw
 /// per-pair sample arrays are included — unlike comparison records, the
 /// pair's raw data persists nowhere else (the arms store their own solo
 /// samples; the ratio is always re-measured).
@@ -487,11 +484,10 @@ fn ab_value(meta: &BenchMeta, outcome: &AbOutcome) -> Value {
         outcome.confirmation.as_ref(),
     );
     if let Some(share) = outcome.kernel_share {
-        // Percent of the pair's sampled wall time spent in kernel mode
-        // (DESIGN section 4.5).
+        // Percent of the pair's sampled wall time spent in kernel mode.
         value["kernel_share_pct"] = json!(share * 100.0);
     }
-    // Copy sweep of a duplicated pair (DESIGN 5.3): the count, one
+    // Copy sweep of a duplicated pair: the count, one
     // percent effect per measured copy, its pair count, and the
     // percent spread. Absent on unduplicated pairs, so their records
     // keep the exact old shape.
@@ -516,7 +512,7 @@ fn ab_value(meta: &BenchMeta, outcome: &AbOutcome) -> Value {
 
 /// Write the run document to `path`: `"-"` writes compact JSON to stdout,
 /// any other path writes pretty JSON atomically (temp file, then
-/// remove-then-rename on Windows; DESIGN section 6.3).
+/// remove-then-rename on Windows).
 pub fn write_run_document(path: &str, doc: &Value) -> io::Result<()> {
     if path == "-" {
         let stdout = io::stdout();

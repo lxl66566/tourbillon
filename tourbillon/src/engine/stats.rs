@@ -3,16 +3,12 @@
 //! pool.
 //!
 //! NaN/Inf discipline: `Welford` is the single filtering point. Non-finite
-//! samples are dropped at entry and reported via `Welford::filtered`, so
-//! estimates built on an accumulator never see them. Slice-taking functions
+//! samples are dropped at entry, so estimates built on an accumulator
+//! never see them. Slice-taking functions
 //! expect the sorted, finite output of that filtering; a non-finite value
 //! that slips through propagates as NaN, never panics, and never produces
 //! a false significant result. Scalar-based interval functions validate
 //! their inputs and return `StatsError` instead of panicking.
-
-// The engine lanes consuming this module (solo, compare) are implemented
-// separately; keep the full API compiled until they land.
-#![allow(dead_code)]
 
 use std::fmt;
 
@@ -52,13 +48,12 @@ impl fmt::Display for StatsError {
 impl std::error::Error for StatsError {}
 
 /// Online mean/variance accumulator (Welford). Non-finite samples pushed
-/// via `push`/`extend` are dropped and counted in `filtered`.
+/// via `push`/`extend` are dropped.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Welford {
     n: u64,
     mean: f64,
     m2: f64,
-    filtered: usize,
 }
 
 impl Welford {
@@ -66,10 +61,9 @@ impl Welford {
         Self::default()
     }
 
-    /// Push one sample. Non-finite values are dropped and counted.
+    /// Push one sample. Non-finite values are dropped.
     pub(super) fn push(&mut self, x: f64) {
         if !x.is_finite() {
-            self.filtered += 1;
             return;
         }
         self.n += 1;
@@ -84,37 +78,9 @@ impl Welford {
         }
     }
 
-    /// Merge `other` into `self` (Chan-Golub-LeVeque combination).
-    /// Filtered counts add up.
-    pub(super) fn merge(&mut self, other: &Welford) {
-        if other.n == 0 {
-            self.filtered += other.filtered;
-            return;
-        }
-        if self.n == 0 {
-            self.n = other.n;
-            self.mean = other.mean;
-            self.m2 = other.m2;
-            self.filtered += other.filtered;
-            return;
-        }
-        let (na, nb) = (self.n as f64, other.n as f64);
-        let n = na + nb;
-        let delta = other.mean - self.mean;
-        self.mean += delta * nb / n;
-        self.m2 += other.m2 + delta * delta * na * nb / n;
-        self.n += other.n;
-        self.filtered += other.filtered;
-    }
-
     /// Number of finite samples accumulated.
     pub(super) fn count(&self) -> u64 {
         self.n
-    }
-
-    /// Number of non-finite samples dropped at entry.
-    pub(super) fn filtered(&self) -> usize {
-        self.filtered
     }
 
     /// Running mean; 0.0 when empty.
@@ -385,7 +351,7 @@ pub(super) struct WelchInterval {
 
 /// Two-sided Welch confidence interval on `a.mean - b.mean`. Both
 /// accumulators must hold at least 2 finite samples (non-finite input was
-/// already filtered and counted at entry). A zero pooled variance yields
+/// already filtered at entry). A zero pooled variance yields
 /// the degenerate interval around the difference with `df = 0`.
 pub(super) fn welch_interval(
     a: &Welford,
@@ -563,7 +529,6 @@ mod tests {
     fn welford_empty() {
         let w = Welford::new();
         assert_eq!(w.count(), 0);
-        assert_eq!(w.filtered(), 0);
         assert_eq!(w.mean(), 0.0);
         assert_eq!(w.variance(), 0.0);
     }
@@ -605,40 +570,10 @@ mod tests {
     }
 
     #[test]
-    fn welford_merge_matches_direct() {
-        let samples: Vec<f64> = (0..21)
-            .map(|i| f64::from((i * i) % 13) - 6.5 + f64::from(i) * 0.25)
-            .collect();
-        let (left, right) = samples.split_at(8);
-        let mut direct = Welford::new();
-        direct.extend(&samples);
-        let mut merged = Welford::new();
-        merged.extend(left);
-        let mut tail = Welford::new();
-        tail.extend(right);
-        merged.merge(&tail);
-        assert_eq!(merged.count(), direct.count());
-        assert_close(merged.mean(), direct.mean(), 1e-12);
-        assert_close(merged.variance(), direct.variance(), 1e-12);
-
-        // Merging an empty accumulator is a no-op; merging into an empty
-        // one copies.
-        let mut into_empty = Welford::new();
-        into_empty.merge(&direct);
-        assert_eq!(into_empty.count(), direct.count());
-        assert_close(into_empty.mean(), direct.mean(), 1e-15);
-        let mut unchanged = direct;
-        unchanged.merge(&Welford::new());
-        assert_eq!(unchanged.count(), direct.count());
-        assert_close(unchanged.mean(), direct.mean(), 1e-15);
-    }
-
-    #[test]
     fn welford_filters_non_finite() {
         let mut w = Welford::new();
         w.extend(&[1.0, f64::NAN, 3.0, f64::INFINITY, 5.0, f64::NEG_INFINITY]);
         assert_eq!(w.count(), 3);
-        assert_eq!(w.filtered(), 3);
         assert_close(w.mean(), 3.0, 1e-15);
         // Sample variance of [1, 3, 5] is 4.
         assert_close(w.variance(), 4.0, 1e-12);
