@@ -82,7 +82,7 @@ fn wall_ns() -> impl FnMut() -> u64 {
 
 /// Measure the granularity of the clock `timer` selects, in ns: the
 /// smallest positive delta between successive reads, minimum over up to
-/// [`MAX_OBSERVATIONS`] observations within [`BUDGET`]. The wall clock is
+/// `MAX_OBSERVATIONS` observations within `BUDGET`. The wall clock is
 /// the `Instant` behind every timing; the CPU clock is the thread-time
 /// counter a `--timer cpu` run reads instead.
 pub fn measure_resolution(timer: Timer) -> u64 {

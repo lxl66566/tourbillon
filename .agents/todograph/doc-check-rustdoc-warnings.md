@@ -1,12 +1,14 @@
 ---
 id: doc-check-rustdoc-warnings
 description: cargo doc -D warnings fails on 9 intra-doc errors; CI has no docs job to catch them
-status: open
+status: done
 priority: 3
 type: task
 tags: [docs]
+assignee: r2-docs
 created_at: 2026-12-04T19:35:05.83786712Z
-updated_at: 2026-12-04T19:35:05.83786712Z
+updated_at: 2026-12-04T19:49:04.682922858Z
+done_at: 2026-12-04T19:49:04.682922858Z
 ---
 Reproduce: `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace`. Errors:
 

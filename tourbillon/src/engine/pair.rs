@@ -241,7 +241,8 @@ pub fn compare_live(
 /// before the first pair, the priming [`compare_arms_probed`] gives the
 /// in-process copies, so a one-time lazy initialization stays outside
 /// the measured samples. Returns the
-/// pair-shaped outcome so the redraw feeds the same [`ConfirmDraw`]
+/// pair-shaped outcome so the redraw feeds the same
+/// [`ConfirmDraw`](crate::types::ConfirmDraw)
 /// machinery; label fields are left empty.
 pub fn compare_live_copies(
     mut cand_children: Vec<Worker>,

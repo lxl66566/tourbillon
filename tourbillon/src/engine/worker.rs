@@ -39,7 +39,7 @@ const PROTOCOL_VERSION: u64 = 3;
 
 /// Prefix of the harness's internal worker environment keys: the layout
 /// copy selector (`layout::ARM_COPY_KEY`), the layout pad
-/// ([`LAYOUT_PAD_KEY`]), the RPC framing token ([`RPC_TOKEN_KEY`]), and
+/// (`LAYOUT_PAD_KEY`), the RPC framing token (`RPC_TOKEN_KEY`), and
 /// the worker's timer ([`WORKER_TIMER_KEY`]).
 /// `--worker-env` rejects it — these keys steer the harness's own
 /// machinery (a user override of the copy key would silently shift a
@@ -87,7 +87,7 @@ fn mix13(mut state: u64) -> u64 {
 
 /// Per-spawn framing token isolating RPC lines from worker output (the
 /// P0-5 fix): the parent draws one per spawned worker, passes it through
-/// the [`RPC_TOKEN_KEY`] environment variable, and every protocol line
+/// the `RPC_TOKEN_KEY` environment variable, and every protocol line
 /// in both directions is `<token> <json>\n`. Only matching lines are
 /// protocol; anything else the worker writes is routed to the parent's
 /// stderr, never parsed. A `println!`/`dbg!` in a bench body — or in a

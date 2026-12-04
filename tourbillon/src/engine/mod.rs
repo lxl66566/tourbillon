@@ -139,7 +139,7 @@ pub(crate) fn validate_cfg(cfg: &MeasureConfig) -> Result<(), Error> {
 }
 
 /// Measure one benchmark solo. The config is
-/// validated first (see [`validate_cfg`]): a programmatic caller with
+/// validated first (see `validate_cfg`): a programmatic caller with
 /// an invalid knob gets an error instead of a silently degenerate
 /// estimate.
 pub fn measure(
