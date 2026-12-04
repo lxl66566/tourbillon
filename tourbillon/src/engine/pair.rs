@@ -235,14 +235,19 @@ pub fn compare_live(
 /// worker process per layout copy — a fresh address-space draw per
 /// spawn, each serving its fixed copy — and pair `i` measures copy
 /// `i % copies` of both arms, so the redraw cycles the same sweep as
-/// the duplicated first draw. Every worker probes its own body; a side
-/// runs its copies at the smallest count any of its workers probed to,
-/// so asymmetric arms keep independent iteration counts. Returns the
+/// the duplicated first draw. The workers run at the first draw's
+/// iteration counts (`cand_iters`/`base_iters`, the arms' probe results)
+/// and do not probe: every worker is primed with one timed execution
+/// before the first pair, the priming [`compare_arms_probed`] gives the
+/// in-process copies, so a one-time lazy initialization stays outside
+/// the measured samples. Returns the
 /// pair-shaped outcome so the redraw feeds the same [`ConfirmDraw`]
 /// machinery; label fields are left empty.
 pub fn compare_live_copies(
     mut cand_children: Vec<Worker>,
     mut base_children: Vec<Worker>,
+    cand_iters: u64,
+    base_iters: u64,
     cfg: &MeasureConfig,
 ) -> Result<AbOutcome, Error> {
     super::validate_cfg(cfg)?;
@@ -252,23 +257,17 @@ pub fn compare_live_copies(
         base_children.len(),
         "both arms carry one worker per copy"
     );
-    // Same wall-budget derivation as the in-process probe: each worker's
-    // search runs it when the samples carry CPU time.
-    let wall_budget_ns = super::probe_wall_budget_ns(cfg);
-    let probe_side = |children: &mut Vec<Worker>, label: &str| -> Result<u64, Error> {
-        let mut iters = u64::MAX;
-        for (copy, child) in children.iter_mut().enumerate() {
-            child.set_label(&format!("{label}/copy{copy}"));
-            // The raw clock granularity: the worker's probe applies the
-            // timing clamp itself, so passing an already-clamped floor
-            // here would clamp twice on a fine clock.
-            iters =
-                iters.min(child.probe(cfg.slice_ns, cfg.timer_resolution_ns, wall_budget_ns)?);
-        }
-        Ok(iters.max(1))
-    };
-    let cand_iters = probe_side(&mut cand_children, "candidate")?;
-    let base_iters = probe_side(&mut base_children, "baseline")?;
+    // One timed execution per worker before any measured sample: the
+    // first body call may carry a one-time lazy initialization, which
+    // would otherwise read as its copy's steady-state time.
+    for (copy, child) in cand_children.iter_mut().enumerate() {
+        child.set_label(&format!("candidate/copy{copy}"));
+        child.run(1)?;
+    }
+    for (copy, child) in base_children.iter_mut().enumerate() {
+        child.set_label(&format!("baseline/copy{copy}"));
+        child.run(1)?;
+    }
     let mut pairs = AlternatingPairs {
         cand: WorkerCopies {
             workers: cand_children,
@@ -299,14 +298,14 @@ pub fn compare_live_copies(
 /// costs at most an `MICRO_ITERS_PER_SAMPLE`-th of the slice scale. The
 /// threshold separates pairs whose per-execution cost is cheap from
 /// pairs whose cost sits in the fixed ceremony every draw pays (spawn
-/// floors, re-probe rounds, the confirmation redraw).
+/// floors, priming executions, the confirmation redraw).
 const MICRO_ITERS_PER_SAMPLE: u64 = 8;
 
 /// Whether a pair's probe results classify it cheap-and-micro: both
 /// arms probe to at least `MICRO_ITERS_PER_SAMPLE` iterations per
 /// sample, so one execution of either arm costs at most an eighth of
 /// the slice scale and the draw's cost sits in the fixed ceremony
-/// (spawn floors, re-probe rounds, the confirmation redraw) rather
+/// (spawn floors, priming executions, the confirmation redraw) rather
 /// than in the measurement itself. Cheap-and-micro pairs trigger the
 /// cost-adaptive pair default (no confirmation redraw); slice-scale
 /// draws (one iteration per sample) keep the confirmation. Explicit
@@ -339,14 +338,15 @@ pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
 /// `cand_iters` and `base_iters` are the probe results of the two arms'
 /// first copies (see [`probe_arm`]), so a caller that probed to classify
 /// the pair's cost reuses the same warm-up for the measurement instead of
-/// probing twice. Every copy is primed once — the worker path probes
-/// every copy for the same reason — so copies 1..K-1 start steady
-/// instead of warming up inside the first sampling batch. A change
-/// verdict stops at the first sweep (one pair per copy) only when the
-/// same pairs at `FIRST_SWEEP_CONFIDENCE` verdict the same change; from
-/// two pairs per copy the configured confidence decides, and the pooled
-/// diff interval is the random-effects one over the per-copy means, so
-/// the between-copy spread widens it.
+/// probing twice. Every copy is primed once with a single timed
+/// execution — the worker redraw gives its workers the same priming —
+/// so copies 1..K-1 start steady instead of warming up inside the
+/// first sampling batch. A change verdict stops at the first sweep
+/// (one pair per copy) only when the same pairs at
+/// `FIRST_SWEEP_CONFIDENCE` verdict the same change; from two pairs
+/// per copy the configured confidence decides, and the pooled diff
+/// interval is the random-effects one over the per-copy means, so the
+/// between-copy spread widens it.
 /// Label fields are left empty; the dispatch layer fills them.
 #[must_use]
 pub fn compare_arms_probed(
@@ -367,7 +367,7 @@ pub fn compare_arms_probed(
         base.len(),
         "both arms carry the same copy count"
     );
-    // Prime every copy once, like the worker path probes every copy:
+    // Prime every copy once, like the worker redraw primes its workers:
     // copies 1..K-1 otherwise start cold inside the first sampling
     // batch, and their first pairs carry code-page and branch-state
     // warm-up instead of steady-state time. One execution per copy

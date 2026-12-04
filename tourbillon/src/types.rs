@@ -303,7 +303,7 @@ pub enum Confirmation {
     Skipped,
     /// The cost-adaptive pair defaults skipped the confirmation: the
     /// pair's probe classified it cheap-and-micro, so the redraw's fixed
-    /// ceremony (process spawns, re-probes) would dominate the
+    /// ceremony (process spawns, priming executions) would dominate the
     /// measurement. The single-draw change verdict stands at a lower
     /// rigor level, which the report names. Distinct from an explicit
     /// `--confirm-draws 0`: that is the caller's choice, this one is the

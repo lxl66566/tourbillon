@@ -2254,7 +2254,7 @@ fn compare_bench(
     Ok(Some(comparison))
 }
 
-/// The A/B pair section of one run (DESIGN section 5.5): every selected
+/// The A/B pair section of one run: every selected
 /// pair measures fresh, interleaved in this process, regardless of
 /// `--compare` — the pair ratio is its own question (arm vs arm),
 /// independent of the build-vs-build comparison, and cached arm results
@@ -2275,8 +2275,8 @@ fn compare_bench(
 ///   collapsing it into `inconclusive (placement)`, and a micro pair's sweep costs its sampling
 ///   floor alone.
 /// - Confirmation draws: the spec count, the flag, else 1 — skipped on a cheap-and-micro pair
-///   ([`engine::pair_is_micro`]), where the redraw's fixed ceremony (worker spawns, re-probes)
-///   would dominate the measurement. The skip is recorded in the outcome
+///   ([`engine::pair_is_micro`]), where the redraw's fixed ceremony (worker spawns, priming) would
+///   dominate the measurement. The skip is recorded in the outcome
 ///   (`Confirmation::SkippedForCost`), never silent.
 ///
 /// The cost estimate is free: both arms probe before the pair loop
@@ -2338,9 +2338,10 @@ fn run_ab_pairs(
             .unwrap_or(cli::DEFAULT_LAYOUT_COPIES)
             .max(1);
         // Probe one body per arm before materializing the sweep: the
-        // cost classification runs on the probe results, and an
+        // cost classification runs on the probe results, an
         // unduplicated draw (an explicit count of 1) reuses the probed
-        // bodies and their warm-up. A duplicated draw builds a fresh
+        // bodies and their warm-up, and the confirmation redraw's
+        // workers run at the two counts. A duplicated draw builds a fresh
         // sweep whose every copy starts from the same unmeasured state,
         // with the copy priming inside the pair loop settling steady
         // state — the probed body would otherwise carry a longer warm-up
@@ -2375,8 +2376,10 @@ fn run_ab_pairs(
             &pair_cfg,
             || {
                 let pad_len = Some(layout_pad.next_pad_len());
-                redraw_pair(&candidate, &baseline, copies, &pair_cfg, pad_len)
-                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
+                redraw_pair(
+                    &candidate, &baseline, copies, cand_iters, base_iters, &pair_cfg, pad_len,
+                )
+                .map(|drawn| engine::ConfirmDraw::from(&drawn))
             },
         );
         outcome.id.clone_from(&meta.id);
@@ -2663,15 +2666,19 @@ fn settle_outcome<O: Settleable>(
 /// processes of this binary, so the placement of the two bodies is a
 /// fresh address-space draw instead of the parent's. A duplicated
 /// pair spawns one worker per copy of each arm, so the redraw cycles
-/// the same copy sweep as the first draw (DESIGN section 5.3); an
+/// the same copy sweep as the first draw; an
 /// unduplicated pair passes no copy key, so the workers serve the
 /// plain dyn-dispatched body — the same shape the first draw ran. The
-/// workers share one random-length layout pad (`pad_len`), like any
+/// workers run at the first draw's iteration counts (`cand_iters`,
+/// `base_iters`, the arms' probe results) instead of probing again.
+/// The workers share one random-length layout pad (`pad_len`), like any
 /// other draw.
 fn redraw_pair(
     candidate: &BenchMeta,
     baseline: &BenchMeta,
     copies: usize,
+    cand_iters: u64,
+    base_iters: u64,
     cfg: &MeasureConfig,
     pad_len: Option<u16>,
 ) -> Result<AbOutcome, Error> {
@@ -2700,7 +2707,7 @@ fn redraw_pair(
     let base = (0..copies)
         .map(|k| spawn(baseline, k))
         .collect::<Result<Vec<_>, _>>()?;
-    engine::compare_live_copies(cand, base, cfg)
+    engine::compare_live_copies(cand, base, cand_iters, base_iters, cfg)
 }
 
 /// The bench's effective measure config: `cfg` with the sample floor

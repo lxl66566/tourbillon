@@ -633,7 +633,7 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<Line>, token: 
     }
 }
 
-/// Child side of the comparison RPC (DESIGN sections 5.1 and 8): read
+/// Child side of the comparison RPC: read
 /// line-JSON commands from `reader`, execute them against the bench body
 /// `f`, write one line-JSON reply per command to `writer`.
 ///
@@ -652,8 +652,10 @@ fn read_loop(stdout: std::process::ChildStdout, tx: &mpsc::Sender<Line>, token: 
 /// handshake, first), `probe {slice_ns, optional resolution_ns and
 /// wall_budget_ns}`, `run {iters}`, `ping`; `done` or EOF ends the loop
 /// with Ok. An unknown or malformed command gets an error reply and
-/// aborts with Err. The probe doubles as the only warm-up phase: its
-/// timing rounds run `f` before the paired samples start.
+/// aborts with Err. The body runs only through the timing closure, so
+/// the warm-up is whichever timed call runs first, a probe's rounds or
+/// a `run`: a `run {iters: 1}` before any probe primes a one-time lazy
+/// initialization exactly as the probe's priming round does.
 pub fn worker_serve(
     mut reader: impl BufRead,
     mut writer: impl Write,
@@ -976,6 +978,44 @@ mod tests {
         assert_eq!(kind(&replies[1]), "probe_result");
         let iters = replies[1]["iters"].as_u64().expect("iters");
         assert!(iters > 1, "probe collapsed to iters={iters}");
+    }
+
+    #[test]
+    fn serve_run_before_any_probe_primes_lazy_init() {
+        // The first body call busy-waits 3 ms, then the body is
+        // nanosecond-scale. A `run` of one execution absorbs the init:
+        // its sample carries the 3 ms and the next run reports the
+        // steady state, so a parent that skips the probe and samples at
+        // an iteration count it already holds still measures primed
+        // samples.
+        let mut first = true;
+        let mut body = move || {
+            if first {
+                first = false;
+                let deadline = Instant::now() + Duration::from_millis(3);
+                while Instant::now() < deadline {}
+            }
+        };
+        let script = concat!(
+            "{\"type\":\"hello\",\"version\":3,\"bench_id\":\"lazy-run\"}\n",
+            "{\"type\":\"run\",\"iters\":1}\n",
+            "{\"type\":\"run\",\"iters\":1}\n",
+            "{\"type\":\"done\"}\n",
+        );
+        let (replies, result) = serve(script, "lazy-run", &mut body);
+        result.expect("serve ended cleanly on done");
+        assert_eq!(replies.len(), 3);
+        assert_eq!(kind(&replies[1]), "sample");
+        let priming_ns = replies[1]["ns"].as_u64().expect("priming ns");
+        assert!(
+            priming_ns >= 3_000_000,
+            "the first run carries the init: {priming_ns}"
+        );
+        let steady_ns = replies[2]["ns"].as_u64().expect("steady ns");
+        assert!(
+            steady_ns < 1_000_000,
+            "the second run reads the steady state: {steady_ns}"
+        );
     }
 
     #[test]

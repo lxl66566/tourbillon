@@ -44,23 +44,27 @@ pub fn copies_range(pcts: &[f64]) -> (f64, f64) {
         .fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)))
 }
 
-/// Fraction of `max_time_ns` a first draw may cost to earn a
-/// confirmation draw.
+/// Fraction of `max_time_ns` the confirmation sequence may cost: the
+/// requested draws run in full while `draws` times the projected
+/// per-draw cost stays within it.
 const CONFIRM_BUDGET_DIVISOR: u64 = 4;
 
-/// Fixed spawn-cost floor added to the first draw's wall time in the
-/// confirmation budget: the redraw pays two process spawns (exec,
-/// dynamic linking, plan construction, handshake) per copy on top of
-/// the repeated measurement.
-const SPAWN_FLOOR_NS: u64 = 30_000_000;
-
-/// Probe-cost floor per copy in slice multiples: a redraw re-probes
-/// every worker, and one probe costs up to the priming round plus five
-/// doubling rounds, each at `slice_ns` scale — two arms per copy. With
-/// this floor in the budget, a raised `--slice` can no longer make the
-/// projected draw cost (probes scale with it) outgrow the actual draw
-/// while the budget still projects it as free.
-const PROBE_FLOOR_SLICES: u64 = 6;
+/// Fixed spawn-cost floor per layout copy (one worker pair) added to
+/// the first draw's wall time in the confirmation budget: every redraw
+/// spawns its workers fresh — exec, dynamic linking, plan construction
+/// and the hello handshake — before the first sample, whatever the arms
+/// measure. Measured on 2026-12-05 on an idle Linux machine (32 cores)
+/// as the median over nine repetitions of spawn plus handshake plus the
+/// priming `run(1)` of the 16 workers of an eight-copy redraw: 1.4-1.8
+/// ms per copy for the release example binary (a nanosecond body and a
+/// 250 µs body alike) and 1.8-2.3 ms for the unoptimized e2e binary.
+/// The floor sits about ten times above that to hold on the CI
+/// platforms, where process creation is several times slower than on
+/// Linux (most of all on Windows) and slower again under load; at that
+/// margin a redraw's real spawn cost stays under the projection while
+/// eight copies add 120 ms per draw, so under a 2 s cap a first draw up
+/// to about 380 ms still confirms.
+const SPAWN_FLOOR_NS: u64 = 15_000_000;
 
 /// Magnitude tolerance of the confirmation: the two draws agree when
 /// `|pct1 - pct2| <= CONFIRM_MAGNITUDE_TOL * max(|pct1|, |pct2|)`
@@ -89,11 +93,14 @@ const CONFIRM_MAGNITUDE_TOL: f64 = 0.5;
 ///
 /// The returned record tells what happened ([`Confirmation`]); the caller
 /// derives the settled verdict from it. `None` means no confirmation was
-/// attempted. Each redraw costs about the first draw plus two process
-/// spawns per copy and one probe sequence per copy of both arms — a
-/// duplicated pair redraws through one worker pair per copy, and every
-/// worker re-probes before sampling — so the whole sequence runs only
-/// while `draws` times that projected cost stays within
+/// attempted. Each redraw repeats the first draw's measurement in
+/// freshly spawned workers, one pair of processes per layout copy: the
+/// pair redraw runs at the first draw's iteration counts and primes its
+/// workers the way the first draw primed its copies, and a `--compare`
+/// redraw repeats the probe its first draw's cost already carries, so
+/// the projected cost of a draw is the first draw's wall time plus
+/// `SPAWN_FLOOR_NS` per copy. The whole sequence runs only while `draws`
+/// times that cost stays within
 /// `max_time_ns / CONFIRM_BUDGET_DIVISOR`:
 /// light bodies always confirm, and an expensive draw keeps its
 /// single-draw verdict instead of multiplying a long measurement. The
@@ -113,16 +120,7 @@ pub fn confirm_verdict(
         return None;
     }
     let copies = copies.max(1) as u64;
-    let spawn_floor_ns = SPAWN_FLOOR_NS.saturating_mul(copies);
-    // Every redraw probes every copy of both arms before sampling.
-    let probe_floor_ns = cfg
-        .slice_ns
-        .saturating_mul(PROBE_FLOOR_SLICES)
-        .saturating_mul(2)
-        .saturating_mul(copies);
-    let per_draw_ns = first_cost_ns
-        .saturating_add(spawn_floor_ns)
-        .saturating_add(probe_floor_ns);
+    let per_draw_ns = first_cost_ns.saturating_add(SPAWN_FLOOR_NS.saturating_mul(copies));
     if per_draw_ns.saturating_mul(draws as u64) > cfg.max_time_ns / CONFIRM_BUDGET_DIVISOR {
         return Some(Confirmation::Skipped);
     }
@@ -209,60 +207,18 @@ mod tests {
     #[test]
     fn confirm_verdict_spawn_floor_scales_with_copies() {
         // A duplicated redraw spawns one worker pair per copy, so the
-        // budget gate adds the spawn floor per copy: the same first-draw
-        // cost attempts for one copy and skips for four.
-        let skipped = confirm_verdict(
-            Verdict::Regressed,
-            1.0,
-            29_999_999,
-            4,
-            1,
-            &cfg(240_000_000),
-            || panic!("no confirmation draw"),
-        );
-        assert_eq!(skipped, Some(Confirmation::Skipped));
-        let attempted = confirm_verdict(
-            Verdict::Regressed,
-            1.0,
-            29_999_999,
-            1,
-            1,
-            &cfg(260_000_000),
-            || {
-                Ok(ConfirmDraw {
-                    verdict: Verdict::Regressed,
-                    pct: 1.0,
-                    ci: (0.0, 2.0),
-                })
-            },
-        );
-        assert!(
-            matches!(attempted, Some(Confirmation::Confirmed { .. })),
-            "{attempted:?}"
-        );
-    }
-
-    #[test]
-    fn confirm_verdict_budget_counts_the_redraw_probes() {
-        // Every redraw probes each copy of both arms before sampling,
-        // and one probe costs up to six slice-scale rounds: with a big
-        // slice, the probe floor alone can exceed the budget even
-        // though the first draw itself was cheap. The projected cost
-        // must count it, or a raised --slice would buy redraws whose
-        // probes do not fit.
-        let big_slice = MeasureConfig {
-            slice_ns: 100_000_000,
-            ..cfg(240_000_000)
-        };
-        let skipped = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &big_slice, || {
+        // budget gate adds the spawn floor per copy: the same free first
+        // draw attempts for one copy and skips for eight, where the
+        // eight floors overrun the quarter of the cap.
+        let cap = SPAWN_FLOOR_NS
+            .saturating_mul(8)
+            .saturating_mul(CONFIRM_BUDGET_DIVISOR)
+            .saturating_sub(1);
+        let skipped = confirm_verdict(Verdict::Regressed, 1.0, 0, 8, 1, &cfg(cap), || {
             panic!("no confirmation draw")
         });
         assert_eq!(skipped, Some(Confirmation::Skipped));
-        let small = MeasureConfig {
-            slice_ns: 1_000,
-            ..cfg(240_000_000)
-        };
-        let attempted = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &small, || {
+        let attempted = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &cfg(cap), || {
             Ok(ConfirmDraw {
                 verdict: Verdict::Regressed,
                 pct: 1.0,
@@ -273,6 +229,30 @@ mod tests {
             matches!(attempted, Some(Confirmation::Confirmed { .. })),
             "{attempted:?}"
         );
+    }
+
+    #[test]
+    fn confirm_verdict_budget_ignores_the_slice() {
+        // The redraw never probes: it runs at the first draw's iteration
+        // counts, so the slice is no part of the projected cost and a
+        // raised --slice leaves the gate where a small one leaves it.
+        for slice_ns in [1_000, 100_000_000] {
+            let sized = MeasureConfig {
+                slice_ns,
+                ..cfg(240_000_000)
+            };
+            let attempted = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &sized, || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.0,
+                    ci: (0.0, 2.0),
+                })
+            });
+            assert!(
+                matches!(attempted, Some(Confirmation::Confirmed { .. })),
+                "slice {slice_ns} ns: {attempted:?}"
+            );
+        }
     }
 
     #[test]
@@ -289,24 +269,25 @@ mod tests {
     fn confirm_verdict_skips_expensive_draws() {
         // The budget gate compares the first draw's wall time plus the
         // spawn floor against a quarter of the cap: the redraw pays one
-        // more draw plus two process spawns on top of the first.
+        // more draw on top of the first, plus its worker spawns.
+        let budget = 60_000_000u64;
         let skipped = confirm_verdict(
             Verdict::Regressed,
             1.0,
-            30_000_001,
+            budget - SPAWN_FLOOR_NS + 1,
             1,
             1,
-            &cfg(240_000_000),
+            &cfg(budget * CONFIRM_BUDGET_DIVISOR),
             || panic!("no confirmation draw"),
         );
         assert_eq!(skipped, Some(Confirmation::Skipped));
         let attempted = confirm_verdict(
             Verdict::Regressed,
             1.0,
-            29_999_999,
+            budget - SPAWN_FLOOR_NS - 1,
             1,
             1,
-            &cfg(300_000_000),
+            &cfg(budget * CONFIRM_BUDGET_DIVISOR),
             || {
                 Ok(ConfirmDraw {
                     verdict: Verdict::Unchanged,
@@ -514,13 +495,14 @@ mod tests {
         // count: a draw affordable once skips when three would not fit,
         // all-or-nothing so the recorded draw count never quietly falls
         // short of the requested count.
+        let budget = 60_000_000u64;
         let skipped = confirm_verdict(
             Verdict::Regressed,
             1.0,
-            29_999_999,
+            budget - SPAWN_FLOOR_NS - 1,
             1,
             3,
-            &cfg(260_000_000),
+            &cfg(budget * CONFIRM_BUDGET_DIVISOR),
             || panic!("no confirmation draw"),
         );
         assert_eq!(skipped, Some(Confirmation::Skipped));
