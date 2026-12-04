@@ -3000,7 +3000,11 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
 /// change verdicts without the confirmation redraw (annotated, never
 /// silent). The ceremony's price is counted structurally, not by wall
 /// time: only the confirmation redraw spawns worker processes, so the
-/// adaptive pass's spawn count must beat the forced ceremony's.
+/// adaptive pass's spawn count must beat the forced ceremony's. The
+/// cheap-and-micro pairs sample at the scaled budget (about an eighth of
+/// the slice per sample, read off the arms' solo probe counts) without
+/// paying for it in verdicts: pair counts hold, no pair hits the cap, and
+/// no arm reads `too_fast` or `imprecise`.
 fn micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation() {
     let ws = TempWorkspace::new("micro-grid");
     let out = ws.run(&["ab", "--confirm-draws", "1", "--json", "-"]);
@@ -3013,14 +3017,47 @@ fn micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation() {
     for record in ab_records(&doc) {
         assert_eq!(record["layout_copies"], 8, "{record}");
         assert_ne!(record["inconclusive_reason"], "placement", "{record}");
+        assert_ne!(record["inconclusive_reason"], "cap", "{record}");
         let pcts = record["copy_pcts"].as_array().expect("copy pcts");
         assert_eq!(pcts.len(), 8, "every copy measured: {record}");
+    }
+    for result in results_of(&doc) {
+        assert_ne!(result["note"], "too_fast", "{result}");
+        assert_ne!(result["note"], "imprecise", "{result}");
     }
     let asym = ab_record(&doc, "ab/asym");
     assert_eq!(
         asym["confirmation"]["status"], "skipped-for-cost",
         "the adaptive skip is its own annotation: {asym}"
     );
+    // Pair counts hold at the scaled budget: a decisive change
+    // settles on the first sweep under the strict interval, an
+    // unchanged one within two sweeps of the copy grid.
+    assert_eq!(asym["pairs"], 8, "{asym}");
+    let env_pairs = ab_record(&doc, "ab/env")["pairs"].as_u64().expect("pairs");
+    assert!((8..=16).contains(&env_pairs), "ab/env pairs {env_pairs}");
+    // The scaled sample budget: each micro arm samples at about a
+    // MICRO_SAMPLE_DIVISOR-th of its full-slice probe count, which the
+    // arm's solo probe of the same run reports. Separate probes of the
+    // same body differ by a few percent, so the band is a factor of two
+    // either way.
+    for (pair, cand, base) in [
+        ("ab/asym", "ab/asym/candidate", "ab/asym/baseline"),
+        ("ab/env", "ab/env/candidate", "ab/env/baseline"),
+    ] {
+        let record = ab_record(&doc, pair);
+        for (field, arm) in [("cand_iters", cand), ("base_iters", base)] {
+            let pair_iters = record[field].as_u64().expect("pair sample count");
+            let solo_iters = result_by_id(&doc, arm)["samples"]["iters"]
+                .as_u64()
+                .expect("solo probe count");
+            let scaled = pair_iters * tourbillon::engine::MICRO_SAMPLE_DIVISOR;
+            assert!(
+                scaled * 2 >= solo_iters && scaled <= solo_iters * 2,
+                "{pair} {arm}: pair samples {pair_iters} against solo probe {solo_iters}"
+            );
+        }
+    }
     // The ceremony the forced pass still pays: the change verdicts
     // confirmed through worker redraws.
     assert_eq!(

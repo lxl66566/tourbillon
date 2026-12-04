@@ -405,8 +405,9 @@ impl PairGen {
         }
     }
 
-    /// One pair's raw sample times: `(candidate_ns, baseline_ns)`.
-    fn draw(&mut self) -> (u64, u64) {
+    /// One pair's raw sample times for `iters` executions per side:
+    /// `(candidate_ns, baseline_ns)`.
+    fn draw(&mut self, iters: u64) -> (u64, u64) {
         self.shared_state = self.drift_rho * self.shared_state
             + (1.0 - self.drift_rho * self.drift_rho).sqrt() * self.drift_cv * self.shared.gauss();
         let cand = (self.mu_base + self.delta)
@@ -414,35 +415,40 @@ impl PairGen {
             * (1.0 + self.cv * self.cand.gauss());
         let base = self.mu_base * (1.0 + self.shared_state) * (1.0 + self.cv * self.base.gauss());
         (
-            (cand * PAIR_ITERS as f64).round() as u64,
-            (base * PAIR_ITERS as f64).round() as u64,
+            (cand * iters as f64).round() as u64,
+            (base * iters as f64).round() as u64,
         )
     }
 }
 
-/// Replay one pair trial: batches and checkpoints mirror
-/// `pair::pair_loop`, verdicts and intervals come from the production
-/// `pair::assess`. Returns the stop point and reported diff CI, or
-/// `None` at the sample bound.
-fn replay_pair(seed: u64, delta: f64, cfg: &MeasureConfig) -> Option<(usize, (f64, f64))> {
+/// Replay one pair trial at `iters` executions per side: batches and
+/// checkpoints mirror `pair::pair_loop`, verdicts and intervals come from
+/// the production `pair::assess`. Returns the stop point and reported
+/// diff CI, or `None` at the sample bound.
+fn replay_pair(
+    seed: u64,
+    delta: f64,
+    cfg: &MeasureConfig,
+    iters: u64,
+) -> Option<(usize, (f64, f64))> {
     let mut stream = PairGen::new(seed, delta);
-    let iqr_floor_ns = cfg.timer_resolution_ns as f64 / PAIR_ITERS as f64;
+    let iqr_floor_ns = cfg.timer_resolution_ns as f64 / iters as f64;
     let mut log = pair::PairLog::new(1);
     let mut base_acc = stats::Welford::new();
     let mut next_check = pair::BATCH_PAIRS;
     loop {
         for _ in 0..pair::BATCH_PAIRS {
-            let (cand_ns, base_ns) = stream.draw();
+            let (cand_ns, base_ns) = stream.draw(iters);
             log.push(
                 &pair::Pair {
                     cand_ns,
                     base_ns,
                     copy: 0,
                 },
-                PAIR_ITERS as f64,
-                PAIR_ITERS as f64,
+                iters as f64,
+                iters as f64,
             );
-            base_acc.push(base_ns as f64 / PAIR_ITERS as f64);
+            base_acc.push(base_ns as f64 / iters as f64);
         }
         if log.len() > SAMPLE_BOUND {
             return None;
@@ -500,11 +506,12 @@ mod tests {
     /// order.
     struct GenSource {
         stream: PairGen,
+        iters: u64,
     }
 
     impl PairSource for GenSource {
         fn next_pair(&mut self) -> Result<Option<Pair>, Error> {
-            let (cand_ns, base_ns) = self.stream.draw();
+            let (cand_ns, base_ns) = self.stream.draw(self.iters);
             Ok(Some(Pair {
                 cand_ns,
                 base_ns,
@@ -601,9 +608,11 @@ mod tests {
         // the same stream.
         let cfg = sim_cfg(0.02);
         for seed in 1..=60u64 {
-            let replay = replay_pair(seed, 0.0, &cfg).expect("trial stops within the bound");
+            let replay =
+                replay_pair(seed, 0.0, &cfg, PAIR_ITERS).expect("trial stops within the bound");
             let mut src = GenSource {
                 stream: PairGen::new(seed, 0.0),
+                iters: PAIR_ITERS,
             };
             let out = pair::pair_loop(&mut src, PAIR_ITERS, PAIR_ITERS, 1, &cfg)
                 .expect("in-process pairs cannot fail");
@@ -614,13 +623,15 @@ mod tests {
     }
 
     /// Duplicated pair stream over a live generator: pair `i` measures
-    /// copy `i mod copies`, and every copy carries a fixed placement
-    /// offset on the diff, drawn once per trial from `N(0, sigma)`: the
-    /// link-time placement lottery the compiled copy sweep samples.
+    /// copy `i mod copies`, every copy carries a fixed placement offset on
+    /// the diff, drawn once per trial from `N(0, sigma)`, and each side
+    /// runs `iters` executions per sample: the link-time placement lottery
+    /// the compiled copy sweep samples.
     struct PlacementSource {
         stream: PairGen,
         offsets: Vec<f64>,
         pos: usize,
+        iters: u64,
     }
 
     impl PlacementSource {
@@ -631,7 +642,14 @@ mod tests {
                 stream: PairGen::new(seed, delta),
                 offsets,
                 pos: 0,
+                iters: PAIR_ITERS,
             }
+        }
+
+        /// The same stream sampling `iters` executions per side.
+        fn at_iters(mut self, iters: u64) -> Self {
+            self.iters = iters;
+            self
         }
     }
 
@@ -639,8 +657,8 @@ mod tests {
         fn next_pair(&mut self) -> Result<Option<Pair>, Error> {
             let copy = self.pos % self.offsets.len();
             self.pos += 1;
-            let (cand_ns, base_ns) = self.stream.draw();
-            let cand = cand_ns as f64 + self.offsets[copy] * PAIR_ITERS as f64;
+            let (cand_ns, base_ns) = self.stream.draw(self.iters);
+            let cand = cand_ns as f64 + self.offsets[copy] * self.iters as f64;
             Ok(Some(Pair {
                 cand_ns: cand.round() as u64,
                 base_ns,
@@ -884,7 +902,7 @@ mod tests {
             let mut covered = 0usize;
             let mut pairs_sum = 0.0;
             for seed in 1..=TRIALS {
-                if let Some((pairs, ci)) = replay_pair(seed as u64, 0.0, &cfg) {
+                if let Some((pairs, ci)) = replay_pair(seed as u64, 0.0, &cfg, PAIR_ITERS) {
                     stopped += 1;
                     pairs_sum += pairs as f64;
                     if ci.0 <= 0.0 && ci.1 >= 0.0 {
@@ -993,5 +1011,201 @@ mod tests {
             );
         }
         eprintln!("floor/bernstein findings took {:?}", started.elapsed());
+    }
+
+    /// One production `pair_loop` trial of the scaled-budget findings:
+    /// the stop as the loop reports it, plus whether the reported diff
+    /// CI covers the true diff.
+    struct ScaledTrial {
+        verdict: Verdict,
+        reason: Option<InconclusiveReason>,
+        pairs: usize,
+        covered: bool,
+    }
+
+    /// Tally of one cell of the scaled-budget findings: verdict shares,
+    /// the mean pair count and the CI coverage over the non-capped trials.
+    #[derive(Default)]
+    struct ScaledTally {
+        changed: usize,
+        unchanged: usize,
+        placement: usize,
+        capped: usize,
+        covered: usize,
+        pairs_sum: usize,
+    }
+
+    impl ScaledTally {
+        fn push(&mut self, trial: &ScaledTrial) {
+            match (trial.verdict, trial.reason) {
+                (Verdict::Improved | Verdict::Regressed, _) => self.changed += 1,
+                (Verdict::Unchanged, _) => self.unchanged += 1,
+                (Verdict::Inconclusive, Some(InconclusiveReason::Placement)) => self.placement += 1,
+                (Verdict::Inconclusive, _) => self.capped += 1,
+            }
+            self.pairs_sum += trial.pairs;
+            self.covered += usize::from(trial.covered);
+        }
+
+        fn report(&self, trials: usize) -> String {
+            let share = |n: usize| fmt_pct(n as f64 / trials as f64);
+            format!(
+                "changed {} unchanged {} placement {} capped {} mean pairs {:.1} covered {}",
+                share(self.changed),
+                share(self.unchanged),
+                share(self.placement),
+                share(self.capped),
+                self.pairs_sum as f64 / trials as f64,
+                fmt_pct(self.covered as f64 / (trials - self.capped) as f64)
+            )
+        }
+    }
+
+    /// Scaled sample budget findings for cheap-and-micro pairs: the same
+    /// seeds through the production `pair_loop` at the full probe count
+    /// (`PAIR_ITERS`, about one slice per sample) and at the count
+    /// `pair::micro_sample_iters` shrinks it to, unduplicated over the
+    /// true-diff axis (inside and clear of the noise band, at the
+    /// `TRIALS` of the coverage table) and over the eight-copy placement
+    /// grid of `duplicated_placement_findings`. The model's noise is per
+    /// sample and its placement offsets scale with the count, so the
+    /// shrunk count reaches the analysis through two terms only: the IQR
+    /// floor (`timer_resolution_ns / iters`: 0.020 against 0.160 ns per
+    /// iteration, both far under the diffs' spread of about 28 ns, so the
+    /// Tukey fences never move) and the integer rounding of the raw
+    /// samples (one nanosecond over the count, at most 0.011 ns per
+    /// iteration on a diff). A stop can still move to another checkpoint
+    /// when a CI edge sits within that shift of the noise band's edge or
+    /// of the precision bound, which happens in a fraction of a percent of
+    /// the trials; the bands carry those flips plus the ulp-level
+    /// platform noise in the RNG's transcendentals. The cap counts sample
+    /// time, so the shrunk runs carry a cap eight times smaller in time:
+    /// the same bound in pairs.
+    #[test]
+    fn micro_scaled_sample_budget_findings() {
+        const GRID_TRIALS: usize = 400;
+        const COPIES: usize = 8;
+        /// Verdict-or-reason flips one cell may carry between the counts.
+        const FLIP_TOLERANCE: usize = 3;
+        /// Largest share of a cell the verdict tallies may move by.
+        const TALLY_TOLERANCE: f64 = 0.02;
+        /// Largest relative move of a cell's mean pair count.
+        const PAIRS_TOLERANCE: f64 = 0.02;
+        /// Largest absolute move of a cell's CI coverage.
+        const COVERAGE_TOLERANCE: f64 = 0.02;
+        let shrunk_iters = pair::micro_sample_iters(PAIR_ITERS, &sim_cfg(0.02));
+        assert_eq!(
+            shrunk_iters,
+            PAIR_ITERS / pair::MICRO_SAMPLE_DIVISOR,
+            "the fine-clock floor sits under an eighth of the slice"
+        );
+        let started = Instant::now();
+        eprintln!(
+            "scaled budget: iters {PAIR_ITERS} -> {shrunk_iters}, iqr floor {:.3} -> {:.3} ns/iter",
+            TICK as f64 / PAIR_ITERS as f64,
+            TICK as f64 / shrunk_iters as f64
+        );
+        let trial =
+            |seed: u64, delta: f64, copies: usize, sigma: f64, iters: u64, cfg: &MeasureConfig| {
+                // The cap in pair-count terms: two slice-scale samples per
+                // pair, scaled to the count so both runs bound the same
+                // number of pairs.
+                let cfg = MeasureConfig {
+                    max_time_ns: 2 * SAMPLE_BOUND as u64 * iters * MU as u64,
+                    ..*cfg
+                };
+                let mut src = PlacementSource::new(seed, delta, copies, sigma).at_iters(iters);
+                let out = pair::pair_loop(&mut src, iters, iters, copies, &cfg)
+                    .expect("in-process pairs cannot fail");
+                let half = (out.ci.1 - out.ci.0) / 2.0;
+                ScaledTrial {
+                    verdict: out.verdict,
+                    reason: out.inconclusive_reason,
+                    pairs: out.pairs,
+                    covered: (out.diff_mean - delta).abs() <= half,
+                }
+            };
+        let check =
+            |label: &str, trials: usize, full: &ScaledTally, shrunk: &ScaledTally, flips: usize| {
+                eprintln!(
+                    "scaled {label}: full [{}] | shrunk [{}] | verdict flips {flips}",
+                    full.report(trials),
+                    shrunk.report(trials)
+                );
+                assert!(flips <= FLIP_TOLERANCE, "{label}: {flips} verdict flips");
+                for name in ["changed", "unchanged", "placement", "capped"] {
+                    let count = |t: &ScaledTally| match name {
+                    "changed" => t.changed,
+                    "unchanged" => t.unchanged,
+                    "placement" => t.placement,
+                    _ => t.capped,
+                } as f64
+                    / trials as f64;
+                    assert!(
+                        (count(full) - count(shrunk)).abs() <= TALLY_TOLERANCE,
+                        "{label}: {name} {} vs {}",
+                        fmt_pct(count(full)),
+                        fmt_pct(count(shrunk))
+                    );
+                }
+                let (mean_full, mean_shrunk) = (
+                    full.pairs_sum as f64 / trials as f64,
+                    shrunk.pairs_sum as f64 / trials as f64,
+                );
+                assert!(
+                    (mean_full - mean_shrunk).abs() <= PAIRS_TOLERANCE * mean_full,
+                    "{label}: mean pairs {mean_full} vs {mean_shrunk}"
+                );
+                let coverage = |t: &ScaledTally| t.covered as f64 / (trials - t.capped) as f64;
+                assert!(
+                    (coverage(full) - coverage(shrunk)).abs() <= COVERAGE_TOLERANCE,
+                    "{label}: coverage {} vs {}",
+                    fmt_pct(coverage(full)),
+                    fmt_pct(coverage(shrunk))
+                );
+            };
+        // Unduplicated: the default precision over the true-diff axis
+        // (inside and clear of the noise band).
+        let cfg = sim_cfg(0.02);
+        for delta in [0.0, 5.0, 20.0] {
+            let (mut full, mut shrunk) = (ScaledTally::default(), ScaledTally::default());
+            let mut flips = 0;
+            for seed in 1..=TRIALS {
+                let a = trial(seed as u64, delta, 1, 0.0, PAIR_ITERS, &cfg);
+                let b = trial(seed as u64, delta, 1, 0.0, shrunk_iters, &cfg);
+                flips += usize::from((a.verdict, a.reason) != (b.verdict, b.reason));
+                full.push(&a);
+                shrunk.push(&b);
+            }
+            check(
+                &format!("unduplicated delta {delta}"),
+                TRIALS,
+                &full,
+                &shrunk,
+                flips,
+            );
+        }
+        // The eight-copy placement grid of `duplicated_placement_findings`.
+        for sigma in [0.0, 3.0, 10.0, 30.0] {
+            for delta in [0.0, 5.0, 20.0] {
+                let (mut full, mut shrunk) = (ScaledTally::default(), ScaledTally::default());
+                let mut flips = 0;
+                for seed in 1..=GRID_TRIALS {
+                    let a = trial(seed as u64, delta, COPIES, sigma, PAIR_ITERS, &cfg);
+                    let b = trial(seed as u64, delta, COPIES, sigma, shrunk_iters, &cfg);
+                    flips += usize::from((a.verdict, a.reason) != (b.verdict, b.reason));
+                    full.push(&a);
+                    shrunk.push(&b);
+                }
+                check(
+                    &format!("placement K={COPIES} sigma={sigma} delta={delta}"),
+                    GRID_TRIALS,
+                    &full,
+                    &shrunk,
+                    flips,
+                );
+            }
+        }
+        eprintln!("scaled budget findings took {:?}", started.elapsed());
     }
 }

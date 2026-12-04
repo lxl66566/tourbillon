@@ -306,26 +306,69 @@ const MICRO_ITERS_PER_SAMPLE: u64 = 8;
 /// sample, so one execution of either arm costs at most an eighth of
 /// the slice scale and the draw's cost sits in the fixed ceremony
 /// (spawn floors, priming executions, the confirmation redraw) rather
-/// than in the measurement itself. Cheap-and-micro pairs trigger the
-/// cost-adaptive pair default (no confirmation redraw); slice-scale
-/// draws (one iteration per sample) keep the confirmation. Explicit
-/// knobs (pair spec or CLI) are never adjusted by this classification —
-/// the caller owns that resolution.
+/// than in the measurement itself. Cheap-and-micro pairs sample at the
+/// scaled budget ([`micro_sample_ns`]) and trigger the cost-adaptive
+/// pair default (no confirmation redraw); slice-scale draws (one
+/// iteration per sample) keep the full-slice samples and the
+/// confirmation. Explicit knobs (pair spec or CLI) are never adjusted
+/// by this classification — the caller owns that resolution.
 #[must_use]
 pub fn pair_is_micro(cand_iters: u64, base_iters: u64) -> bool {
     cand_iters >= MICRO_ITERS_PER_SAMPLE && base_iters >= MICRO_ITERS_PER_SAMPLE
 }
 
+/// Divisor of the per-sample budget of a cheap-and-micro pair
+/// ([`pair_is_micro`]): the probe sizes one sample to the slice target
+/// whatever the body costs, so a micro arm's sample spans thousands of
+/// timer ticks and over-delivers precision by orders of magnitude, and
+/// the pair loop's cost is its sampling time. Sampling at a
+/// `MICRO_SAMPLE_DIVISOR`-th of the slice ([`micro_sample_ns`]) shrinks
+/// the loop, the sweep and the redraw in proportion while one sample
+/// stays far above the clock-quantization floor.
+pub const MICRO_SAMPLE_DIVISOR: u64 = 8;
+
+/// Minimum duration of one sample of a cheap-and-micro pair's arms: the
+/// slice scaled by [`MICRO_SAMPLE_DIVISOR`], raised to the default-slice
+/// floor (`slice_floor_ns`, a thousand timer ticks — the quantization
+/// budget the default slice keeps) and never above the slice itself,
+/// so a coarse clock that pushes the floor past the slice leaves the
+/// pair at its probe count.
+#[must_use]
+pub fn micro_sample_ns(cfg: &MeasureConfig) -> u64 {
+    (cfg.slice_ns / MICRO_SAMPLE_DIVISOR)
+        .max(super::slice_floor_ns(cfg.timer_resolution_ns))
+        .min(cfg.slice_ns)
+}
+
+/// Iteration count one arm of a cheap-and-micro pair samples at: the
+/// smallest count whose sample lasts at least [`micro_sample_ns`],
+/// derived from the arm's full-slice probe count (`probe_iters`
+/// executions span the slice). Rounding up keeps every sample at or
+/// above the budget: an arm barely over the micro line (eight
+/// iterations per slice) runs one execution per sample, and an arm
+/// whose budget the clock floor raised runs the correspondingly longer
+/// sample.
+#[must_use]
+pub fn micro_sample_iters(probe_iters: u64, cfg: &MeasureConfig) -> u64 {
+    let budget_ns = micro_sample_ns(cfg);
+    // u128: a u32-range count times a slice hours wide overflows u64.
+    let scaled =
+        (u128::from(probe_iters) * u128::from(budget_ns)).div_ceil(u128::from(cfg.slice_ns));
+    u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
+}
+
 /// Probe one arm body of an in-process pair and return the iteration
-/// count its samples run at: the same probe as the solo flow, sizing one
-/// sample to the slice target, with the probe rounds as the warm-up. The
-/// dispatch layer probes each arm once, feeds the results into
-/// [`compare_arms_probed`], and classifies the pair's cost from them
-/// (see [`pair_is_micro`]) — the estimate reuses a probe the pair loop
-/// needs anyway, so it is free. Under the CPU clock the probe carries a
-/// wall budget of the run's `max_time`: CPU-cost sizing cannot see the
-/// wall waits a wait-dominated arm spends, so every round request is
-/// clamped by the body's observed wall cost.
+/// count its full-slice samples would run at: the same probe as the solo
+/// flow, sizing one sample to the slice target, with the probe rounds as
+/// the warm-up. The dispatch layer probes each arm once, feeds the
+/// results into [`compare_arms_probed`], and classifies the pair's cost
+/// from them (see [`pair_is_micro`]); a cheap-and-micro pair scales the
+/// counts down to its sample budget ([`micro_sample_iters`]) — the
+/// estimate reuses a probe the pair loop needs anyway, so it is free.
+/// Under the CPU clock the probe carries a wall budget of the run's
+/// `max_time`: CPU-cost sizing cannot see the wall waits a
+/// wait-dominated arm spends, so every round request is clamped by the
+/// body's observed wall cost.
 pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
     super::run_probe(&mut |iters| time_n(cfg.timer, iters, f), cfg)
 }
@@ -335,9 +378,11 @@ pub fn probe_arm(f: BenchFn<'_>, cfg: &MeasureConfig) -> u64 {
 /// `base` carry one body per copy (equal lengths), and pair `i` measures
 /// copy `i % copies` of both arms, so the draw sweeps the placement fixed
 /// at link time while the loop stays interleaved and drift-cancelled.
-/// `cand_iters` and `base_iters` are the probe results of the two arms'
-/// first copies (see [`probe_arm`]), so a caller that probed to classify
-/// the pair's cost reuses the same warm-up for the measurement instead of
+/// `cand_iters` and `base_iters` are the counts the samples run at: the
+/// probe results of the two arms' first copies (see [`probe_arm`]) or,
+/// on a cheap-and-micro pair, their scaled sample budget
+/// ([`micro_sample_iters`]), so a caller that probed to classify the
+/// pair's cost reuses the same warm-up for the measurement instead of
 /// probing twice. Every copy is primed once with a single timed
 /// execution — the worker redraw gives its workers the same priming —
 /// so copies 1..K-1 start steady instead of warming up inside the
@@ -1189,6 +1234,69 @@ mod tests {
             "a slice-scale arm keeps the rigor"
         );
         assert!(!pair_is_micro(1, 1));
+    }
+
+    #[test]
+    fn micro_sample_budget_is_the_slice_over_the_divisor() {
+        // Default slice on a fine clock: a thousand ticks (20 µs) sit far
+        // under an eighth of 5 ms, so the budget is exactly slice / 8
+        // and the count scales with it — a 5000-iteration arm (1 µs per
+        // execution) samples 625 executions, 625 µs per sample.
+        let cfg = MeasureConfig {
+            slice_ns: 5_000_000,
+            timer_resolution_ns: 20,
+            ..cfg(u64::MAX)
+        };
+        assert_eq!(micro_sample_ns(&cfg), 625_000);
+        assert_eq!(micro_sample_iters(5_000, &cfg), 625);
+        assert_eq!(
+            micro_sample_iters(8, &cfg),
+            1,
+            "an arm barely over the line"
+        );
+        // Rounding up: the sample never falls under the budget, so nine
+        // iterations per slice sample two executions, never one.
+        assert_eq!(micro_sample_iters(9, &cfg), 2);
+        assert_eq!(micro_sample_iters(6_404, &cfg), 801);
+        assert_eq!(
+            micro_sample_iters(0, &cfg),
+            1,
+            "a degenerate probe still samples"
+        );
+        // An uncalibrated resolution (programmatic callers) leaves the
+        // floor at zero.
+        let uncalibrated = MeasureConfig {
+            timer_resolution_ns: 0,
+            ..cfg
+        };
+        assert_eq!(micro_sample_ns(&uncalibrated), 625_000);
+    }
+
+    #[test]
+    fn micro_sample_budget_stays_above_the_clock_floor_and_below_the_slice() {
+        // Explicit 100 µs slice on a 20 ns clock: an eighth (12.5 µs)
+        // sits under the thousand-tick floor (20 µs), so the budget is
+        // the floor and the count follows it — eight iterations per slice
+        // (12.5 µs each) need two executions to span 20 µs.
+        let small = MeasureConfig {
+            slice_ns: 100_000,
+            timer_resolution_ns: 20,
+            ..cfg(u64::MAX)
+        };
+        assert_eq!(micro_sample_ns(&small), 20_000);
+        assert_eq!(micro_sample_iters(8, &small), 2);
+        assert_eq!(micro_sample_iters(50, &small), 10);
+        assert_eq!(micro_sample_iters(1_000, &small), 200);
+        // A coarse clock whose floor exceeds an explicit slice: the
+        // budget never grows past the slice, so the pair keeps its full
+        // probe count.
+        let coarse = MeasureConfig {
+            slice_ns: 5_000_000,
+            timer_resolution_ns: 200_000,
+            ..cfg(u64::MAX)
+        };
+        assert_eq!(micro_sample_ns(&coarse), 5_000_000);
+        assert_eq!(micro_sample_iters(5_000, &coarse), 5_000);
     }
 
     #[test]

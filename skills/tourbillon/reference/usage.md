@@ -109,7 +109,7 @@ Comparisons stop early when the CI is precise or clearly outside the ±noise ban
 | `--no-resume` | re-measure even when cached results match |
 | `--rerun <pattern>` | re-measure matching benches, resume the rest |
 | `--gc <n>` | prune cached executables, keep newest n (default 8) |
-| `--slice <dur>` | probe target per batch (default 5ms, min 100us) |
+| `--slice <dur>` | probe target per batch (default 5ms, min 100us); cheap-and-micro A/B pairs sample at about an eighth of it per sample |
 | `--timer <wall\|cpu>` | clock the samples measure on (default wall; `cpu` = thread CPU time, Unix only) |
 | `--precision <pct>` | target CI half-width (default 2%) |
 | `--confidence <pct>` | CI level (default 95%) |

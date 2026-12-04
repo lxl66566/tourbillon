@@ -2254,17 +2254,14 @@ fn compare_bench(
     Ok(Some(comparison))
 }
 
-/// The A/B pair section of one run: every selected
-/// pair measures fresh, interleaved in this process, regardless of
-/// `--compare` — the pair ratio is its own question (arm vs arm),
-/// independent of the build-vs-build comparison, and cached arm results
-/// never stand in for it. The pair record goes to the run document only:
-/// the arms persist their solo results like any bench, and the ratio
-/// itself is meaningless to resume (always re-measured). Pairs are
-/// whole-suite-budget items like benches: once the `--max-suite-time`
-/// cap fires, a not-yet-started pair is skipped and named, because its
-/// fresh interleaved measurement is exactly the kind of work the budget
-/// bounds.
+/// The A/B pair section of one run: every selected pair measures fresh,
+/// interleaved in this process, regardless of `--compare` — the pair ratio is its own question
+/// (arm vs arm), independent of the build-vs-build comparison, and cached arm results never stand
+/// in for it. The pair record goes to the run document only: the arms persist their solo results
+/// like any bench, and the ratio itself is meaningless to resume (always re-measured). Pairs are
+/// whole-suite-budget items like benches: once the `--max-suite-time` cap fires, a not-yet-started
+/// pair is skipped and named, because its fresh interleaved measurement is exactly the kind of work
+/// the budget bounds.
 ///
 /// Rigor resolution per pair, in the established ownership order — the
 /// pair's explicit spec knob, an explicit CLI flag, then the default:
@@ -2278,10 +2275,15 @@ fn compare_bench(
 ///   ([`engine::pair_is_micro`]), where the redraw's fixed ceremony (worker spawns, priming) would
 ///   dominate the measurement. The skip is recorded in the outcome
 ///   (`Confirmation::SkippedForCost`), never silent.
+/// - Sample budget: a cheap-and-micro pair samples each arm at the scaled budget
+///   ([`engine::micro_sample_iters`]): one sample lasts about a [`engine::MICRO_SAMPLE_DIVISOR`]-th
+///   of the slice, never under the clock's thousand-tick floor, because the full-slice probe
+///   over-delivers precision on a micro body and the loop's cost is its sampling time. Any other
+///   pair samples at its full probe count.
 ///
 /// The cost estimate is free: both arms probe before the pair loop
-/// anyway, and the probe results feed the pair draw directly
-/// ([`engine::compare_arms_probed`]).
+/// anyway, and the probe results classify the pair, size its samples and
+/// feed the pair draw directly ([`engine::compare_arms_probed`]).
 fn run_ab_pairs(
     cli: &cli::Cli,
     pairs: Vec<PlannedAbPair>,
@@ -2350,6 +2352,16 @@ fn run_ab_pairs(
         let cand_iters = engine::probe_arm(&mut *cand_probe[0], &pair_cfg);
         let base_iters = engine::probe_arm(&mut *base_probe[0], &pair_cfg);
         let micro = engine::pair_is_micro(cand_iters, base_iters);
+        // Sample budget: a cheap-and-micro pair samples each arm at the
+        // scaled count; any other pair keeps its full-slice probe count.
+        let (cand_iters, base_iters) = if micro {
+            (
+                engine::micro_sample_iters(cand_iters, &pair_cfg),
+                engine::micro_sample_iters(base_iters, &pair_cfg),
+            )
+        } else {
+            (cand_iters, base_iters)
+        };
         let (mut cand_bodies, mut base_bodies) =
             if copies == 1 { (cand_probe, base_probe) } else { start(copies) };
         let cand: Vec<BenchFn> = cand_bodies
@@ -2366,6 +2378,9 @@ fn run_ab_pairs(
         let first_cost_ns = elapsed_ns_since(started);
         let (draws, confirm_skipped_for_cost) =
             confirm_draws_resolution(confirm_draws, cli.confirm_draws, micro);
+        // The redraw runs at the first draw's scaled counts through
+        // `redraw_pair`'s explicit iteration arguments, so its samples
+        // land at the same budget without re-probing.
         settle_outcome(
             &mut outcome,
             &meta.id,
