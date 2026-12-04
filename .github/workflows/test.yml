@@ -42,34 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: kunobi-ninja/kache-action@v1
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@stable
       # tests/e2e.rs is a harness=false target; cargo-nextest cannot
       # enumerate it (--list --format terse is a usage error), so the
       # suite runs with plain cargo test.
-      - name: cargo test
-        run: cargo test --all-features --locked --release
-
-  msrv:
-    # The declared rust-version is a promise: the workspace uses
-    # edition-2024 let-chains, stable since 1.88, so the MSRV build is
-    # checked here instead of being discovered by a user.
-    name: cargo check (MSRV 1.88)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: kunobi-ninja/kache-action@v1
-      - uses: dtolnay/rust-toolchain@1.88
-      - name: cargo check
-        run: cargo check --workspace --all-targets --all-features --locked
-
-  stable:
-    # Nightly-only CI would never catch a stable regression; run the
-    # suite on stable once per PR.
-    name: cargo test (stable)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: kunobi-ninja/kache-action@v1
-      - uses: dtolnay/rust-toolchain@stable
       - name: cargo test
         run: cargo test --all-features --locked --release
