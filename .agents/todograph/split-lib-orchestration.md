@@ -1,12 +1,14 @@
 ---
 id: split-lib-orchestration
 description: Split lib.rs (~2.9k prod lines) into run/orchestration, comparison-target, and run-metadata modules; report/history are secondary candidates
-status: open
+status: done
 priority: 2
 type: task
 tags: [refactor]
+assignee: r3-split
 created_at: 2026-12-04T19:40:57.268956649Z
-updated_at: 2026-12-04T19:40:57.268956649Z
+updated_at: 2026-12-04T20:21:07.818904702Z
+done_at: 2026-12-04T20:21:07.818904702Z
 ---
 `tourbillon/src/lib.rs` is ~2,933 production lines mixing three responsibilities: public registration API and crate docs (~150-900), main/worker dispatch (`main`, `main_with`, `run`, `run_worker`, ~900-1150), and run orchestration (~1150-2945: `plan`, `run_benches` ~370 lines, `measure_bench` ~195, `compare_bench`, `run_ab_pairs`, comparison-target resolution, settlement, run metadata/persistence, `SuiteClock`). criterion keeps the comparable logic in `benchmark_group.rs` (499 lines) + `routine.rs`, leaving `lib.rs` as API. Reviewing or rebasing orchestration currently means reading the crate root.
 

@@ -339,10 +339,10 @@ impl Cli {
     #[must_use]
     pub fn measure_config(&self) -> MeasureConfig {
         MeasureConfig {
-            slice_ns: crate::nanos_saturated(self.slice),
+            slice_ns: crate::run_meta::nanos_saturated(self.slice),
             precision: self.precision,
             confidence: self.confidence,
-            max_time_ns: crate::nanos_saturated(self.max_time),
+            max_time_ns: crate::run_meta::nanos_saturated(self.max_time),
             noise_threshold: self.noise_threshold,
             min_samples: self.min_samples.unwrap_or(DEFAULT_MIN_SAMPLES),
             timer: self.timer,
