@@ -19,7 +19,7 @@ pub use worker::{
     worker_read_timeout, worker_serve,
 };
 
-pub use crate::types::{ConfirmDraw, Timer};
+pub use crate::types::{ConfirmDraw, ConfirmPath, Timer};
 
 mod clock;
 mod confirm;

@@ -237,11 +237,12 @@ fn note_present(outcome: &BenchOutcome, share_threshold: f64) -> bool {
 /// Verdict cell for the compare and pair tables:
 /// the verdict word plus separate annotation spans — the `inconclusive`
 /// stop reason (the cap and a failed layout confirmation call for
-/// different actions) and a failed-confirmation marker. The
-/// parentheticals are droppable spans, shortened away under terminal
-/// width pressure, because the footnote under the table explains each
-/// annotation; a confirmed change verdict stays clean. Returns the
-/// style too — the delta cell colors its percent with it.
+/// different actions), a failed-confirmation marker, and the
+/// in-process grade of a confirmation settled without a fresh-process
+/// draw. The parentheticals are droppable spans, shortened away under
+/// terminal width pressure, because the footnote under the table
+/// explains each annotation; a confirmed change verdict stays clean.
+/// Returns the style too — the delta cell colors its percent with it.
 fn verdict_cell(
     verdict: Verdict,
     inconclusive_reason: Option<InconclusiveReason>,
@@ -271,6 +272,12 @@ fn verdict_cell(
     }
     if matches!(confirmation, Some(Confirmation::SkippedForCost)) {
         spans.push(Span::droppable(" (confirm skipped)".to_owned(), style));
+    }
+    if matches!(
+        confirmation,
+        Some(Confirmation::ConfirmedInProcess { .. } | Confirmation::UnconfirmedInProcess { .. })
+    ) {
+        spans.push(Span::droppable(" (confirm in-process)".to_owned(), style));
     }
     (Cell::spans(spans, Align::Left), style)
 }
@@ -565,8 +572,8 @@ fn verdict_footnotes<'a>(
     >,
     has_copy_spread: bool,
 ) -> Vec<(&'static str, &'static str)> {
-    let (mut cap, mut unconfirmed, mut placement, mut failed, mut skipped) =
-        (false, false, false, false, false);
+    let (mut cap, mut unconfirmed, mut placement, mut failed, mut skipped, mut in_process) =
+        (false, false, false, false, false, false);
     for (verdict, reason, confirmation) in rows {
         if verdict == Verdict::Inconclusive
             && let Some(reason) = reason
@@ -583,6 +590,14 @@ fn verdict_footnotes<'a>(
         if matches!(confirmation, Some(Confirmation::SkippedForCost)) {
             skipped = true;
         }
+        if matches!(
+            confirmation,
+            Some(
+                Confirmation::ConfirmedInProcess { .. } | Confirmation::UnconfirmedInProcess { .. }
+            )
+        ) {
+            in_process = true;
+        }
     }
     let mut notes = Vec::new();
     if cap {
@@ -595,8 +610,8 @@ fn verdict_footnotes<'a>(
     if unconfirmed {
         notes.push((
             "inconclusive (unconfirmed)",
-            "the fresh-process re-measurement disagreed, so the change was layout luck, not real; \
-             a larger budget will not help",
+            "the confirmation re-measurement disagreed, so the change was not reproduced; a \
+             larger budget will not help",
         ));
     }
     if placement {
@@ -619,6 +634,14 @@ fn verdict_footnotes<'a>(
             "the pair's probes classified it cheap-and-micro, so the cost-adaptive default \
              skipped the confirmation redraw; the change verdict stands without a fresh-process \
              check — pass --confirm-draws 1 to force one",
+        ));
+    }
+    if in_process {
+        notes.push((
+            "(confirm in-process)",
+            "the confirmation redraw reran the pair loop in-process over the same compiled layout \
+             copies: it re-checks the verdict against fresh sampling noise and drift, without the \
+             fresh-process placement draw; a fresh-process confirmation is the higher grade",
         ));
     }
     if has_copy_spread {
@@ -1595,7 +1618,7 @@ sort
         .expect("render");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
-            text.contains("inconclusive (unconfirmed): the fresh-process re-measurement disagreed"),
+            text.contains("inconclusive (unconfirmed): the confirmation re-measurement disagreed"),
             "{text}"
         );
         assert!(
@@ -1840,6 +1863,47 @@ sort
                     && explanation.contains("--confirm-draws 1 to force one")
             }),
             "the footnote names the forcing knob: {notes:?}"
+        );
+
+        // The in-process grade is its own annotation, distinct from a
+        // plain confirmation: a change verdict settled without a
+        // fresh-process draw stays marked, and a downgraded record
+        // carries the stop reason beside the grade.
+        let mut confirmed_local = ab_table_rows(-89.5, Verdict::Improved);
+        confirmed_local.1.confirmation = Some(Confirmation::ConfirmedInProcess {
+            second_pct: -88.0,
+            second_ci: (-89.0, -87.0),
+            draws: Vec::new(),
+        });
+        let out = ab_table(&[confirmed_local.clone()]).render(140, false);
+        assert!(out.contains("improved (confirm in-process)"), "{out}");
+        let notes = verdict_footnotes(
+            std::iter::once((
+                confirmed_local.1.verdict,
+                confirmed_local.1.inconclusive_reason,
+                confirmed_local.1.confirmation.as_ref(),
+            )),
+            false,
+        );
+        assert!(
+            notes.iter().any(
+                |(annotation, explanation)| *annotation == "(confirm in-process)"
+                    && explanation.contains("without the fresh-process placement draw")
+            ),
+            "the footnote names the grade: {notes:?}"
+        );
+        let mut downgraded_local = ab_table_rows(2.0, Verdict::Inconclusive);
+        downgraded_local.1.inconclusive_reason = Some(InconclusiveReason::Unconfirmed);
+        downgraded_local.1.confirmation = Some(Confirmation::UnconfirmedInProcess {
+            second_verdict: Verdict::Unchanged,
+            second_pct: 0.0,
+            second_ci: (0.0, 0.0),
+            draws: Vec::new(),
+        });
+        let out = ab_table(&[downgraded_local]).render(140, false);
+        assert!(
+            out.contains("inconclusive (unconfirmed) (confirm in-process)"),
+            "{out}"
         );
     }
 

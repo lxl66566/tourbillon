@@ -304,14 +304,15 @@ const MICRO_ITERS_PER_SAMPLE: u64 = 8;
 /// Whether a pair's probe results classify it cheap-and-micro: both
 /// arms probe to at least `MICRO_ITERS_PER_SAMPLE` iterations per
 /// sample, so one execution of either arm costs at most an eighth of
-/// the slice scale and the draw's cost sits in the fixed ceremony
-/// (spawn floors, priming executions, the confirmation redraw) rather
-/// than in the measurement itself. Cheap-and-micro pairs sample at the
-/// scaled budget ([`micro_sample_ns`]) and trigger the cost-adaptive
-/// pair default (no confirmation redraw); slice-scale draws (one
+/// the slice scale and a fresh-process redraw's fixed ceremony (worker
+/// spawns, priming executions) would dominate the draw's sampling cost.
+/// Cheap-and-micro pairs sample at the
+/// scaled budget ([`micro_sample_ns`]) and settle their change verdicts
+/// through the in-process confirmation redraw; slice-scale draws (one
 /// iteration per sample) keep the full-slice samples and the
-/// confirmation. Explicit knobs (pair spec or CLI) are never adjusted
-/// by this classification — the caller owns that resolution.
+/// fresh-process confirmation. Explicit knobs (pair spec or CLI) are
+/// never adjusted by this classification — the caller owns that
+/// resolution.
 #[must_use]
 pub fn pair_is_micro(cand_iters: u64, base_iters: u64) -> bool {
     cand_iters >= MICRO_ITERS_PER_SAMPLE && base_iters >= MICRO_ITERS_PER_SAMPLE

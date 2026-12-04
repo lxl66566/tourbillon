@@ -129,7 +129,7 @@ fn main() {
 
 第一个闭包是 candidate，第二个是 baseline；报告会输出独立的 A/B 表格，带交替执行的比率和 verdict，pair 回归时同样以退出码 1 阻断 `cargo bench`。与 setup 形式同理，按主体需要什么来选：只读负载用 `ab_pair`，原地修改输入的负载用 `ab_pair_mut`，跨迭代持有可变状态（复用的解码器和输出缓冲）的负载用 `ab_pair_state`——每个 arm 是一个按 draw 调用的工厂，每次测量都重建新状态，共享输入仍是同一份字节；`.with_arm_names("zstdx", "libzstd")` 可在实现名比 candidate/baseline 更可读时重命名 arm id。`--no-ab` 跳过一次运行的 pair 测量。
 
-`regressed` 或 `improved` 的 verdict 不会只凭一次测量下结论。两段代码在内存里的落点在进程启动时一次定死，每次运行都不一样，而落点带来的快慢差轻松就有几个百分点，偶尔大得多。所以 change verdict 会在新进程里再测一遍，第二次也测到方向相同、大小相近的变化才保留；两次对不上就降级为 `inconclusive (unconfirmed)`——那个变化只是落点运气，加大预算救不回来。重测没能跑起来（比如 worker 崩溃）时保留第一次的结论，标注 `(confirm failed)`；慢的 bench 跳过重测，保留单次结论。`--confirm-draws K`（默认 1，`0` 关闭）让更严格的门禁多测几遍。
+`regressed` 或 `improved` 的 verdict 不会只凭一次测量下结论。两段代码在内存里的落点在进程启动时一次定死，每次运行都不一样，而落点带来的快慢差轻松就有几个百分点，偶尔大得多。所以 change verdict 会在新进程里再测一遍，第二次也测到方向相同、大小相近的变化才保留；两次对不上就降级为 `inconclusive (unconfirmed)`——那个变化只是落点运气，加大预算救不回来。重测没能跑起来（比如 worker 崩溃）时保留第一次的结论，标注 `(confirm failed)`；慢的 bench 跳过重测，保留单次结论。`--confirm-draws K`（默认 1，`0` 关闭）让更严格的门禁多测几遍。两条臂都以微秒级测出的 pair 在默认下不走新进程：重测在进程内重跑同一批编译副本，只付采样成本，证据等级低一等，表格里标注 `(confirm in-process)`。
 
 还有一部分落点效应在链接时就定死了，换多少个新进程都躲不开。进程内的 A/B pair 因此把每条臂编译成多个位于不同地址的副本（`--layout-copies`，默认 4，`0` 关闭，单个 pair 可用 `.layout_copies(K)` 覆盖），轮流测量。结果随副本翻转的 verdict 会降级为 `inconclusive (placement)`，副本之间对不上时表格会打印各副本的取值范围。示例套件里的 `sum_styles` 假回归就是这样退役的：两条语义相同的循环在单一固定地址对上读 +90%，开启副本后每次都是约 +0.1% 的 `unchanged`。
 

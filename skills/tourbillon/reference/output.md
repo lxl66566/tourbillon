@@ -40,7 +40,7 @@ The table sheds width in value order: `note`, then `samples`, then `throughput`,
 - `unchanged`: CI inside the noise band.
 - `inconclusive`: the time cap hit first (`cap`), a change verdict failed its layout confirmation (`unconfirmed`), or a duplicated pair's copies disagree so widely that the pooled interval converged onto a width that still straddles the noise band (`placement`). The reason appears as the table parenthetical and as `inconclusive_reason` in JSON; a larger budget helps the cap, never a layout reason.
 
-A change verdict on a cheap-and-micro A/B pair settles without the confirmation redraw (cost-adaptive confirmation default), annotated `(confirm skipped)` / `skipped-for-cost`; an explicit `--confirm-draws 0` is the caller's choice and carries no annotation. The machinery: [fine-control.md](fine-control.md).
+A change verdict on a cheap-and-micro A/B pair settles through the in-process confirmation redraw (cost-adaptive confirmation default), annotated `(confirm in-process)` / `confirmed-in-process` — a lower evidence grade than the fresh-process confirmation a slice-scale pair gets, because the in-process draw re-checks the verdict without a fresh address-space placement. An explicit `--confirm-draws` count (pair spec or CLI flag) asks for the fresh-process redraw instead; `0` disables the confirmation and carries no annotation. The machinery: [fine-control.md](fine-control.md).
 
 ## Run-level stderr lines
 
@@ -54,7 +54,7 @@ One document per run: `--json <path>` writes a file, `--json -` writes pure JSON
 - Per-bench results: raw samples (`samples`: `iters`, `count`, untrimmed `ns`), provenance (`measured`/`cached`), spread fields (`median_ns`, `mad_ns`, `min_ns`/`max_ns`, Tukey-fenced `fenced_lo_ns`/`fenced_hi_ns`), `tags` when declared.
 - An optional `throughput` object: `unit` (`bytes` IEC | `bytes_decimal` | `bits` | `elements`), `count`, `per_sec`, rate CI `per_sec_lo`/`per_sec_hi`.
 - Optional `halves_ratio` (solo only; a departure of 10% or more annotates `drift ±N%`; interleaved samples carry no ratio), `clone_share_pct` (cloning entries), `kernel_share_pct` (Unix).
-- Comparison records: both sides' raw per-pair samples (`a_samples`/`b_samples`), `baseline_note`, `baseline_config_hash` (a mismatch with the run's `config_hash` surfaces as `baseline_config_differs: true`), and the `confirmation` object (`status`: `confirmed`/`unconfirmed`/`failed`/`skipped`/`skipped-for-cost`) plus a `draws` array for multi-draw runs.
+- Comparison records: both sides' raw per-pair samples (`a_samples`/`b_samples`), `baseline_note`, `baseline_config_hash` (a mismatch with the run's `config_hash` surfaces as `baseline_config_differs: true`), and the `confirmation` object (`status`: `confirmed`/`confirmed-in-process`/`unconfirmed`/`unconfirmed-in-process`/`failed`/`skipped`/`skipped-for-cost`) plus a `draws` array of every completed draw.
 - An `ab` array (absent without pairs or under `--no-ab`): per pair the ids, `cand_iters`/`base_iters` (asymmetric arms' independent counts), `cand_mean_ns`/`cand_ci`, `diff_mean_ns`/`pct`/`ci`, `confidence_level`, `verdict`, `pairs`, the raw per-pair sample arrays `cand_samples`/`base_samples`, `tags` when declared, and — on a duplicated pair — `layout_copies`, `copy_pcts`, `copy_pairs`, `copy_pct_spread` (omitted unduplicated; the table appends the copy range to the delta cell when the spread exceeds the tolerance).
 
 ## Exit codes

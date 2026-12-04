@@ -313,10 +313,10 @@ fn e2e_registry() -> tourbillon::RegistryBuilder {
         // redraw serves both arms in fresh worker processes, where the
         // bodies are identical, so the verdict fails to reproduce and
         // downgrades to `inconclusive (unconfirmed)`. The explicit
-        // per-pair `confirm_draws(1)` overrides the cost-adaptive
-        // default — the pair is micro-cheap, and this test pair exists
-        // to exercise the confirmation downgrade path, so the run's
-        // default knobs must not skip it.
+        // per-pair `confirm_draws(1)` asks for the fresh-process redraw
+        // — the pair is micro-cheap, so the cost-adaptive default would
+        // settle it in-process, where the candidate's extra work
+        // reproduces and no downgrade happens.
         .ab_pair(
             tourbillon::ab_pair(
                 "ab/layout",
@@ -866,8 +866,8 @@ fn run_tests() -> i32 {
             min_samples_floor_covers_solo_and_pair_loops,
         ),
         (
-            "micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation",
-            micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation,
+            "micro_pair_grid_confirms_in_process_without_worker_spawns",
+            micro_pair_grid_confirms_in_process_without_worker_spawns,
         ),
         (
             "clone_share_measures_annotates_and_persists",
@@ -2275,9 +2275,10 @@ fn ab_records(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
 }
 
 /// Worker-process spawns a pair record implies: the first draw runs
-/// in-process, so only the confirmation redraw spawns workers — one
-/// per layout copy of each arm per completed draw. The confirmation
-/// ceremony's structural price.
+/// in-process, so a fresh-process confirmation redraw spawns workers —
+/// one per layout copy of each arm per completed draw — while an
+/// in-process redraw spawns none. The confirmation ceremony's structural
+/// price.
 fn worker_spawns(record: &serde_json::Value) -> u64 {
     let copies = record
         .get("layout_copies")
@@ -2285,12 +2286,22 @@ fn worker_spawns(record: &serde_json::Value) -> u64 {
         .unwrap_or(1);
     let draws = match record.get("confirmation") {
         None => 0,
-        Some(conf) => match conf.get("draws").and_then(|draws| draws.as_array()) {
-            Some(list) => list.len() as u64,
-            None => u64::from(matches!(
+        Some(conf) => {
+            if matches!(
                 conf["status"].as_str(),
-                Some("confirmed" | "unconfirmed" | "failed")
-            )),
+                Some("confirmed-in-process" | "unconfirmed-in-process")
+            ) {
+                // An in-process redraw runs in the parent process.
+                0
+            } else {
+                match conf.get("draws").and_then(|draws| draws.as_array()) {
+                    Some(list) => list.len() as u64,
+                    None => u64::from(matches!(
+                        conf["status"].as_str(),
+                        Some("confirmed" | "unconfirmed" | "failed")
+                    )),
+                }
+            }
         },
     };
     copies * 2 * draws
@@ -2346,10 +2357,10 @@ fn ab_pairs_measure_report_and_json() {
         assert!(asym["pct"].as_f64().expect("pct") < -50.0, "{asym}");
     }
     // The `ab/asym` arms probe cheap-and-micro, so the cost-adaptive
-    // default settles the change verdict without a confirmation redraw
-    // and names the skip in the record.
+    // default settles the change verdict through the in-process
+    // confirmation redraw and names the grade in the record.
     let confirmation = &ab_record(&doc, "ab/asym")["confirmation"];
-    assert_eq!(confirmation["status"], "skipped-for-cost", "{doc}");
+    assert_eq!(confirmation["status"], "confirmed-in-process", "{doc}");
     // Equal-work pair: unchanged inside the noise band.
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
     // The cloning pair measures too, without asserting a verdict between
@@ -2397,7 +2408,7 @@ fn ab_pair_regression_exits_one() {
     // the redraw's verdict and lose the exit-1 verdict this test pins.
     // The draw count is pinned the same way: on a fast runner the
     // slowed arm still classifies cheap-and-micro and the cost-adaptive
-    // default would skip the confirmation redraw.
+    // default would settle the confirmation in-process instead.
     let out = ws.run_env(
         &[
             "--layout-copies",
@@ -2810,13 +2821,13 @@ fn result_by_id<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("`{id}` missing from doc: {doc}"))
 }
 
-/// Layout copies and the confirmation skip through the full CLI-to-JSON
+/// Layout copies and the confirmation grade through the full CLI-to-JSON
 /// path: with no explicit knob every pair runs the default sweep (eight
 /// copies, the micro pairs included — the random-effects interval
 /// carries the between-copy spread, so the sweep cannot collapse a tiny
 /// effect into `inconclusive (placement)`); a cheap-and-micro pair's
-/// change verdict settles without the confirmation redraw (annotated
-/// `skipped-for-cost`, never silent); an expensive pair confirms its
+/// change verdict settles through the in-process confirmation redraw
+/// (annotated `confirmed-in-process`); an expensive pair confirms its
 /// change verdict. Explicit flags override the defaults.
 fn layout_copies_pairs_run_and_report() {
     let ws = TempWorkspace::new("ab-copies");
@@ -2833,15 +2844,15 @@ fn layout_copies_pairs_run_and_report() {
         assert!(record["copy_pct_spread"].as_f64().is_some(), "{record}");
     }
     // The equal-work micro pair settles unchanged, and the genuinely
-    // different one keeps its change verdict — the cost-adaptive skip
-    // leaves the first-draw verdict standing, annotated, and every
-    // copy reads the real difference.
+    // different one keeps its change verdict — the in-process
+    // confirmation reproduces it without a worker spawn, annotated with
+    // its grade, and every copy reads the real difference.
     assert_eq!(ab_record(&doc, "ab/env")["verdict"], "unchanged");
     let asym = ab_record(&doc, "ab/asym");
     assert_eq!(asym["verdict"], "improved", "{asym}");
     assert_eq!(
-        asym["confirmation"]["status"], "skipped-for-cost",
-        "the adaptive skip must be its own annotation: {asym}"
+        asym["confirmation"]["status"], "confirmed-in-process",
+        "the in-process grade must be its own annotation: {asym}"
     );
     assert!(
         asym["copy_pcts"]
@@ -2903,7 +2914,7 @@ fn layout_copies_pairs_run_and_report() {
 /// The `--confirm-draws` knob through the full CLI-to-JSON path: K
 /// requested draws all run, the record lists each one, and `second_*`
 /// describe the last; `0` disables the confirmation entirely. The
-/// explicit knob overrides the cost-adaptive skip; the cap is raised
+/// explicit knob asks for the fresh-process redraw; the cap is raised
 /// because the redraw's spawn and probe floors scale with the eight
 /// default copies (336 ms per draw) and two draws must fit a quarter of
 /// the cap.
@@ -2997,15 +3008,17 @@ fn min_samples_floor_covers_solo_and_pair_loops() {
 /// copy sweep on every pair — the random-effects interval carries the
 /// between-copy spread, so the historical `inconclusive (placement)`
 /// collapse of the copy-agreement veto must not recur — and settles
-/// change verdicts without the confirmation redraw (annotated, never
-/// silent). The ceremony's price is counted structurally, not by wall
-/// time: only the confirmation redraw spawns worker processes, so the
-/// adaptive pass's spawn count must beat the forced ceremony's. The
-/// cheap-and-micro pairs sample at the scaled budget (about an eighth of
-/// the slice per sample, read off the arms' solo probe counts) without
-/// paying for it in verdicts: pair counts hold, no pair hits the cap, and
-/// no arm reads `too_fast` or `imprecise`.
-fn micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation() {
+/// change verdicts through the in-process confirmation redraw (the
+/// `confirmed-in-process` grade, no worker spawn). The ceremony's price
+/// is counted structurally, not by wall time: only a fresh-process
+/// confirmation redraw spawns worker processes, so the adaptive pass
+/// spawns only what an explicit per-pair knob asks for, and the forced
+/// ceremony spawns more. The cheap-and-micro pairs sample at the scaled
+/// budget (about an eighth of the slice per sample, read off the arms'
+/// solo probe counts) without paying for it in verdicts: pair counts
+/// hold, no pair hits the cap, and no arm reads `too_fast` or
+/// `imprecise`.
+fn micro_pair_grid_confirms_in_process_without_worker_spawns() {
     let ws = TempWorkspace::new("micro-grid");
     let out = ws.run(&["ab", "--confirm-draws", "1", "--json", "-"]);
     assert_success(&out);
@@ -3027,8 +3040,20 @@ fn micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation() {
     }
     let asym = ab_record(&doc, "ab/asym");
     assert_eq!(
-        asym["confirmation"]["status"], "skipped-for-cost",
-        "the adaptive skip is its own annotation: {asym}"
+        asym["confirmation"]["status"], "confirmed-in-process",
+        "the in-process grade is its own annotation: {asym}"
+    );
+    // The human table names the grade too.
+    let out = ws.run(&["ab", "--color", "never"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("improved (confirm in-process)"),
+        "the in-process grade reaches the table:\n{text}"
+    );
+    assert!(
+        !text.contains("confirm skipped"),
+        "no cost-adaptive skip annotation:\n{text}"
     );
     // Pair counts hold at the scaled budget: a decisive change
     // settles on the first sweep under the strict interval, an
@@ -3071,6 +3096,26 @@ fn micro_pair_grid_keeps_the_sweep_and_skips_the_confirmation() {
             .map(|record| worker_spawns(record))
             .sum()
     };
+    // The adaptive pass spawns workers only where a pair is not
+    // cheap-and-micro (`ab/mut` runs at the slice scale, so its
+    // confirmation redraw stays fresh-process) or an explicit per-pair
+    // knob asks for the ceremony (`ab/layout`): the micro pairs' change
+    // verdicts settled in-process and spawned nothing.
+    let layout_spawns = worker_spawns(ab_record(&doc, "ab/layout"));
+    let mut_spawns = worker_spawns(ab_record(&doc, "ab/mut"));
+    assert!(
+        layout_spawns > 0,
+        "the explicit knob still pays the ceremony"
+    );
+    assert!(
+        mut_spawns > 0,
+        "the slice-scale pair keeps the fresh-process redraw"
+    );
+    assert_eq!(
+        total_spawns(&doc),
+        layout_spawns + mut_spawns,
+        "the in-process redraws spawn no workers: {doc}"
+    );
     assert!(
         total_spawns(&forced_doc) > total_spawns(&doc),
         "the forced ceremony ({}) must spawn more workers than the adaptive pass ({})",

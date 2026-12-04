@@ -102,8 +102,9 @@ Benchmark harness options:
                             copies' spread widens the verdict interval
                             (default: 8; 0 disables)
   --confirm-draws <n>       Confirmation draws settling a change verdict
-                            (default: adaptive — 1, skipped on a
-                            cheap-and-micro pair; 0 disables, max 16)
+                            (default: adaptive — 1 draw, in-process on a
+                            cheap-and-micro pair, fresh workers otherwise;
+                            0 disables, max 16)
   --no-ab                   Skip the A/B pair measurements; the arms
                             still measure and report as solo benches
   --max-time <dur>          Hard wall-time cap per bench (default: 10s)
@@ -142,8 +143,8 @@ pub const DEFAULT_SLICE: Duration = Duration::from_millis(5);
 pub const DEFAULT_LAYOUT_COPIES: usize = 8;
 
 /// Default confirmation-draw count when neither the pair spec nor the
-/// CLI sets one: the cost-adaptive resolution skips the confirmation on
-/// a cheap-and-micro pair.
+/// CLI sets one: the cost-adaptive resolution runs it in-process on a
+/// cheap-and-micro pair and in fresh workers on any other pair.
 pub const DEFAULT_CONFIRM_DRAWS: usize = 1;
 
 /// Upper bound on `--confirm-draws`: each draw costs about the first
@@ -271,7 +272,8 @@ pub struct Cli {
     /// probability `p^K`. 0 disables the confirmation. `None` when the
     /// flag was not passed: the pair's own spec wins over an explicit
     /// flag, and an unset pair resolves cost-adaptively (a
-    /// cheap-and-micro pair skips the redraw for cost). Analysis-only:
+    /// cheap-and-micro pair redraws in-process, any other pair in
+    /// fresh workers). Analysis-only:
     /// never hashed into `config_hash`.
     pub confirm_draws: Option<usize>,
     /// `--no-ab`: skip the A/B pair measurements of the run. The pair

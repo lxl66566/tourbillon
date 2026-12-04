@@ -125,7 +125,7 @@ use workspace::{git_annotation, workspace_root};
 /// engine; this crate only dispatches.
 #[doc(hidden)]
 pub use crate::engine::WORKER_ARG;
-use crate::types::Settleable;
+use crate::types::{ConfirmPath, Settleable};
 pub use crate::{
     error::Error,
     types::{
@@ -491,9 +491,10 @@ impl AbPairSpec {
 
     /// Set the number of confirmation draws settling this pair's change
     /// verdict (`0` disables): overrides the `--confirm-draws` flag and
-    /// the cost-adaptive default (which skips the redraw on a
-    /// cheap-and-micro pair). A skipped adaptive confirmation is
-    /// annotated as such in the outcome; an explicit `0` here is the
+    /// the cost-adaptive default. An explicit count redraws in fresh
+    /// worker processes — the full ceremony — whatever the arms cost;
+    /// the default redraws a cheap-and-micro pair in-process and any
+    /// other pair in fresh processes. An explicit `0` here is the
     /// caller's own choice and stays unannotated.
     ///
     /// # Panics
@@ -2231,7 +2232,7 @@ fn compare_bench(
         first_cost_ns,
         1,
         confirm_draws,
-        false,
+        ConfirmPath::FreshProcess,
         cfg,
         || live().map(|(drawn, _)| engine::ConfirmDraw::from(&drawn)),
     );
@@ -2252,8 +2253,11 @@ fn compare_bench(
 /// - Layout copies: the requested count at every cost class (spec, flag, or
 ///   [`cli::DEFAULT_LAYOUT_COPIES`]). The sweep's between-copy spread widens a tiny effect's
 ///   interval honestly instead of collapsing it into `inconclusive (placement)`.
-/// - Confirmation draws: the spec count, the flag, else 1 — skipped on a cheap-and-micro pair
-///   ([`engine::pair_is_micro`]), recorded as `Confirmation::SkippedForCost`, never silent.
+/// - Confirmation draws: the spec count, the flag, else 1. The path follows the cost class
+///   ([`engine::pair_is_micro`]): a cheap-and-micro pair redraws in-process over freshly built
+///   bodies of the same compiled layout copies — no worker spawn, the redraw's sampling is its
+///   whole cost — and the settled record carries the in-process grade (`confirmed-in-process`),
+///   distinct from a fresh-process confirmation; any other pair redraws in fresh worker processes.
 /// - Sample budget: a cheap-and-micro pair samples each arm at the scaled budget
 ///   ([`engine::micro_sample_iters`]); any other pair samples at its full probe count.
 ///
@@ -2351,27 +2355,59 @@ fn run_ab_pairs(
         let mut outcome =
             engine::compare_arms_probed(cand, base, cand_iters, base_iters, &pair_cfg);
         let first_cost_ns = elapsed_ns_since(started);
-        let (draws, confirm_skipped_for_cost) =
+        let (draws, confirm_path) =
             confirm_draws_resolution(confirm_draws, cli.confirm_draws, micro);
-        // The redraw runs at the first draw's scaled counts through
-        // `redraw_pair`'s explicit iteration arguments, so its samples
-        // land at the same budget without re-probing.
-        settle_outcome(
-            &mut outcome,
-            &meta.id,
-            first_cost_ns,
-            copies,
-            draws,
-            confirm_skipped_for_cost,
-            &pair_cfg,
-            || {
-                let pad_len = Some(layout_pad.next_pad_len());
-                redraw_pair(
-                    &candidate, &baseline, copies, cand_iters, base_iters, &pair_cfg, pad_len,
-                )
-                .map(|drawn| engine::ConfirmDraw::from(&drawn))
-            },
-        );
+        // Both redraw paths run at the first draw's counts — the
+        // fresh-process one through `redraw_pair`'s explicit iteration
+        // arguments, the in-process one through `compare_arms_probed`'s
+        // — so every draw's samples land at the same budget without
+        // re-probing.
+        match confirm_path {
+            ConfirmPath::InProcess => settle_outcome(
+                &mut outcome,
+                &meta.id,
+                first_cost_ns,
+                copies,
+                draws,
+                confirm_path,
+                &pair_cfg,
+                || {
+                    // A micro pair's redraw pays no ceremony: freshly
+                    // built bodies of the same compiled layout copies,
+                    // no worker spawn, no layout pad. The cost is the
+                    // sampling alone, and the record carries the
+                    // in-process grade.
+                    let (mut cand_bodies, mut base_bodies) = start(copies);
+                    let cand: Vec<BenchFn> = cand_bodies
+                        .iter_mut()
+                        .map(|body| &mut **body as BenchFn)
+                        .collect();
+                    let base: Vec<BenchFn> = base_bodies
+                        .iter_mut()
+                        .map(|body| &mut **body as BenchFn)
+                        .collect();
+                    let redrawn =
+                        engine::compare_arms_probed(cand, base, cand_iters, base_iters, &pair_cfg);
+                    Ok(engine::ConfirmDraw::from(&redrawn))
+                },
+            ),
+            ConfirmPath::FreshProcess => settle_outcome(
+                &mut outcome,
+                &meta.id,
+                first_cost_ns,
+                copies,
+                draws,
+                confirm_path,
+                &pair_cfg,
+                || {
+                    let pad_len = Some(layout_pad.next_pad_len());
+                    redraw_pair(
+                        &candidate, &baseline, copies, cand_iters, base_iters, &pair_cfg, pad_len,
+                    )
+                    .map(|drawn| engine::ConfirmDraw::from(&drawn))
+                },
+            ),
+        }
         outcome.id.clone_from(&meta.id);
         outcome.candidate.clone_from(&candidate.id);
         outcome.baseline.clone_from(&baseline.id);
@@ -2383,14 +2419,22 @@ fn run_ab_pairs(
 
 /// Confirmation-draw resolution of one pair in the ownership order: the
 /// pair's explicit spec count, an explicit `--confirm-draws` flag, then
-/// the cost-adaptive default (1, skipped on a cheap-and-micro pair).
-/// Returns the draw count and whether the adaptive default — not the
-/// caller — skipped the confirmation, which the outcome must annotate.
-fn confirm_draws_resolution(pair: Option<usize>, cli: Option<usize>, micro: bool) -> (usize, bool) {
+/// the default count. The path follows the pair's cost class: an
+/// explicit knob asks for the fresh-process redraw whatever the arms
+/// cost, while the default confirms a cheap-and-micro pair in-process
+/// (the redraw's sampling is its whole cost) and any other pair in
+/// fresh worker processes. Returns the draw count and the redraw's
+/// path.
+fn confirm_draws_resolution(
+    pair: Option<usize>,
+    cli: Option<usize>,
+    micro: bool,
+) -> (usize, ConfirmPath) {
     if let Some(draws) = pair.or(cli) {
-        return (draws, false);
+        return (draws, ConfirmPath::FreshProcess);
     }
-    if micro { (0, true) } else { (cli::DEFAULT_CONFIRM_DRAWS, false) }
+    let path = if micro { ConfirmPath::InProcess } else { ConfirmPath::FreshProcess };
+    (cli::DEFAULT_CONFIRM_DRAWS, path)
 }
 
 /// One bench of the run: resume-or-measure,
@@ -2596,25 +2640,22 @@ fn elapsed_ns_since(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Settle a change verdict against confirmation draws in fresh
-/// processes, writing the settled verdict, the confirmation record,
-/// and — when a redraw downgraded the verdict to `inconclusive` — the
-/// `Unconfirmed` reason into `outcome`. The first-draw verdict stands
-/// unless a redraw disagreed, which downgrades it to `inconclusive`. A
-/// failed redraw keeps the single-draw verdict under a warning: the
-/// failure is environmental. `draws` is the resolved confirmation-draw
-/// count (0 disables); `confirm_skipped_for_cost` marks the
-/// cost-adaptive skip of a cheap-and-micro pair, whose lower-rigor
-/// verdict the outcome must name instead of recording a silent `None`
-/// (an explicit `--confirm-draws 0` is the caller's choice and stays
-/// unannotated).
+/// Settle a change verdict against confirmation draws, writing the
+/// settled verdict, the confirmation record, and — when a redraw
+/// downgraded the verdict to `inconclusive` — the `Unconfirmed`
+/// reason into `outcome`. The first-draw verdict stands unless a
+/// redraw disagreed, which downgrades it to `inconclusive`. A failed
+/// redraw keeps the single-draw verdict under a warning: the failure
+/// is environmental. `draws` is the resolved confirmation-draw count
+/// (0 disables); `path` picks the redraw's execution and the record's
+/// grade (see [`types::ConfirmPath`]).
 fn settle_outcome<O: Settleable>(
     outcome: &mut O,
     id: &str,
     first_cost_ns: u64,
     copies: usize,
     draws: usize,
-    confirm_skipped_for_cost: bool,
+    path: ConfirmPath,
     cfg: &MeasureConfig,
     redraw: impl FnMut() -> Result<engine::ConfirmDraw, Error>,
 ) {
@@ -2626,12 +2667,9 @@ fn settle_outcome<O: Settleable>(
         copies,
         draws,
         cfg,
+        path,
         redraw,
     ) else {
-        if confirm_skipped_for_cost && matches!(verdict, Verdict::Improved | Verdict::Regressed) {
-            let (_, confirmation_slot, _) = outcome.settle_slots();
-            *confirmation_slot = Some(Confirmation::SkippedForCost);
-        }
         return;
     };
     if let Confirmation::Failed { reason, .. } = &record {
@@ -3680,16 +3718,35 @@ mod tests {
 
     #[test]
     fn confirm_draws_resolution_follows_the_ownership_order() {
-        // Explicit knobs (pair spec, then CLI flag) always win and are
-        // never marked as an adaptive skip; only an unset pair on a
-        // cheap-and-micro classification resolves to the skipped
-        // default.
-        assert_eq!(confirm_draws_resolution(Some(0), Some(2), true), (0, false));
-        assert_eq!(confirm_draws_resolution(Some(3), None, true), (3, false));
-        assert_eq!(confirm_draws_resolution(None, Some(2), true), (2, false));
-        assert_eq!(confirm_draws_resolution(None, Some(0), true), (0, false));
-        assert_eq!(confirm_draws_resolution(None, None, true), (0, true));
-        assert_eq!(confirm_draws_resolution(None, None, false), (1, false));
+        // Explicit knobs (pair spec, then CLI flag) always win the count
+        // and ask for the fresh-process redraw; only an unset pair
+        // resolves to the default, whose path follows the cost class:
+        // in-process on a cheap-and-micro pair, fresh processes
+        // otherwise.
+        assert_eq!(
+            confirm_draws_resolution(Some(0), Some(2), true),
+            (0, ConfirmPath::FreshProcess)
+        );
+        assert_eq!(
+            confirm_draws_resolution(Some(3), None, true),
+            (3, ConfirmPath::FreshProcess)
+        );
+        assert_eq!(
+            confirm_draws_resolution(None, Some(2), true),
+            (2, ConfirmPath::FreshProcess)
+        );
+        assert_eq!(
+            confirm_draws_resolution(None, Some(0), true),
+            (0, ConfirmPath::FreshProcess)
+        );
+        assert_eq!(
+            confirm_draws_resolution(None, None, true),
+            (1, ConfirmPath::InProcess)
+        );
+        assert_eq!(
+            confirm_draws_resolution(None, None, false),
+            (1, ConfirmPath::FreshProcess)
+        );
     }
 
     #[test]

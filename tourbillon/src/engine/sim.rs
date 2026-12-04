@@ -490,9 +490,12 @@ fn fmt_pct(x: f64) -> String {
 mod tests {
     use super::*;
     use crate::{
-        engine::pair::{Pair, PairSource},
+        engine::{
+            confirm_verdict,
+            pair::{Pair, PairSource},
+        },
         error::Error,
-        types::InconclusiveReason,
+        types::{ConfirmDraw, ConfirmPath, Confirmation, InconclusiveReason},
     };
 
     fn assert_close(actual: f64, expected: f64, rel: f64) {
@@ -1207,5 +1210,197 @@ mod tests {
             }
         }
         eprintln!("scaled budget findings took {:?}", started.elapsed());
+    }
+
+    /// Confirmation-path findings for the in-process redraw of a
+    /// cheap-and-micro pair: each trial's first draw comes from the
+    /// production `pair_loop` over the placement model of
+    /// `duplicated_placement_findings`, and its change verdict is settled
+    /// twice by the production `confirm_verdict` — once per
+    /// [`ConfirmPath`] — over independently seeded redraw streams. The
+    /// model follows the placement model the copy sweep's findings
+    /// validated: placement variance enters per layout copy, and the
+    /// axes a fresh process resamples (ASLR page offset, initial stack
+    /// layout) are the same placement distribution the compiled copies
+    /// span. A fresh-process redraw therefore draws a fresh offset
+    /// vector from that distribution; an in-process redraw keeps the
+    /// first draw's copy offsets and resamples only the measurement
+    /// noise and drift.
+    ///
+    /// Printed per cell, at the default eight copies and at one (the
+    /// unduplicated regime, no sweep protection): the first draw's
+    /// change share, and among those trials the share whose change
+    /// verdict survives the settlement (`confirmed*`, so the verdict
+    /// stands) under each path. The assertions carry the acceptance
+    /// gate: a true effect far clear of the band reproduces under the
+    /// in-process grade as reliably as under the fresh-process one; a
+    /// noise flake survives neither path (the unduplicated no-spread
+    /// cells, where no placement axis separates the paths); and a false
+    /// change verdict of the default sweep survives the in-process
+    /// settlement strictly less often than the skipped confirmation's
+    /// always, at a rate approaching the fresh-process path's. The
+    /// single-copy spread cells print the unguarded regime for
+    /// comparison: without the sweep the in-process grade keeps a
+    /// placement-lucky verdict alive far more often, which is the
+    /// evidence gap the distinct annotation names.
+    #[test]
+    fn micro_in_process_confirmation_findings() {
+        const CONFIRM_TRIALS: usize = 400;
+        /// Trial count of the unduplicated no-spread flake cells: their
+        /// first-draw false-change rate sits near one percent, so the
+        /// survival shares need the larger sample to read a real number
+        /// instead of a handful of trials.
+        const FLAKE_TRIALS: usize = 4000;
+        /// Largest gap by which the in-process path's survival share may
+        /// exceed the fresh-process path's in the placement-spread cells:
+        /// the in-process redraw keeps the first draw's copy offsets, so
+        /// a placement-lucky false verdict reproduces more often under
+        /// it. The gap is the price the in-process grade pays; the
+        /// assertion bounds it.
+        const SURVIVAL_GAP_TOLERANCE: f64 = 0.25;
+        let cfg = MeasureConfig {
+            max_time_ns: 2 * SAMPLE_BOUND as u64 * SLICE_NS,
+            ..sim_cfg(0.02)
+        };
+        // One full pair draw at the given copy offsets: the production
+        // loop, the production estimate, the draw's verdict and percent.
+        let draw = |delta: f64, copies: usize, offsets: &[f64], noise_seed: u64| {
+            let mut src = PlacementSource {
+                stream: PairGen::new(noise_seed, delta),
+                offsets: offsets.to_vec(),
+                pos: 0,
+                iters: PAIR_ITERS,
+            };
+            let out = pair::pair_loop(&mut src, PAIR_ITERS, PAIR_ITERS, copies, &cfg)
+                .expect("in-process pairs cannot fail");
+            let pct =
+                if out.base_mean == 0.0 { 0.0 } else { out.diff_mean / out.base_mean * 100.0 };
+            (out.verdict, pct)
+        };
+        let started = Instant::now();
+        for copies in [8usize, 1] {
+            for sigma in [0.0, 10.0, 30.0] {
+                for delta in [0.0, 5.0, 20.0, 200.0] {
+                    // The unduplicated no-spread flake cells carry the
+                    // single-draw false-change rate; they sample deeper
+                    // for it.
+                    let trials = if copies == 1 && sigma == 0.0 && delta < 20.0 {
+                        FLAKE_TRIALS
+                    } else {
+                        CONFIRM_TRIALS
+                    };
+                    let (mut changes, mut survived_inproc, mut survived_fresh) =
+                        (0usize, 0usize, 0usize);
+                    for seed in 1..=trials {
+                        let s = seed as u64;
+                        // The first draw's copy offsets — the link-time
+                        // placement lottery the compiled sweep samples —
+                        // fixed for the trial's life; the in-process redraw
+                        // keeps them, a fresh-process draw redraws them.
+                        let mut layout = Rng::seeded(s.rotate_left(17) ^ 0x51ed_2701);
+                        let first: Vec<f64> = (0..copies).map(|_| sigma * layout.gauss()).collect();
+                        let (verdict, pct) = draw(delta, copies, &first, s);
+                        if !matches!(verdict, Verdict::Improved | Verdict::Regressed) {
+                            continue;
+                        }
+                        changes += 1;
+                        let settle = |path: ConfirmPath, offsets: &[f64], noise: u64| {
+                            let record =
+                                confirm_verdict(verdict, pct, 0, copies, 1, &cfg, path, || {
+                                    let (v, p) = draw(delta, copies, offsets, noise);
+                                    Ok(ConfirmDraw {
+                                        verdict: v,
+                                        pct: p,
+                                        ci: (0.0, 0.0),
+                                    })
+                                });
+                            matches!(
+                                record,
+                                Some(
+                                    Confirmation::Confirmed { .. }
+                                        | Confirmation::ConfirmedInProcess { .. }
+                                )
+                            )
+                        };
+                        survived_inproc +=
+                            usize::from(settle(ConfirmPath::InProcess, &first, s ^ 0x5555));
+                        let mut redrawn = Rng::seeded(s.rotate_left(29) ^ 0x2545_f491);
+                        let fresh: Vec<f64> =
+                            (0..copies).map(|_| sigma * redrawn.gauss()).collect();
+                        survived_fresh += usize::from(settle(
+                            ConfirmPath::FreshProcess,
+                            &fresh,
+                            s.rotate_left(13),
+                        ));
+                    }
+                    let share = |n: usize, d: usize| if d > 0 { n as f64 / d as f64 } else { 0.0 };
+                    eprintln!(
+                        "confirm K={copies} sigma={sigma} delta={delta}: changes {} survive \
+                         in-process {} fresh {}",
+                        fmt_pct(changes as f64 / trials as f64),
+                        fmt_pct(share(survived_inproc, changes)),
+                        fmt_pct(share(survived_fresh, changes)),
+                    );
+                    if changes == 0 {
+                        continue;
+                    }
+                    let (inproc, fresh) = (
+                        share(survived_inproc, changes),
+                        share(survived_fresh, changes),
+                    );
+                    match (copies, sigma, delta) {
+                        // A true effect far clear of the band reproduces
+                        // under both paths at every placement spread: the
+                        // verdict rests on the effect, which no placement
+                        // draw moves.
+                        (_, _, 200.0) => {
+                            assert!(inproc >= 0.95, "K={copies} sigma {sigma}: {inproc}");
+                            assert!(fresh >= 0.95, "K={copies} sigma {sigma}: {fresh}");
+                        },
+                        // The unduplicated no-spread cells carry the
+                        // single-draw flake rate: the first draw settles
+                        // a false change on early-batch noise luck, and
+                        // both paths settle it back down at the same low
+                        // rate — with no placement axis separating the
+                        // paths, the in-process redraw's fresh sampling
+                        // carries the same independence the
+                        // fresh-process redraw's does. The remaining
+                        // single-copy cells (a placement spread without
+                        // the sweep's protection) print for comparison:
+                        // their gap is the in-process grade's price in
+                        // the unguarded regime the duplicated default
+                        // exists to avoid.
+                        (1, 0.0, 0.0 | 5.0) => {
+                            assert!(
+                                changes >= 20,
+                                "K=1 sigma 0 delta {delta}: only {changes} flakes in {trials} \
+                                 trials"
+                            );
+                            assert!(inproc < 1.0, "K=1 sigma 0 delta {delta}: {inproc}");
+                            assert!(fresh < 1.0, "K=1 sigma 0 delta {delta}: {fresh}");
+                            assert!(
+                                (inproc - fresh).abs() <= SURVIVAL_GAP_TOLERANCE,
+                                "K=1 sigma 0 delta {delta}: in-process {inproc} vs fresh {fresh}"
+                            );
+                        },
+                        // A false change verdict of a duplicated draw must
+                        // not stand at the skipped confirmation's always:
+                        // both paths settle it back down, and the
+                        // in-process path's survival approaches the
+                        // fresh-process path's within the bounded gap the
+                        // shared copy offsets buy in the spread cells.
+                        (8, sigma, 0.0) if sigma > 0.0 => {
+                            assert!(inproc < 1.0, "sigma {sigma}: {inproc}");
+                            assert!(
+                                inproc <= fresh + SURVIVAL_GAP_TOLERANCE,
+                                "sigma {sigma}: in-process {inproc} vs fresh {fresh}"
+                            );
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        eprintln!("confirm-path findings took {:?}", started.elapsed());
     }
 }

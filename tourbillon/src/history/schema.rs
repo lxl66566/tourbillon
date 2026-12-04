@@ -583,24 +583,47 @@ fn confirmation_to_json(confirmation: &Confirmation) -> serde_json::Value {
             second_pct,
             second_ci,
             draws,
-        } => serde_json::json!({
-            "status": "confirmed",
-            "second_pct": second_pct,
-            "second_ci": [second_ci.0, second_ci.1],
-            "draws": draws_json(draws),
-        }),
+        }
+        | Confirmation::ConfirmedInProcess {
+            second_pct,
+            second_ci,
+            draws,
+        } => {
+            let status = match confirmation {
+                Confirmation::Confirmed { .. } => "confirmed",
+                _ => "confirmed-in-process",
+            };
+            serde_json::json!({
+                "status": status,
+                "second_pct": second_pct,
+                "second_ci": [second_ci.0, second_ci.1],
+                "draws": draws_json(draws),
+            })
+        },
         Confirmation::Unconfirmed {
             second_verdict,
             second_pct,
             second_ci,
             draws,
-        } => serde_json::json!({
-            "status": "unconfirmed",
-            "second_verdict": verdict_str(*second_verdict),
-            "second_pct": second_pct,
-            "second_ci": [second_ci.0, second_ci.1],
-            "draws": draws_json(draws),
-        }),
+        }
+        | Confirmation::UnconfirmedInProcess {
+            second_verdict,
+            second_pct,
+            second_ci,
+            draws,
+        } => {
+            let status = match confirmation {
+                Confirmation::Unconfirmed { .. } => "unconfirmed",
+                _ => "unconfirmed-in-process",
+            };
+            serde_json::json!({
+                "status": status,
+                "second_verdict": verdict_str(*second_verdict),
+                "second_pct": second_pct,
+                "second_ci": [second_ci.0, second_ci.1],
+                "draws": draws_json(draws),
+            })
+        },
         Confirmation::Failed { reason, draws } => serde_json::json!({
             "status": "failed",
             "reason": reason,
@@ -645,9 +668,26 @@ fn parse_confirmation(value: &serde_json::Value) -> Option<Confirmation> {
                 draws,
             })
         },
+        "confirmed-in-process" => {
+            let (second_pct, second_ci) = second(value)?;
+            Some(Confirmation::ConfirmedInProcess {
+                second_pct,
+                second_ci,
+                draws,
+            })
+        },
         "unconfirmed" => {
             let (second_pct, second_ci) = second(value)?;
             Some(Confirmation::Unconfirmed {
+                second_verdict: parse_verdict(get_str(value, "second_verdict").ok()?).ok()?,
+                second_pct,
+                second_ci,
+                draws,
+            })
+        },
+        "unconfirmed-in-process" => {
+            let (second_pct, second_ci) = second(value)?;
+            Some(Confirmation::UnconfirmedInProcess {
                 second_verdict: parse_verdict(get_str(value, "second_verdict").ok()?).ok()?,
                 second_pct,
                 second_ci,
@@ -1016,6 +1056,36 @@ mod tests {
         assert_eq!(
             value["comparison"]["confirmation"],
             json!({"status": "skipped"})
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+
+        // The in-process grades round trip under their own statuses;
+        // the statuses are additive values of the same `status` field,
+        // so the schema version stays 1 and an older reader treats an
+        // unknown status as absent.
+        let outcome = &mut stored.comparison.as_mut().expect("comparison").outcome;
+        outcome.confirmation = Some(Confirmation::ConfirmedInProcess {
+            second_pct: 1.5,
+            second_ci: (1.4, 1.6),
+            draws: Vec::new(),
+        });
+        let value = result_to_json(&stored);
+        assert_eq!(
+            value["comparison"]["confirmation"]["status"],
+            json!("confirmed-in-process")
+        );
+        assert_eq!(result_from_json(&value).expect("parse"), stored);
+        let outcome = &mut stored.comparison.as_mut().expect("comparison").outcome;
+        outcome.confirmation = Some(Confirmation::UnconfirmedInProcess {
+            second_verdict: Verdict::Unchanged,
+            second_pct: 0.2,
+            second_ci: (0.1, 0.3),
+            draws: Vec::new(),
+        });
+        let value = result_to_json(&stored);
+        assert_eq!(
+            value["comparison"]["confirmation"]["status"],
+            json!("unconfirmed-in-process")
         );
         assert_eq!(result_from_json(&value).expect("parse"), stored);
     }

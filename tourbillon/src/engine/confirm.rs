@@ -2,7 +2,7 @@
 
 use crate::{
     error::Error,
-    types::{ConfirmDraw, Confirmation, MeasureConfig, Verdict},
+    types::{ConfirmDraw, ConfirmPath, Confirmation, MeasureConfig, Verdict},
 };
 
 /// Magnitude agreement of two percent effects:
@@ -49,14 +49,16 @@ pub fn copies_range(pcts: &[f64]) -> (f64, f64) {
 /// per-draw cost stays within it.
 const CONFIRM_BUDGET_DIVISOR: u64 = 4;
 
-/// Fixed spawn-cost floor per layout copy (one worker pair) added to
-/// the first draw's wall time in the confirmation budget: every redraw
-/// spawns its workers fresh — exec, dynamic linking, plan construction
-/// and the hello handshake — before the first sample, whatever the arms
-/// measure. Measured at about 1-2 ms per copy on Linux (repeated
-/// eight-copy redraws, release and unoptimized binaries alike); held
-/// roughly ten times above that because CI platforms create processes
-/// several times slower (most of all on Windows).
+/// Fixed spawn-cost floor per layout copy (one worker pair) the
+/// fresh-process path adds to the first draw's wall time in the
+/// confirmation budget: every redraw spawns its workers fresh — exec,
+/// dynamic linking, plan construction and the hello handshake — before
+/// the first sample, whatever the arms measure. Measured at about 1-2 ms
+/// per copy on Linux (repeated eight-copy redraws, release and
+/// unoptimized binaries alike); held roughly ten times above that
+/// because CI platforms create processes several times slower (most of
+/// all on Windows). The in-process path pays no spawn floor: its cost
+/// is the sampling alone.
 const SPAWN_FLOOR_NS: u64 = 15_000_000;
 
 /// Magnitude tolerance of the confirmation: the two draws agree when
@@ -69,37 +71,44 @@ const SPAWN_FLOOR_NS: u64 = 15_000_000;
 /// zero agrees under this rule, leaving verdict equality to decide.
 const CONFIRM_MAGNITUDE_TOL: f64 = 0.5;
 
-/// Settle a change verdict against independent code-layout draws.
+/// Settle a change verdict against independent confirmation draws.
 ///
 /// The per-process placement of the two bodies is a fixed effect: identical
 /// machine code at two addresses has measured from about one percent to a
 /// 1.9x difference. Interleaving cancels drift, and more pairs only tighten
 /// the CI around a biased mean. A change verdict (`Improved`/`Regressed`)
-/// is therefore confirmed when `redraw`, the same measurement in a fresh
-/// process (a new address-space placement), reproduces both its verdict
-/// and its magnitude; any other reply downgrades it to `Inconclusive`.
+/// is therefore confirmed when `redraw` — the same measurement again,
+/// executed per `path` — reproduces both its verdict and its magnitude;
+/// any other reply downgrades it to `Inconclusive`.
 /// `Unchanged` and `Inconclusive` stand as measured. `draws` redraws run
 /// under that rule (`--confirm-draws`, default 1): a false verdict whose
 /// per-draw survival probability is `p` survives `K` draws with
 /// probability `p^K`, so strict gates pay for extra draws. `draws == 0`
 /// disables the confirmation.
 ///
-/// The returned record tells what happened ([`Confirmation`]); the caller
-/// derives the settled verdict from it. `None` means no confirmation was
-/// attempted. Each redraw repeats the first draw's measurement in
-/// freshly spawned workers, one pair of processes per layout copy: the
-/// pair redraw runs at the first draw's iteration counts and primes its
-/// workers the way the first draw primed its copies, and a `--compare`
-/// redraw repeats the probe its first draw's cost already carries, so
-/// the projected cost of a draw is the first draw's wall time plus
-/// `SPAWN_FLOOR_NS` per copy. The whole sequence runs only while `draws`
-/// times that cost stays within
+/// `path` picks the redraw's execution and the record's grade
+/// ([`ConfirmPath`]): a fresh-process redraw repeats the first draw's
+/// measurement in freshly spawned workers, one pair of processes per
+/// layout copy — a new address-space placement per draw; an in-process
+/// redraw reruns the pair loop over freshly built bodies of the same
+/// compiled layout copies, resampling the measurement noise and drift
+/// but never the process-level placement. The pair redraw runs at the
+/// first draw's iteration counts and primes its bodies the way the
+/// first draw primed its copies, and a `--compare` redraw repeats the
+/// probe its first draw's cost already carries, so the projected cost
+/// of a draw is the first draw's wall time plus — on the fresh-process
+/// path only — `SPAWN_FLOOR_NS` per copy. The whole sequence runs only
+/// while `draws` times that cost stays within
 /// `max_time_ns / CONFIRM_BUDGET_DIVISOR`:
 /// light bodies always confirm, and an expensive draw keeps its
 /// single-draw verdict instead of multiplying a long measurement. The
 /// rule is all-or-nothing: the requested draw count runs in full or the
 /// confirmation is `Skipped`, so the recorded draw count never quietly
 /// falls short of the survival math.
+///
+/// The returned record tells what happened ([`Confirmation`]); the caller
+/// derives the settled verdict from it. `None` means no confirmation was
+/// attempted.
 pub fn confirm_verdict(
     first: Verdict,
     first_pct: f64,
@@ -107,13 +116,24 @@ pub fn confirm_verdict(
     copies: usize,
     draws: usize,
     cfg: &MeasureConfig,
+    path: ConfirmPath,
     mut redraw: impl FnMut() -> Result<ConfirmDraw, Error>,
 ) -> Option<Confirmation> {
     if !matches!(first, Verdict::Improved | Verdict::Regressed) || draws == 0 {
         return None;
     }
     let copies = copies.max(1) as u64;
-    let per_draw_ns = first_cost_ns.saturating_add(SPAWN_FLOOR_NS.saturating_mul(copies));
+    // The projected cost of one redraw: the first draw's wall time plus,
+    // on the fresh-process path, the spawn floor per layout copy — one
+    // worker pair per copy, each spawned and primed before its first
+    // sample. An in-process redraw reruns the pair loop over bodies of
+    // the same compiled copies, so its cost is the sampling alone.
+    let per_draw_ns = match path {
+        ConfirmPath::FreshProcess => {
+            first_cost_ns.saturating_add(SPAWN_FLOOR_NS.saturating_mul(copies))
+        },
+        ConfirmPath::InProcess => first_cost_ns,
+    };
     if per_draw_ns.saturating_mul(draws as u64) > cfg.max_time_ns / CONFIRM_BUDGET_DIVISOR {
         return Some(Confirmation::Skipped);
     }
@@ -132,21 +152,41 @@ pub fn confirm_verdict(
                 let agrees = draw.verdict == first && magnitudes_agree(draw.pct, first_pct);
                 completed.push(draw);
                 if !agrees {
-                    return Some(Confirmation::Unconfirmed {
-                        second_verdict: draw.verdict,
-                        second_pct: draw.pct,
-                        second_ci: draw.ci,
-                        draws: completed,
+                    // The record's grade names the path the disagreement
+                    // was settled on: a fresh-process draw resamples the
+                    // process-level placement, an in-process one does
+                    // not.
+                    let dissenter = completed[completed.len() - 1];
+                    return Some(match path {
+                        ConfirmPath::FreshProcess => Confirmation::Unconfirmed {
+                            second_verdict: dissenter.verdict,
+                            second_pct: dissenter.pct,
+                            second_ci: dissenter.ci,
+                            draws: completed,
+                        },
+                        ConfirmPath::InProcess => Confirmation::UnconfirmedInProcess {
+                            second_verdict: dissenter.verdict,
+                            second_pct: dissenter.pct,
+                            second_ci: dissenter.ci,
+                            draws: completed,
+                        },
                     });
                 }
             },
         }
     }
     let last = completed[completed.len() - 1];
-    Some(Confirmation::Confirmed {
-        second_pct: last.pct,
-        second_ci: last.ci,
-        draws: completed,
+    Some(match path {
+        ConfirmPath::FreshProcess => Confirmation::Confirmed {
+            second_pct: last.pct,
+            second_ci: last.ci,
+            draws: completed,
+        },
+        ConfirmPath::InProcess => Confirmation::ConfirmedInProcess {
+            second_pct: last.pct,
+            second_ci: last.ci,
+            draws: completed,
+        },
     })
 }
 
@@ -207,17 +247,33 @@ mod tests {
             .saturating_mul(8)
             .saturating_mul(CONFIRM_BUDGET_DIVISOR)
             .saturating_sub(1);
-        let skipped = confirm_verdict(Verdict::Regressed, 1.0, 0, 8, 1, &cfg(cap), || {
-            panic!("no confirmation draw")
-        });
+        let skipped = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            8,
+            1,
+            &cfg(cap),
+            ConfirmPath::FreshProcess,
+            || panic!("no confirmation draw"),
+        );
         assert_eq!(skipped, Some(Confirmation::Skipped));
-        let attempted = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &cfg(cap), || {
-            Ok(ConfirmDraw {
-                verdict: Verdict::Regressed,
-                pct: 1.0,
-                ci: (0.0, 2.0),
-            })
-        });
+        let attempted = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            1,
+            1,
+            &cfg(cap),
+            ConfirmPath::FreshProcess,
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.0,
+                    ci: (0.0, 2.0),
+                })
+            },
+        );
         assert!(
             matches!(attempted, Some(Confirmation::Confirmed { .. })),
             "{attempted:?}"
@@ -234,13 +290,22 @@ mod tests {
                 slice_ns,
                 ..cfg(240_000_000)
             };
-            let attempted = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 1, &sized, || {
-                Ok(ConfirmDraw {
-                    verdict: Verdict::Regressed,
-                    pct: 1.0,
-                    ci: (0.0, 2.0),
-                })
-            });
+            let attempted = confirm_verdict(
+                Verdict::Regressed,
+                1.0,
+                0,
+                1,
+                1,
+                &sized,
+                ConfirmPath::FreshProcess,
+                || {
+                    Ok(ConfirmDraw {
+                        verdict: Verdict::Regressed,
+                        pct: 1.0,
+                        ci: (0.0, 2.0),
+                    })
+                },
+            );
             assert!(
                 matches!(attempted, Some(Confirmation::Confirmed { .. })),
                 "slice {slice_ns} ns: {attempted:?}"
@@ -251,9 +316,16 @@ mod tests {
     #[test]
     fn confirm_verdict_keeps_non_change_verdicts_without_redraw() {
         for verdict in [Verdict::Unchanged, Verdict::Inconclusive] {
-            let record = confirm_verdict(verdict, 1.0, 0, 1, 1, &cfg(10_000), || {
-                panic!("no confirmation draw for {verdict:?}")
-            });
+            let record = confirm_verdict(
+                verdict,
+                1.0,
+                0,
+                1,
+                1,
+                &cfg(10_000),
+                ConfirmPath::FreshProcess,
+                || panic!("no confirmation draw for {verdict:?}"),
+            );
             assert_eq!(record, None);
         }
     }
@@ -271,6 +343,7 @@ mod tests {
             1,
             1,
             &cfg(budget * CONFIRM_BUDGET_DIVISOR),
+            ConfirmPath::FreshProcess,
             || panic!("no confirmation draw"),
         );
         assert_eq!(skipped, Some(Confirmation::Skipped));
@@ -281,6 +354,7 @@ mod tests {
             1,
             1,
             &cfg(budget * CONFIRM_BUDGET_DIVISOR),
+            ConfirmPath::FreshProcess,
             || {
                 Ok(ConfirmDraw {
                     verdict: Verdict::Unchanged,
@@ -330,10 +404,16 @@ mod tests {
                 }),
             ),
         ] {
-            let record =
-                confirm_verdict(Verdict::Regressed, 1.6, 0, 1, 1, &cfg(240_000_000), || {
-                    Ok(second)
-                });
+            let record = confirm_verdict(
+                Verdict::Regressed,
+                1.6,
+                0,
+                1,
+                1,
+                &cfg(240_000_000),
+                ConfirmPath::FreshProcess,
+                || Ok(second),
+            );
             assert_eq!(record, expected, "second draw {second:?}");
         }
     }
@@ -348,6 +428,7 @@ mod tests {
                 1,
                 1,
                 &cfg(240_000_000),
+                ConfirmPath::FreshProcess,
                 || {
                     Ok(ConfirmDraw {
                         verdict: Verdict::Regressed,
@@ -379,13 +460,22 @@ mod tests {
         }
         // Both percents degenerate to zero (a zero baseline mean):
         // verdict equality alone decides.
-        let record = confirm_verdict(Verdict::Improved, 0.0, 0, 1, 1, &cfg(240_000_000), || {
-            Ok(ConfirmDraw {
-                verdict: Verdict::Improved,
-                pct: 0.0,
-                ci: (0.0, 0.0),
-            })
-        });
+        let record = confirm_verdict(
+            Verdict::Improved,
+            0.0,
+            0,
+            1,
+            1,
+            &cfg(240_000_000),
+            ConfirmPath::FreshProcess,
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Improved,
+                    pct: 0.0,
+                    ci: (0.0, 0.0),
+                })
+            },
+        );
         assert_eq!(
             record,
             Some(Confirmation::Confirmed {
@@ -402,9 +492,16 @@ mod tests {
 
     #[test]
     fn confirm_verdict_records_a_failed_draw() {
-        let record = confirm_verdict(Verdict::Improved, 1.0, 0, 1, 1, &cfg(240_000_000), || {
-            Err(Error::Worker("crashed".to_owned()))
-        });
+        let record = confirm_verdict(
+            Verdict::Improved,
+            1.0,
+            0,
+            1,
+            1,
+            &cfg(240_000_000),
+            ConfirmPath::FreshProcess,
+            || Err(Error::Worker("crashed".to_owned())),
+        );
         let Some(Confirmation::Failed { reason, .. }) = &record else {
             panic!("expected a failed record, got {record:?}");
         };
@@ -423,6 +520,7 @@ mod tests {
             1,
             3,
             &cfg(1_200_000_000),
+            ConfirmPath::FreshProcess,
             || {
                 let i = *drawn.borrow();
                 *drawn.borrow_mut() += 1;
@@ -457,6 +555,7 @@ mod tests {
             1,
             3,
             &cfg(1_200_000_000),
+            ConfirmPath::FreshProcess,
             || {
                 let i = *drawn.borrow();
                 *drawn.borrow_mut() += 1;
@@ -496,6 +595,7 @@ mod tests {
             1,
             3,
             &cfg(budget * CONFIRM_BUDGET_DIVISOR),
+            ConfirmPath::FreshProcess,
             || panic!("no confirmation draw"),
         );
         assert_eq!(skipped, Some(Confirmation::Skipped));
@@ -503,9 +603,103 @@ mod tests {
 
     #[test]
     fn confirm_verdict_zero_draws_disable_the_confirmation() {
-        let record = confirm_verdict(Verdict::Regressed, 1.0, 0, 1, 0, &cfg(240_000_000), || {
-            panic!("no confirmation draw")
-        });
+        let record = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            1,
+            0,
+            &cfg(240_000_000),
+            ConfirmPath::FreshProcess,
+            || panic!("no confirmation draw"),
+        );
         assert_eq!(record, None);
+    }
+
+    #[test]
+    fn confirm_verdict_in_process_pays_no_spawn_floor() {
+        // An in-process redraw's cost is the sampling alone, so the same
+        // budget that the eight spawn floors push over the quarter-cap
+        // on the fresh-process path admits the in-process draw, and a
+        // zero-cost first draw fits any cap.
+        let cap = SPAWN_FLOOR_NS
+            .saturating_mul(8)
+            .saturating_mul(CONFIRM_BUDGET_DIVISOR)
+            .saturating_sub(1);
+        let fresh = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            8,
+            1,
+            &cfg(cap),
+            ConfirmPath::FreshProcess,
+            || panic!("the fresh-process path keeps its spawn floor"),
+        );
+        assert_eq!(fresh, Some(Confirmation::Skipped));
+        let in_process = confirm_verdict(
+            Verdict::Regressed,
+            1.0,
+            0,
+            8,
+            1,
+            &cfg(cap),
+            ConfirmPath::InProcess,
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.0,
+                    ci: (0.0, 2.0),
+                })
+            },
+        );
+        assert_eq!(
+            in_process,
+            Some(Confirmation::ConfirmedInProcess {
+                second_pct: 1.0,
+                second_ci: (0.0, 2.0),
+                draws: vec![ConfirmDraw {
+                    verdict: Verdict::Regressed,
+                    pct: 1.0,
+                    ci: (0.0, 2.0),
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn confirm_verdict_in_process_records_its_grade_on_disagreement() {
+        // An in-process dissenter downgrades the verdict under the
+        // in-process grade: the record names the path the disagreement
+        // was settled on.
+        let record = confirm_verdict(
+            Verdict::Regressed,
+            1.6,
+            0,
+            8,
+            1,
+            &cfg(240_000_000),
+            ConfirmPath::InProcess,
+            || {
+                Ok(ConfirmDraw {
+                    verdict: Verdict::Unchanged,
+                    pct: 0.0,
+                    ci: (0.0, 0.0),
+                })
+            },
+        );
+        assert_eq!(
+            record,
+            Some(Confirmation::UnconfirmedInProcess {
+                second_verdict: Verdict::Unchanged,
+                second_pct: 0.0,
+                second_ci: (0.0, 0.0),
+                draws: vec![ConfirmDraw {
+                    verdict: Verdict::Unchanged,
+                    pct: 0.0,
+                    ci: (0.0, 0.0),
+                }],
+            })
+        );
     }
 }

@@ -267,9 +267,32 @@ impl From<&AbOutcome> for ConfirmDraw {
     }
 }
 
+/// Which execution path a confirmation redraw takes, decided by the
+/// cost-adaptive resolution: the record's grade depends on it (see
+/// [`Confirmation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmPath {
+    /// The redraw spawns fresh worker processes: each draw adds an
+    /// address-space placement resample (ASLR page offset, initial stack
+    /// layout) on top of the compiled copy sweep, and its spawn cost
+    /// counts against the confirmation budget. The settled record is
+    /// graded plain [`Confirmation::Confirmed`] /
+    /// [`Confirmation::Unconfirmed`].
+    FreshProcess,
+    /// The redraw reruns the pair loop in this process over freshly
+    /// built bodies of the same compiled layout copies: the cost is the
+    /// sampling alone, and the draw resamples measurement noise and
+    /// drift but never the process-level placement a fresh worker draw
+    /// adds. The settled record carries the in-process grade
+    /// ([`Confirmation::ConfirmedInProcess`] /
+    /// [`Confirmation::UnconfirmedInProcess`]), distinct from a
+    /// fresh-process confirmation.
+    InProcess,
+}
+
 /// Record of the layout confirmation draw on a comparison or A/B pair
 /// outcome: what happened when the change verdict
-/// was re-measured in fresh processes.
+/// was re-measured.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Confirmation {
     /// Every redraw reproduced the verdict and its magnitude; the
@@ -280,11 +303,34 @@ pub enum Confirmation {
         second_ci: (f64, f64),
         draws: Vec<ConfirmDraw>,
     },
+    /// Same outcome as [`Confirmation::Confirmed`] on a redraw that ran
+    /// in-process ([`ConfirmPath::InProcess`]): every redraw reproduced
+    /// the verdict and its magnitude over freshly sampled pairs of the
+    /// same compiled layout copies, so the verdict holds against
+    /// measurement noise and drift. The evidence grade differs from a
+    /// fresh-process confirmation: a fresh worker draw additionally
+    /// resamples the process-level placement, an axis this record does
+    /// not check, and every report surface names the grade.
+    ConfirmedInProcess {
+        second_pct: f64,
+        second_ci: (f64, f64),
+        draws: Vec<ConfirmDraw>,
+    },
     /// A redraw disagreed; the verdict was downgraded to `Inconclusive`
     /// with reason [`InconclusiveReason::Unconfirmed`].
     /// `second_*` describe the first disagreeing draw; `draws` lists
     /// the redraws up to and including it.
     Unconfirmed {
+        second_verdict: Verdict,
+        second_pct: f64,
+        second_ci: (f64, f64),
+        draws: Vec<ConfirmDraw>,
+    },
+    /// Same outcome as [`Confirmation::Unconfirmed`] on a redraw that ran
+    /// in-process ([`ConfirmPath::InProcess`]): the first in-process
+    /// redraw disagreed, and the downgraded verdict records that the
+    /// disagreement was settled without a fresh-process draw.
+    UnconfirmedInProcess {
         second_verdict: Verdict,
         second_pct: f64,
         second_ci: (f64, f64),
@@ -301,8 +347,8 @@ pub enum Confirmation {
     /// The draws would cost more than the confirmation budget; the
     /// single-draw verdict stands.
     Skipped,
-    /// The cost-adaptive pair defaults skipped the confirmation: the
-    /// pair's probe classified it cheap-and-micro, so the redraw's fixed
+    /// A confirmation the cost-adaptive resolution skipped: the pair's
+    /// probes classified it cheap-and-micro, so the redraw's fixed
     /// ceremony (process spawns, priming executions) would dominate the
     /// measurement. The single-draw change verdict stands at a lower
     /// rigor level, which the report names. Distinct from an explicit

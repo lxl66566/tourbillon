@@ -48,11 +48,13 @@
 //!   (`"cap"` | `"unconfirmed"` | `"placement"`, present when an `inconclusive` verdict records its
 //!   stop reason) and `confirmation` (present when a change verdict was confirmed or its
 //!   confirmation was skipped: `{status: "confirmed", second_pct, second_ci}` | `{status:
-//!   "unconfirmed", second_verdict, second_pct, second_ci}` | `{status: "failed", reason}` |
-//!   `{status: "skipped"}` | `{status: "skipped-for-cost"}`, the last when the cost-adaptive pair
-//!   default skipped the confirmation of a cheap-and-micro pair), plus the optional
-//!   `baseline_config_differs` (`true` when the baseline run's `config_hash` differs from the
-//!   current run's).
+//!   "confirmed-in-process", second_pct, second_ci}` | `{status: "unconfirmed", second_verdict,
+//!   second_pct, second_ci}` | `{status: "unconfirmed-in-process", second_verdict, second_pct,
+//!   second_ci}` | `{status: "failed", reason}` | `{status: "skipped"}` | `{status:
+//!   "skipped-for-cost"}`; the `-in-process` statuses mark a cheap-and-micro pair whose
+//!   confirmation redraws reran the pair loop in-process over the same compiled layout copies, and
+//!   `skipped-for-cost` marks a cost-adaptive skip), plus the optional `baseline_config_differs`
+//!   (`true` when the baseline run's `config_hash` differs from the current run's).
 //! - `ab` (present only when the run measured A/B pairs): one record per pair — `id`, `candidate`,
 //!   `baseline` (arm bench ids), `cand_iters`, `base_iters`, `cand_mean_ns`, `cand_ci` as `[lo,
 //!   hi]`, `diff_mean_ns`, `pct`, `ci` as `[lo, hi]`, `confidence_level`, `verdict`, plus the same
@@ -304,8 +306,9 @@ fn inconclusive_reason_value(reason: InconclusiveReason) -> &'static str {
 }
 
 /// One draw entry of the confirmation record: `{verdict, pct, ci}`.
-/// Emitted only for multi-draw confirmations (`--confirm-draws` > 1),
-/// so single-draw records keep their exact old shape.
+/// Every completed redraw is listed in order; a record with none (a
+/// skipped confirmation, or a failure before the first draw)
+/// serializes no `draws` field.
 fn draw_value(draw: &ConfirmDraw) -> Value {
     json!({
         "verdict": verdict_value(draw.verdict),
@@ -326,9 +329,18 @@ fn confirmation_value(confirmation: &Confirmation) -> Value {
             second_pct,
             second_ci,
             draws,
+        }
+        | Confirmation::ConfirmedInProcess {
+            second_pct,
+            second_ci,
+            draws,
         } => {
+            let status = match confirmation {
+                Confirmation::Confirmed { .. } => "confirmed",
+                _ => "confirmed-in-process",
+            };
             let mut v = json!({
-                "status": "confirmed",
+                "status": status,
                 "second_pct": second_pct,
                 "second_ci": [second_ci.0, second_ci.1],
             });
@@ -342,9 +354,19 @@ fn confirmation_value(confirmation: &Confirmation) -> Value {
             second_pct,
             second_ci,
             draws,
+        }
+        | Confirmation::UnconfirmedInProcess {
+            second_verdict,
+            second_pct,
+            second_ci,
+            draws,
         } => {
+            let status = match confirmation {
+                Confirmation::Unconfirmed { .. } => "unconfirmed",
+                _ => "unconfirmed-in-process",
+            };
             let mut v = json!({
-                "status": "unconfirmed",
+                "status": status,
                 "second_verdict": verdict_value(*second_verdict),
                 "second_pct": second_pct,
                 "second_ci": [second_ci.0, second_ci.1],
